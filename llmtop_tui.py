@@ -564,9 +564,6 @@ def _draw(scr, st, host, interval):
                 _add(scr, 1, cursor + 2, label, colors["secondary"], indent=False)
                 cursor += 2 + len(label)
             _add(scr, 2, x, f"Ollama v{version}", colors["secondary"], indent=False)
-            _add(scr, 3, x, "● aktiv · ● nicht aktiv", colors["secondary"], indent=False)
-            _add(scr, 3, x, "●", colors["status_green"], indent=False)
-            _add(scr, 3, x + 10, "●", colors["error"], indent=False)
         else:
             # Abkuerzungen halten die Statuszeile auch im Mindestterminal sichtbar.
             cursor = x

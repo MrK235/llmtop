@@ -12,6 +12,10 @@ gebracht.
 
 ## Changelog
 
+### 2.3.92 — 08.11.2026
+
+- Die separate Legende „aktiv / nicht aktiv“ unterhalb der Statuspunkte wurde entfernt.
+
 ### 2.3.91 — 08.11.2026
 
 - Ollama, WebUI-Collector, Pi und Hermes werden in der Kopfzeile nebeneinander mit grünen beziehungsweise roten Statuspunkten angezeigt.
