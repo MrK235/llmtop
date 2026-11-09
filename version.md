@@ -12,6 +12,10 @@ gebracht.
 
 ## Changelog
 
+### 2.3.93 — 08.11.2026
+
+- Statuspunkte stehen in der Kopfzeile jetzt unterhalb der Ollama-Versionszeile.
+
 ### 2.3.92 — 08.11.2026
 
 - Die separate Legende „aktiv / nicht aktiv“ unterhalb der Statuspunkte wurde entfernt.

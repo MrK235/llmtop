@@ -556,24 +556,24 @@ def _draw(scr, st, host, interval):
         x = 11
         _add(scr, 0, x, f"llmtop {VERSION}", colors["structure"], indent=False)
         if w >= 72:
+            _add(scr, 1, x, f"Ollama v{version}", colors["secondary"], indent=False)
             cursor = x
             for index, (label, active) in enumerate(services):
                 if index:
                     cursor += 2
-                _add(scr, 1, cursor, "●", colors["status_green"] if active else colors["error"], indent=False)
-                _add(scr, 1, cursor + 2, label, colors["secondary"], indent=False)
+                _add(scr, 2, cursor, "●", colors["status_green"] if active else colors["error"], indent=False)
+                _add(scr, 2, cursor + 2, label, colors["secondary"], indent=False)
                 cursor += 2 + len(label)
-            _add(scr, 2, x, f"Ollama v{version}", colors["secondary"], indent=False)
         else:
             # Abkuerzungen halten die Statuszeile auch im Mindestterminal sichtbar.
+            _add(scr, 1, x, f"Ollama v{version}", colors["secondary"], indent=False)
             cursor = x
             for index, (label, active) in enumerate(services):
                 if index:
                     cursor += 1
-                _add(scr, 1, cursor, "●", colors["status_green"] if active else colors["error"], indent=False)
-                _add(scr, 1, cursor + 2, label[0], colors["secondary"], indent=False)
+                _add(scr, 2, cursor, "●", colors["status_green"] if active else colors["error"], indent=False)
+                _add(scr, 2, cursor + 2, label[0], colors["secondary"], indent=False)
                 cursor += 3
-            _add(scr, 2, x, f"Ollama v{version}", colors["secondary"], indent=False)
             _add(scr, 3, x, f"llmtop {VERSION}", colors["secondary"], indent=False)
 
     def draw_footer(text):
