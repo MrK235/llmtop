@@ -12,6 +12,10 @@ gebracht.
 
 ## Changelog
 
+### 2.3.91 — 08.11.2026
+
+- Ollama, WebUI-Collector, Pi und Hermes werden in der Kopfzeile nebeneinander mit grünen beziehungsweise roten Statuspunkten angezeigt.
+
 ### 2.3.90 — 08.11.2026
 
 - Hermes/custom-Runs zeigen den bekannten Modellnamen in Quelle und History an.

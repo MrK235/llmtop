@@ -536,48 +536,48 @@ def _draw(scr, st, host, interval):
         return row + 1
 
     def draw_header(ollama):
-        """Zeichnet die vierzeilige llmtop-Identität und Verbindungsstati."""
-        ollama_state = "verbunden" if ollama["ok"] else "OFFLINE"
-        ollama_short = "OK" if ollama["ok"] else "OFF"
-        ollama_attr = colors["status_green"] if ollama["ok"] else colors["error"]
+        """Zeichnet Identitaet und Dienste als nebeneinanderliegende Statuspunkte."""
         version = ollama["version"] if ollama["ok"] else "?"
-        collector_status = st.get("collector_status", "nicht aktiv")
-        collector_active = collector_status.startswith("aktiv")
-        collector_state = "aktiv" if collector_active else "nicht aktiv"
-        collector_short = "OK" if collector_active else "OFF"
-        collector_attr = colors["status_green"] if collector_active else colors["error"]
+        collector_active = st.get("collector_status", "nicht aktiv").startswith("aktiv")
         pi_active = bool(st.get("pi_adapter_active"))
-        pi_state = "aktiv" if pi_active else "nicht aktiv"
-        pi_short = "OK" if pi_active else "OFF"
-        pi_attr = colors["status_green"] if pi_active else colors["error"]
+        hermes_active = hermes_adapter_status()
+        services = (
+            ("Ollama", ollama["ok"]),
+            ("WebUI", collector_active),
+            ("Pi", pi_active),
+            ("Hermes", hermes_active),
+        )
         icon = tuple(PIXEL_ICON) if isinstance(PIXEL_ICON, (tuple, list)) else (PIXEL_ICON,) * 4
         icon = (icon + (icon[-1],) * 4)[:4]
         for row, pixel in enumerate(icon):
             _add(scr, row, 1, pixel, colors["structure"], indent=False)
 
-        # Acht Zeichen Breite gleichen bei Terminal-Zeichen annähernd vier Zeilen Höhe aus.
-        # Das Logo kombiniert einen Terminal-Prompt mit einer LLM-Kennung.
-        # Zwei freie Spalten trennen das Logo vom Textblock.
+        # Die Punkte bleiben auch bei weiteren Diensten in einer gemeinsamen Zeile.
         x = 11
+        _add(scr, 0, x, f"llmtop {VERSION}", colors["structure"], indent=False)
         if w >= 72:
-            label_width = 22
-            _add(scr, 0, x, f"llmtop {VERSION}", colors["structure"], indent=False)
-            ollama_label = f"Ollama v{version}"
-            _add(scr, 1, x, ollama_label.ljust(label_width), colors["secondary"], indent=False)
-            _add(scr, 1, x + label_width, ollama_state, ollama_attr, indent=False)
-            _add(scr, 2, x, "Open-WebUI Collector".ljust(label_width), colors["secondary"], indent=False)
-            _add(scr, 2, x + label_width, collector_state, collector_attr, indent=False)
-            _add(scr, 3, x, "Pi Adapter".ljust(label_width), colors["secondary"], indent=False)
-            _add(scr, 3, x + label_width, pi_state, pi_attr, indent=False)
+            cursor = x
+            for index, (label, active) in enumerate(services):
+                if index:
+                    cursor += 2
+                _add(scr, 1, cursor, "●", colors["status_green"] if active else colors["error"], indent=False)
+                _add(scr, 1, cursor + 2, label, colors["secondary"], indent=False)
+                cursor += 2 + len(label)
+            _add(scr, 2, x, f"Ollama v{version}", colors["secondary"], indent=False)
+            _add(scr, 3, x, "● aktiv · ● nicht aktiv", colors["secondary"], indent=False)
+            _add(scr, 3, x, "●", colors["status_green"], indent=False)
+            _add(scr, 3, x + 10, "●", colors["error"], indent=False)
         else:
-            ollama_label = f"Ollama v{version} "
-            _add(scr, 1, x, ollama_label, colors["secondary"], indent=False)
-            _add(scr, 1, x + len(ollama_label), ollama_short, ollama_attr, indent=False)
-            _add(scr, 2, x, "OW Collector ", colors["secondary"], indent=False)
-            _add(scr, 2, x + 13, collector_short, collector_attr, indent=False)
-            compact_label = f"llmtop {VERSION} · Pi "
-            _add(scr, 3, x, compact_label, colors["secondary"], indent=False)
-            _add(scr, 3, x + len(compact_label), pi_short, pi_attr, indent=False)
+            # Abkuerzungen halten die Statuszeile auch im Mindestterminal sichtbar.
+            cursor = x
+            for index, (label, active) in enumerate(services):
+                if index:
+                    cursor += 1
+                _add(scr, 1, cursor, "●", colors["status_green"] if active else colors["error"], indent=False)
+                _add(scr, 1, cursor + 2, label[0], colors["secondary"], indent=False)
+                cursor += 3
+            _add(scr, 2, x, f"Ollama v{version}", colors["secondary"], indent=False)
+            _add(scr, 3, x, f"llmtop {VERSION}", colors["secondary"], indent=False)
 
     def draw_footer(text):
         """Zeichnet Navigation grau; Tasten und Steuersymbole bleiben Cyan."""
