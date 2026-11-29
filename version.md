@@ -12,6 +12,15 @@ gebracht.
 
 ## Changelog
 
+### 2.5.0 — 29.11.2026
+
+- Neu: Benchmark für lokale Ollama-Modelle (`--bench`). Neues Modul `llmtop_bench.py` mit versioniertem Aufgabenkatalog (10 Kategorien, Profile `quick` und `full`), deterministischen Prüfern (Zahl, Zuordnung, Reihenfolge, Faktenliste, JSON, Formregeln, Zusammenfassung, E-Mail, Werkzeugaufruf, Code mit begrenzter Ausführung), Runner mit Kaltstart, Entladen, Systemsampler und Energiemessung sowie optionalem Judge-Modell (`--bench-judge`, `--bench-rejudge`), getrennt von der Qualität.
+- Neue Optionen: `--bench`, `--bench-models`, `--bench-categories`, `--bench-profile`, `--bench-repeat`, `--bench-judge`, `--bench-no-exec`, `--bench-cooldown`, `--bench-list`, `--bench-show`, `--bench-rejudge`. `--energy-rapl-sudo` gilt jetzt auch für `--bench`. Mit Terminal öffnet `--bench` eine eigene curses-Ansicht (Auswahl, Lauf, Ergebnis mit sortierbarer Tabelle, Detail-Overlay und Vergleich mit der letzten Sitzung gleicher Suite), mit `--once` oder ohne Terminal läuft der Textmodus. Exit-Codes: 0, 1, 130.
+- Sitzungen werden in der begrenzten Datei `bench.jsonl` (100 Sitzungen, 4 MB, `LLMTOP_BENCH_FILE`) gespeichert, einschließlich auf 2 000 Zeichen gekürzter Antworten; Bench-Runs erscheinen inhaltsfrei mit Quelle `bench` in der Run-History, gruppiert nach Sitzung.
+- `run_ollama_request` erhält rückwärtskompatible Schlüsselwortparameter (`echo`, `source`, `extra`, `collector`, `cancel_event`, `timeout`, `max_seconds`, `record_history`, `on_chunk`); `--chat` und `--generate` verhalten sich unverändert. `bench` ist eine zulässige Run-Quelle.
+- `packaging/build_deb.sh` installiert `llmtop_bench.py`; `AGENTS.md` führt das sechste Quellmodul, die Datenausnahme für `bench.jsonl` und den begrenzten Python-Prozess als etablierten Aufruf.
+- Tests: 67 Tests, darunter Prüfer mit Musterantworten für jede Aufgabe, Mock-Ollama für Runner, Abbruch, Judge und CLI sowie die curses-Ansicht mit Terminal-Ersatz.
+
 ### 2.4.1 — 29.11.2026
 
 - Eine vorhandene `.env` (aktuelles Verzeichnis, sonst `~/.config/llmtop/.env`) mit `LLMTOP_COLLECTOR_TOKEN` wird beim Erststart automatisch in die Onboarding-Konfiguration übernommen; das interaktive Onboarding entfällt. Bereits gesetzte Konfigurationswerte bleiben unverändert. Damit läuft das per Debian-Paket installierte `llmtop` ohne `.env` im Arbeitsverzeichnis weiter mit demselben Collector-Token.

@@ -1047,6 +1047,7 @@ class _MockOllama:
         self.behaviors = behaviors      # Modell -> good | bad | broken | notools
         self.loaded = set()
         self.requests = []
+        self.judge_calls = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -1093,6 +1094,15 @@ class _MockOllama:
                     self._send({}, 404)
 
             def _chat(self, body, behavior):
+                if body.get('stream') is False and 'format' in body:
+                    outer.judge_calls.append(body)
+                    content = {'judge5': json.dumps({'korrektheit': 5, 'vollstaendigkeit': 5, 'format': 5,
+                                                     'sprache': 5, 'begruendung': 'sehr gut'}),
+                               'judge1': json.dumps({'korrektheit': 1, 'vollstaendigkeit': 1, 'format': 1,
+                                                     'sprache': 1, 'begruendung': 'schlecht'}),
+                               'judgebad': 'kein JSON'}.get(behavior, 'kein JSON')
+                    self._send({'message': {'role': 'assistant', 'content': content}, 'done': True})
+                    return
                 if behavior == 'broken':
                     self._send({'error': 'kaputt'}, 500)
                     return
@@ -1638,9 +1648,10 @@ def test_bench_result_keys_sorting_and_compare():
     assert state['overlay_offset'] == 1
     assert handle(state, 27) is None and state['overlay'] is None
     handle(state, 9)
+    handle(state, 9)
     assert state['sort'] == 'tps'
-    handle(state, curses.KEY_BTAB)
-    handle(state, curses.KEY_BTAB)
+    for _ in range(3):
+        handle(state, curses.KEY_BTAB)
     assert state['sort'] == 'modell' and state['descending'] is False
     handle(state, ord('s'))
     assert state['descending'] is True
@@ -1684,7 +1695,7 @@ def test_bench_result_columns_fit_width():
     assert [c[0] for c in llmtop_bench.result_columns(40)] == ['modell', 'qualitaet', 'tps']
     wide = llmtop_bench.result_columns(120, compare=True)
     assert [c[0] for c in wide][:5] == ['modell', 'qualitaet', 'dq', 'tps', 'dt']
-    assert len(llmtop_bench.result_columns(120)) == len(llmtop_bench.RESULT_COLUMNS)
+    assert len(llmtop_bench.result_columns(120)) == len(llmtop_bench.RESULT_COLUMNS) - 1  # ohne Judge-Werte
     assert 'Platz' not in llmtop_bench.result_header(wide)
 
 
@@ -1764,6 +1775,114 @@ def test_bench_without_models_shows_hint_and_start_is_blocked():
     llmtop_bench.draw_select(screen, state, BENCH_COLORS)
     assert 'Keine Modelle gefunden' in screen.text()
     assert llmtop_bench.handle_select_key(state, 10) is None and state['message']
+
+
+def test_bench_parse_judge_validates_ratings():
+    parse = llmtop_bench.parse_judge
+    good = json.dumps({'korrektheit': 5, 'vollstaendigkeit': 3, 'format': 4, 'sprache': 4, 'begruendung': 'ok'})
+    result = parse(good)
+    assert result['score'] == 0.75 and result['scores']['vollstaendigkeit'] == 3 and result['reason'] == 'ok'
+    assert parse('<think>x</think>```json\n' + good + '\n```')['score'] == 0.75
+    assert parse(json.dumps({'korrektheit': 5, 'vollstaendigkeit': 5, 'format': 5, 'sprache': 5}))['score'] == 1.0
+    for bad in ('kein json', None, '{}', json.dumps({'korrektheit': 6, 'vollstaendigkeit': 3, 'format': 4, 'sprache': 4}),
+                json.dumps({'korrektheit': True, 'vollstaendigkeit': 3, 'format': 4, 'sprache': 4}),
+                json.dumps({'korrektheit': 'fünf', 'vollstaendigkeit': 3, 'format': 4, 'sprache': 4}),
+                json.dumps({'korrektheit': 0, 'vollstaendigkeit': 3, 'format': 4, 'sprache': 4})):
+        assert parse(bad) is None, bad
+    payload = llmtop_bench.build_judge_payload('j:1b', _bench_task('zusammenfassen.1'), 'Antwort')
+    assert payload['stream'] is False and payload['options']['temperature'] == 0
+    assert payload['format']['required'][:4] == list(llmtop_bench.JUDGE_CRITERIA)
+    assert 'Antwort' in payload['messages'][1]['content']
+
+
+def test_bench_judge_runs_after_models_and_stays_separate_from_quality():
+    behaviors = {'gut:1b': 'good', 'richter:1b': 'judge5'}
+    with _bench_environment(), _MockOllama(behaviors) as mock:
+        session = llmtop_bench.BenchRunner(
+            mock.url, ['gut:1b'], llmtop_bench.select_tasks('full', ['zusammenfassen', 'schreiben', 'rechnen']),
+            use_nvidia=False, baseline_s=0, sampler_interval=0.2, judge_model='richter:1b').run()
+        model = session['models'][0]
+        assert session['judge'] == {'model': 'richter:1b', 'rubric_version': 1}
+        assert model['scores']['judge'] == 100.0 and model['summary']['judge'] == 100.0
+        judged = [t for t in model['tasks'] if t.get('judge')]
+        assert sorted(t['task_id'] for t in judged) == ['schreiben.1', 'zusammenfassen.1']
+        assert judged[0]['judge']['scores']['sprache'] == 5 and judged[0]['judge']['reason'] == 'sehr gut'
+        assert next(t for t in model['tasks'] if t['task_id'] == 'rechnen.1').get('judge') is None
+        assert model['scores']['quality'] == 100.0 and len(mock.judge_calls) == 2
+        # Judge nach den Modellen: letzter Chat-Request vor den Judge-Aufrufen gehört zum Modelllauf
+        chats = [b for path, b in mock.requests if path == '/api/chat']
+        assert [b['model'] for b in chats[-2:]] == ['richter:1b', 'richter:1b']
+        assert llmtop_bench.load_sessions()[0]['models'][0]['scores']['judge'] == 100.0
+        report = '\n'.join(llmtop_bench.format_results(session, detail=True))
+        assert 'Judge' in report and 'Judge: richter:1b' in report and 'sehr gut' in report
+        lines = '\n'.join(t for t, _h in llmtop_bench.model_overlay_lines(model))
+        assert 'Judge 1.00' in lines
+        columns = [c[0] for c in llmtop_bench.active_columns(session['models'])]
+        assert columns[:3] == ['modell', 'qualitaet', 'judge']
+
+
+def test_bench_judge_failures_and_self_judging_are_reported():
+    behaviors = {'gut:1b': 'good', 'kaputt-judge:1b': 'judgebad'}
+    with _bench_environment(), _MockOllama(behaviors) as mock:
+        tasks = llmtop_bench.select_tasks('full', ['zusammenfassen', 'schreiben'])
+        session = llmtop_bench.BenchRunner(
+            mock.url, ['gut:1b'], tasks, use_nvidia=False, baseline_s=0, sampler_interval=0.2,
+            judge_model='kaputt-judge:1b').run()
+        model = session['models'][0]
+        assert session['status'] == 'completed' and model['scores']['judge'] is None
+        assert all(t.get('judge') is None for t in model['tasks'])
+        assert 'Judge' not in [c[0] for c in llmtop_bench.active_columns(session['models'])]
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock:
+        tasks = llmtop_bench.select_tasks('full', ['zusammenfassen'])
+        session = llmtop_bench.BenchRunner(mock.url, ['gut:1b'], tasks, use_nvidia=False, baseline_s=0,
+                                           sampler_interval=0.2).run()
+        assert session['judge'] is None
+        rated = llmtop_bench.judge_session(mock.url, session, 'gut:1b')
+        assert rated == 0 and any('sich selbst' in w for w in session['warnings'])
+
+
+def test_bench_cli_judge_and_rejudge():
+    original = llmtop_bench.BASELINE_SECONDS
+    llmtop_bench.BASELINE_SECONDS = 0
+    try:
+        with _bench_environment(), _MockOllama({'gut:1b': 'good', 'richter:1b': 'judge1'}) as mock:
+            code, out, err = _bench_cli(['--bench', '--host', mock.url, '--no-nvidia', '--bench-models', 'gut:1b',
+                                         '--bench-categories', 'zusammenfassen', '--bench-judge', 'richter:1b'])
+            assert code == 0 and '== Judge richter:1b' in err and 'Judge: richter:1b' in out
+            assert llmtop_bench.load_sessions()[0]['models'][0]['scores']['judge'] == 0.0
+            # nachträgliche Bewertung mit anderem Judge ersetzt die Judge-Werte
+            mock.behaviors['richter2:1b'] = 'judge5'
+            code, out, err = _bench_cli(['--bench-rejudge', 'last', '--bench-judge', 'richter2:1b',
+                                         '--host', mock.url])
+            assert code == 0 and 'Judge: richter2:1b' in out
+            stored = llmtop_bench.load_sessions()
+            assert len(stored) == 1 and stored[0]['models'][0]['scores']['judge'] == 100.0
+            for argv, text in ((['--bench-rejudge', 'last', '--host', mock.url], '--bench-judge'),
+                               (['--bench-rejudge', 'last', '--bench-judge', 'fehlt:1b', '--host', mock.url], 'nicht installiert'),
+                               (['--bench-rejudge', 'zzz', '--bench-judge', 'richter:1b', '--host', mock.url], 'nicht gefunden'),
+                               (['--bench', '--host', mock.url, '--bench-models', 'gut:1b', '--bench-judge', 'x:1b'],
+                                'nicht installiert')):
+                code, _out, err = _bench_cli(argv)
+                assert code == 1 and text in err, argv
+    finally:
+        llmtop_bench.BASELINE_SECONDS = original
+    code, _out, err = _bench_cli(['--bench-judge', 'x'])
+    assert code == 2 and 'nur mit --bench' in err
+
+
+def test_bench_select_key_cycles_judge():
+    state = _bench_state(judge='b:2b')
+    assert state['judge'] == 'b:2b' and _bench_state(judge='zzz')['judge'] is None
+    handle = llmtop_bench.handle_select_key
+    handle(state, ord('j'))
+    assert state['judge'] == 'c:3b'
+    handle(state, ord('j'))
+    assert state['judge'] is None
+    handle(state, ord('j'))
+    assert state['judge'] == 'a:1b'
+    screen = BenchScreen(24, 100)
+    llmtop_bench.draw_select(screen, state, BENCH_COLORS)
+    assert 'Judge a:1b' in screen.text() and screen.oob == []
 
 
 def run_all():

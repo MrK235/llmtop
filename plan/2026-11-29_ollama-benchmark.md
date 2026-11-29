@@ -362,3 +362,13 @@ Aufrufer zurückgegeben, aber nicht in die Run-History geschrieben.
 - Bench-Modus funktioniert bei 40×18; Haupt-TUI, `--chat`, `--generate`,
   Collector und bestehende Optionen bleiben unverändert.
 - `python3 test_llmtop.py` und alle Prüfungen aus AGENTS.md §2 bestehen.
+
+## Umsetzungsstand (Release 2.5.0)
+
+Alle fünf Schritte sind umgesetzt. Abweichungen vom Plan:
+
+- Exit-Code bei falschen Argumenten ist `2` (argparse), sonst `0`, `1`, `130`.
+- `--bench-rejudge` und `--bench-judge` sind in der Request-Gruppe beziehungsweise als Modifikator umgesetzt; in der Auswahl wechselt `j` das Judge-Modell.
+- Die Zusammenfassungs-Aufgabe hat rund 270 statt 400 Wörter; der Langkontext-Text rund 14 000 Zeichen.
+- Der RAPL-Leser wird für die Sitzung geteilt und nicht je Anfrage neu gestartet.
+- Offen: Lauf mit echten Modellen und Energiequellen, Kalibrierung des Langkontext-Textes gegen den Kontext von 8 192 Token.

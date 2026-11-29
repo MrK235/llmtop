@@ -9,7 +9,7 @@ import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.4.1"  # Single Source of Truth; History in version.md
+VERSION = "2.5.0"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -179,6 +179,8 @@ def main(argv=None):
     request_group.add_argument("--bench", action="store_true", help="Benchmark für lokale Ollama-Modelle ausführen")
     request_group.add_argument("--bench-list", action="store_true", help="gespeicherte Benchmark-Sitzungen auflisten")
     request_group.add_argument("--bench-show", metavar="ID", help="Ergebnisbericht einer Sitzung ('last' oder ID-Präfix)")
+    request_group.add_argument("--bench-rejudge", metavar="ID", help="gespeicherte Antworten einer Sitzung nachträglich mit --bench-judge bewerten")
+    ap.add_argument("--bench-judge", metavar="MODELL", help="Judge-Modell für offene Aufgaben (getrennt von der Qualität)")
     ap.add_argument("--bench-models", metavar="A,B", help="Modelle für --bench (kommagetrennt oder 'all')")
     ap.add_argument("--bench-categories", metavar="X,Y", help="Kategorien einschränken; Standard alle")
     ap.add_argument("--bench-profile", choices=("quick", "full"), help="Aufgabenumfang; Standard quick")
@@ -203,6 +205,8 @@ def main(argv=None):
         ap.error("--energy-rapl-sudo ist nur mit --chat, --generate oder --bench möglich")
     bench_options = (args.bench_models, args.bench_categories, args.bench_profile, args.bench_repeat,
                      args.bench_no_exec or None, args.bench_cooldown)
+    if args.bench_judge is not None and not (args.bench or args.bench_rejudge):
+        ap.error("--bench-judge ist nur mit --bench oder --bench-rejudge möglich")
     if any(option is not None for option in bench_options) and not args.bench:
         ap.error("--bench-models, --bench-categories, --bench-profile, --bench-repeat, "
                  "--bench-no-exec und --bench-cooldown sind nur mit --bench möglich")
@@ -212,7 +216,7 @@ def main(argv=None):
         ap.error("--bench-cooldown muss zwischen 0 und 3600 Sekunden liegen")
     is_tui = not (args.install_open_webui_adapter or args.install_hermes_adapter or args.collector or args.emit
                   or args.chat or args.generate or args.once or args.rapl_helper
-                  or args.bench or args.bench_list or args.bench_show
+                  or args.bench or args.bench_list or args.bench_show or args.bench_rejudge
                   or args.setup or args.discover or args.reset_setup)
     bench_interactive = bool(args.bench and not args.once and sys.stdin.isatty() and sys.stdout.isatty())
     is_tui = is_tui or bench_interactive
@@ -309,12 +313,14 @@ def main(argv=None):
         except (OSError, PermissionError, ValueError, urllib.error.URLError) as exc:
             sys.stderr.write(f"Ollama-Run fehlgeschlagen: {type(exc).__name__}: {exc}\n")
             return 2
-    if args.bench_list or args.bench_show or args.bench:
+    if args.bench_list or args.bench_show or args.bench or args.bench_rejudge:
         import llmtop_bench
         if args.bench_list:
             return llmtop_bench.cli_list()
         if args.bench_show:
             return llmtop_bench.cli_show(args.bench_show)
+        if args.bench_rejudge:
+            return llmtop_bench.cli_rejudge(host, args.bench_rejudge, args.bench_judge)
         categories = ([c.strip() for c in args.bench_categories.split(",") if c.strip()]
                       if args.bench_categories else None)
         rapl_reader = None
@@ -325,13 +331,15 @@ def main(argv=None):
             if bench_interactive:
                 preset = {"models": args.bench_models, "categories": categories,
                           "profile": args.bench_profile, "repeat": args.bench_repeat,
-                          "execute": not args.bench_no_exec, "cooldown": args.bench_cooldown}
+                          "execute": not args.bench_no_exec, "cooldown": args.bench_cooldown,
+                          "judge": args.bench_judge}
                 return llmtop_bench.run_tui(host, preset, use_nvidia=not args.no_nvidia,
                                             rapl_reader=rapl_reader, version=VERSION)
             return llmtop_bench.cli_run(
                 host, args.bench_models, categories, args.bench_profile or "quick",
                 args.bench_repeat or 1, not args.bench_no_exec, args.bench_cooldown or 0.0,
-                use_nvidia=not args.no_nvidia, rapl_reader=rapl_reader)
+                use_nvidia=not args.no_nvidia, rapl_reader=rapl_reader,
+                judge=args.bench_judge)
         except (OSError, PermissionError) as exc:
             sys.stderr.write(f"Benchmark fehlgeschlagen: {type(exc).__name__}: {exc}\n")
             return 1

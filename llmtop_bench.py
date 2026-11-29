@@ -1071,7 +1071,7 @@ class BenchRunner:
     def __init__(self, host, models, tasks, repeat=1, use_nvidia=True, rapl_reader=None,
                  execute=True, cooldown=0.0, baseline_s=5.0, cancel_event=None,
                  on_event=None, store_path=None, profile="quick", sampler_interval=1.0,
-                 task_timeout=TASK_TIMEOUT):
+                 task_timeout=TASK_TIMEOUT, judge_model=None):
         self.host = llmtop_sources.normalize_host(host)
         self.models = list(models)
         self.tasks = list(tasks)
@@ -1087,6 +1087,7 @@ class BenchRunner:
         self.profile = profile
         self.sampler_interval = sampler_interval
         self.task_timeout = task_timeout
+        self.judge_model = judge_model
         self.session = None
         self.sampler = None
 
@@ -1268,12 +1269,116 @@ class BenchRunner:
                 self._run_model(infos[name], sampler, bench_id)
                 if index < len(self.models) - 1 and not self._wait(self.cooldown):
                     break
+            if self.judge_model and not self.cancel.is_set() and self.session["models"]:
+                self._emit(type="judge_start", model=self.judge_model)
+                judge_session(self.host, self.session, self.judge_model, self.cancel, self.on_event)
         finally:
             sampler.stop()
             self.session["status"] = "aborted" if self.cancel.is_set() else "completed"
             self._persist()
             self._emit(type="done", session=self.session)
         return self.session
+
+
+# ------------------------------------------------------------------- Judge --
+
+JUDGE_CRITERIA = ("korrektheit", "vollstaendigkeit", "format", "sprache")
+JUDGE_SYSTEM = ("Du bist ein strenger, fairer Prüfer. Bewerte die Antwort eines Modells auf eine "
+                "Aufgabe. Vergib je Kriterium eine ganze Zahl von 1 (sehr schlecht) bis 5 "
+                "(ausgezeichnet): korrektheit (inhaltlich richtig, keine Erfindungen), "
+                "vollstaendigkeit (alle geforderten Punkte), format (Vorgaben zu Form und Länge "
+                "eingehalten), sprache (fehlerfreies, passendes Deutsch). Antworte ausschließlich "
+                "mit einem JSON-Objekt mit diesen vier Zahlen und einem kurzen Feld begruendung "
+                "(höchstens ein Satz).")
+JUDGE_SCHEMA = {"type": "object",
+                "properties": dict({k: {"type": "integer", "minimum": 1, "maximum": 5}
+                                    for k in JUDGE_CRITERIA}, begruendung={"type": "string"}),
+                "required": list(JUDGE_CRITERIA) + ["begruendung"]}
+MAX_JUDGE_ERRORS = 3
+
+
+def build_judge_payload(judge_model, task, answer):
+    """Anfrage an das Judge-Modell: feste Optionen, strukturierte JSON-Antwort."""
+    content = f"AUFGABE:\n{task['prompt']}\n\nANTWORT DES MODELLS:\n{answer}"
+    return {"model": judge_model, "stream": False, "keep_alive": KEEP_ALIVE,
+            "messages": [{"role": "system", "content": JUDGE_SYSTEM},
+                         {"role": "user", "content": content}],
+            "format": JUDGE_SCHEMA,
+            "options": dict(OPTIONS, num_predict=400)}
+
+
+def parse_judge(text):
+    """Liest die Judge-Antwort; Ergebnis `{score 0..1, scores, reason}` oder None."""
+    data = _json_object(clean_answer(text)) if isinstance(text, str) else None
+    if data is None:
+        return None
+    scores = {}
+    for key in JUDGE_CRITERIA:
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= value <= 5:
+            return None
+        scores[key] = int(round(value))
+    mean = sum(scores.values()) / len(scores)
+    reason = data.get("begruendung") if isinstance(data.get("begruendung"), str) else ""
+    return {"score": round((mean - 1.0) / 4.0, 3), "scores": scores, "reason": reason[:200]}
+
+
+def judge_answer(host, judge_model, task, answer, timeout=300.0):
+    """Bewertet eine Antwort; wirft bei Netzwerk- oder Formatfehlern."""
+    response = _post_json(host, "/api/chat", build_judge_payload(judge_model, task, answer),
+                          timeout=timeout)
+    message = response.get("message") if isinstance(response.get("message"), dict) else {}
+    result = parse_judge(message.get("content"))
+    if result is None:
+        raise ValueError("Judge lieferte keine gültige Bewertung")
+    return result
+
+
+def judge_session(host, session, judge_model, cancel=None, on_event=None):
+    """Bewertet die Antworten aller Aufgaben mit `judge: true` und speichert Judge-Werte.
+
+    Die Judge-Werte stehen getrennt von der Qualität (`scores.judge`); sie fließen
+    nie in `quality` ein. Rückgabe ist die Anzahl bewerteter Antworten.
+    """
+    cancel = cancel or threading.Event()
+    catalog = {t["id"]: t for t in SUITE}
+    session["judge"] = {"model": judge_model, "rubric_version": RUBRIC_VERSION}
+    warnings = session.setdefault("warnings", [])
+    if judge_model in [m.get("model") for m in session.get("models", [])]:
+        note = f"Judge {judge_model} bewertet auch sich selbst; Judge-Werte sind verzerrt"
+        if note not in warnings:
+            warnings.append(note)
+    rated, errors = 0, 0
+    for model in session.get("models", []):
+        values = []
+        for entry in model.get("tasks", []):
+            task = catalog.get(entry.get("task_id"))
+            if task is None or not task.get("judge") or not entry.get("answer"):
+                continue
+            if cancel.is_set() or errors >= MAX_JUDGE_ERRORS:
+                break
+            try:
+                entry["judge"] = judge_answer(host, judge_model, task, entry["answer"])
+                values.append(entry["judge"]["score"])
+                rated += 1
+                errors = 0
+            except Exception as exc:
+                entry["judge"] = None
+                errors += 1
+                log.debug("Judge-Fehler: %s", exc)
+            if on_event is not None:
+                on_event({"type": "judge_done", "model": model.get("model"),
+                          "task_id": entry.get("task_id"), "judge": entry.get("judge")})
+        judge_value = round(100.0 * sum(values) / len(values), 1) if values else None
+        if isinstance(model.get("summary"), dict):
+            model["summary"]["judge"] = judge_value
+        scores = model.get("scores")
+        if isinstance(scores, dict):
+            scores["judge"] = judge_value
+    if errors >= MAX_JUDGE_ERRORS:
+        warnings.append("Judge wegen wiederholter Fehler abgebrochen")
+    unload_model(host, judge_model)
+    return rated
 
 
 # --------------------------------------------------------- Textausgabe/CLI --
@@ -1321,6 +1426,7 @@ RESULT_COLUMNS = (
     # (Kennung, Kopf, Breite, Ausrichtung, Zellenfunktion)
     ("modell", "Modell", 18, "<", lambda m, _d: _name(m.get("model"), 18)),
     ("qualitaet", "Qual.", 5, ">", lambda m, _d: _num(_summary(m).get("quality"), ".1f")),
+    ("judge", "Judge", 5, ">", lambda m, _d: _num(_summary(m).get("judge"), ".1f")),
     ("tps", "Tok/s", 6, ">", lambda m, _d: _num(_summary(m).get("decode_tps_med"), ".1f")),
     ("ttft", "TTFT", 6, ">", lambda m, _d: _num(_summary(m).get("ttft_med_s"), ".2f", "s")),
     ("prefill", "Prefill", 8, ">", lambda m, _d: _prefill(_summary(m).get("prefill_tps_med"))),
@@ -1334,6 +1440,21 @@ DELTA_COLUMNS = {
     "dq": ("dq", "ΔQual", 6, ">", lambda m, d: _num((d or {}).get("quality"), "+.1f")),
     "dt": ("dt", "ΔTok/s", 7, ">", lambda m, d: _num((d or {}).get("decode_tps"), "+.1f")),
 }
+
+
+def active_columns(models, compare=False):
+    """Alle Spalten; Judge nur mit Judge-Werten, Differenzspalten nur im Vergleich."""
+    has_judge = any(_summary(m).get("judge") is not None for m in models)
+    columns = []
+    for column in RESULT_COLUMNS:
+        if column[0] == "judge" and not has_judge:
+            continue
+        columns.append(column)
+        if compare and column[0] == "qualitaet":
+            columns.append(DELTA_COLUMNS["dq"])
+        if compare and column[0] == "tps":
+            columns.append(DELTA_COLUMNS["dt"])
+    return columns
 
 
 def result_header(columns):
@@ -1358,6 +1479,9 @@ def format_results(session, detail=False):
                  _num(hardware.get("ram_gb"), ".0f", " GB RAM", none=None),
                  ("Ollama " + hardware["ollama_version"]) if hardware.get("ollama_version") else None)
                  if x) or "Hardware: n/a"]
+    if isinstance(session.get("judge"), dict):
+        lines.append(f"Judge: {session['judge'].get('model')} (Raster v{session['judge'].get('rubric_version')}; "
+                     "getrennt von Qualität)")
     options = session.get("options") or {}
     lines.append(f"Optionen: Temperatur {options.get('temperature')}, Seed {options.get('seed')}, "
                  f"Kontext {options.get('num_ctx')}, Wiederholungen {options.get('repeat', 1)}"
@@ -1367,7 +1491,7 @@ def format_results(session, detail=False):
     if not models:
         lines.append("Keine Modelle bewertet.")
         return lines
-    columns = [c for c in RESULT_COLUMNS]
+    columns = active_columns(models)
     lines += ["", result_header(columns)]
     for model in models:
         lines.append(result_row(model, columns))
@@ -1392,6 +1516,9 @@ def format_results(session, detail=False):
                 tps = _num((task.get("metrics") or {}).get("decode_tps"), ".1f", " tok/s")
                 lines.append(f"  {task.get('task_id', '?'):<18} #{task.get('rep', 1)} "
                              f"{_num(task.get('score'), '.2f'):>5}  {task.get('check', '')[:60]}  {tps}")
+                if isinstance(task.get("judge"), dict):
+                    lines.append(f"    Judge {_num(task['judge'].get('score'), '.2f')}: "
+                                 f"{task['judge'].get('reason', '')[:80]}")
     return lines
 
 
@@ -1442,6 +1569,12 @@ def progress_printer(stream):
             tps = _num((entry.get("metrics") or {}).get("decode_tps"), ".1f", " tok/s")
             print(f"[{event['number']}/{event['total']}] {entry['task_id']} "
                   f"{_num(entry['score'], '.2f'):>5}  {entry['check'][:70]}  {tps}", file=stream, flush=True)
+        elif kind == "judge_start":
+            print(f"== Judge {event['model']}", file=stream, flush=True)
+        elif kind == "judge_done":
+            judge = event.get("judge") or {}
+            print(f"   {event['model']} · {event['task_id']} Judge "
+                  f"{_num(judge.get('score'), '.2f')}", file=stream, flush=True)
         elif kind == "model_done":
             summary = event["record"].get("summary") or {}
             print(f"   Qualität {_num(summary.get('quality'), '.1f')} · "
@@ -1482,9 +1615,41 @@ def cli_show(ref, out=None, err=None):
     return 0
 
 
+def cli_rejudge(host, ref, judge, out=None, err=None, store_path=None):
+    """Bewertet gespeicherte Antworten einer Sitzung nachträglich mit einem Judge-Modell."""
+    out, err = out or sys.stdout, err or sys.stderr
+    host = llmtop_sources.normalize_host(host)
+    try:
+        session = find_session(load_sessions(store_path), ref)
+        if not judge:
+            raise ValueError("--bench-rejudge benötigt --bench-judge MODELL")
+        if judge not in [m["name"] for m in list_models(host)]:
+            raise ValueError(f"Judge-Modell {judge} ist nicht installiert")
+    except ValueError as exc:
+        print(f"Judge-Lauf nicht gestartet: {exc}", file=err)
+        return 1
+    cancel = threading.Event()
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.update(rated=judge_session(host, session, judge, cancel, progress_printer(err))),
+        name="llmtop-bench-judge", daemon=True)
+    worker.start()
+    while worker.is_alive():
+        try:
+            worker.join(0.2)
+        except KeyboardInterrupt:
+            cancel.set()
+            print("Abbruch angefordert", file=err, flush=True)
+    save_session(session, store_path)
+    print("\n".join(format_results(session)), file=out)
+    if cancel.is_set():
+        return EXIT_ABORTED
+    return 0 if result.get("rated") else 1
+
+
 def cli_run(host, models=None, categories=None, profile="quick", repeat=1, execute=True,
             cooldown=0.0, use_nvidia=True, rapl_reader=None, out=None, err=None,
-            baseline_s=None, store_path=None):
+            baseline_s=None, store_path=None, judge=None):
     """Textmodus: führt den Benchmark aus; Exit 0 Erfolg, 1 Fehler, 130 Abbruch."""
     out, err = out or sys.stdout, err or sys.stderr
     host = llmtop_sources.normalize_host(host)
@@ -1492,7 +1657,10 @@ def cli_run(host, models=None, categories=None, profile="quick", repeat=1, execu
         tasks = select_tasks(profile, categories)
         if not tasks:
             raise ValueError("Keine Aufgaben für die gewählten Kategorien")
-        names = resolve_models(models, list_models(host))
+        installed = list_models(host)
+        names = resolve_models(models, installed)
+        if judge and judge not in [m["name"] for m in installed]:
+            raise ValueError(f"Judge-Modell {judge} ist nicht installiert")
     except ValueError as exc:
         print(f"Benchmark nicht gestartet: {exc}", file=err)
         return 1
@@ -1501,7 +1669,7 @@ def cli_run(host, models=None, categories=None, profile="quick", repeat=1, execu
                          rapl_reader=rapl_reader, execute=execute, cooldown=cooldown,
                          baseline_s=BASELINE_SECONDS if baseline_s is None else baseline_s,
                          cancel_event=cancel, on_event=progress_printer(err),
-                         store_path=store_path, profile=profile)
+                         store_path=store_path, profile=profile, judge_model=judge)
     result = {}
     worker = threading.Thread(target=lambda: result.update(session=runner.run()),
                               name="llmtop-bench", daemon=True)
@@ -1533,7 +1701,7 @@ def cli_run(host, models=None, categories=None, profile="quick", repeat=1, execu
 # Zeilenaufbau sind reine Funktionen; gezeichnet wird mit den Helfern der TUI.
 
 MIN_WIDTH, MIN_HEIGHT = 40, 18
-RESULT_SORT_COLUMNS = ("modell", "qualitaet", "tps", "ttft", "prefill", "load", "j1k", "vram", "qwh")
+RESULT_SORT_COLUMNS = ("modell", "qualitaet", "judge", "tps", "ttft", "prefill", "load", "j1k", "vram", "qwh")
 KEY_ENTER_CODES = (10, 13, getattr(curses, "KEY_ENTER", 343))
 DEFAULT_SECONDS_PER_TASK = 15.0
 SECONDS_PER_MODEL_OVERHEAD = 12.0
@@ -1605,6 +1773,7 @@ def new_state(host, use_nvidia=True, preset=None, installed=None, version=None):
         "categories": [c for c in CATEGORIES if c in categories],
         "profile": preset.get("profile") or "quick", "repeat": preset.get("repeat") or 1,
         "execute": preset.get("execute", True), "cooldown": preset.get("cooldown") or 0.0,
+        "judge": preset.get("judge") if preset.get("judge") in names else None,
         "message": "", "sessions": [], "session": None, "runner": None, "thread": None,
         "progress": {}, "last_entry": None, "started_mono": None, "cancelling": False,
         "result_cursor": 0, "result_offset": 0, "sort": "qualitaet", "descending": True,
@@ -1665,6 +1834,10 @@ def handle_select_key(state, key):
         state["repeat"] = max(1, state["repeat"] - 1)
     elif key in (ord("e"), ord("E")):
         state["execute"] = not state["execute"]
+    elif key in (ord("j"), ord("J")):
+        choices = [None] + [m["model"] for m in models]
+        index = choices.index(state["judge"]) if state["judge"] in choices else 0
+        state["judge"] = choices[(index + 1) % len(choices)]
     elif key in (ord("r"), ord("R")):
         return "rescan"
     elif key in (ord("l"), ord("L")):
@@ -1692,7 +1865,7 @@ def _sort_value(model, column):
     summary = _summary(model)
     if column == "modell":
         return str(model.get("model", "")).casefold()
-    return {"qualitaet": summary.get("quality"), "tps": summary.get("decode_tps_med"),
+    return {"qualitaet": summary.get("quality"), "judge": summary.get("judge"), "tps": summary.get("decode_tps_med"),
             "ttft": summary.get("ttft_med_s"), "prefill": summary.get("prefill_tps_med"),
             "load": (model.get("cold") or {}).get("load_s"), "j1k": summary.get("j_per_1k_out_med"),
             "vram": model.get("vram_peak_mb"), "qwh": summary.get("quality_per_wh")}.get(column)
@@ -1807,6 +1980,7 @@ def model_overlay_lines(model):
               f" · TTFT {_num(summary.get('ttft_med_s'), '.2f', ' s')} · Prefill {_prefill(summary.get('prefill_tps_med'))}", False),
              (f"Kaltstart: Load {_num(cold.get('load_s'), '.1f', ' s')} · TTFT {_num(cold.get('ttft_s'), '.2f', ' s')}"
               f" · im VRAM {_num(model.get('offload_gpu_pct'), '.0f', ' %')} · VRAM-Spitze {_vram(model.get('vram_peak_mb'))}", False),
+             (f"Judge {_num(summary.get('judge'), '.1f')} (getrennt von Qualität)", False),
              (f"Energie {_num(summary.get('energy_wh'), '.3f', ' Wh')} · {_num(summary.get('j_per_1k_out_med'), '.0f', ' J je 1k Ausgabe-Token')}"
               f" · Q/Wh {_num(summary.get('quality_per_wh'), '.0f')}", False),
              ("", False), ("Aufgaben", True)]
@@ -1821,6 +1995,9 @@ def model_overlay_lines(model):
             _num(metrics.get("j_per_1k_out"), ".0f", " J/1k", none="")) if x)
         if detail:
             lines.append(("    " + detail, False))
+        if isinstance(task.get("judge"), dict):
+            lines.append((f"    Judge {_num(task['judge'].get('score'), '.2f')} {task['judge'].get('scores')}: "
+                          f"{task['judge'].get('reason', '')}", False))
         answer = " ".join(str(task.get("answer") or "").split())
         if answer:
             lines.append(("    Antwort: " + answer[:120], False))
@@ -1903,12 +2080,12 @@ def draw_select(scr, state, colors):
     row += 1 + len(rows)
     minutes = estimate_seconds(tasks, state["repeat"], len(state["selected"]), state["sessions"]) / 60.0
     settings = (f"Profil {state['profile']} · Wdh. {state['repeat']} · Code {'ja' if state['execute'] else 'nein'}"
-                f" · {len(state['selected'])} Modelle · ~{max(1, round(minutes))} min")
+                f" · Judge {state['judge'] or '–'} · {len(state['selected'])} Modelle · ~{max(1, round(minutes))} min")
     add(scr, row, 0, settings, colors["structure"])
     if state["message"]:
         add(scr, row + 1, 0, state["message"], colors["error"])
-    footer = ("Leertaste wählen · Tab Bereich · p Profil · +/- Wdh. · Enter Start · q Ende" if not compact
-              else "Space Tab p +/- Enter q")
+    footer = ("Leertaste wählen · Tab Bereich · p Profil · +/- Wdh. · j Judge · Enter Start · q Ende"
+              if not compact else "Space Tab p +/- j Enter q")
     add(scr, h - 1, 0, footer, colors["secondary"])
     scr.refresh()
 
@@ -1989,12 +2166,9 @@ def draw_run(scr, state, colors):
     scr.refresh()
 
 
-def result_columns(width, compare=False):
+def result_columns(width, compare=False, models=()):
     """Wählt die Spalten, die in die Breite passen (Reihenfolge = Priorität)."""
-    columns = [c for c in RESULT_COLUMNS]
-    if compare:
-        columns.insert(2, DELTA_COLUMNS["dq"])
-        columns.insert(4, DELTA_COLUMNS["dt"])
+    columns = active_columns(models, compare)
     chosen, used = [], 0
     for column in columns:
         needed = column[2] + (1 if chosen else 0)
@@ -2017,8 +2191,8 @@ def draw_result(scr, state, colors):
                    f"{suite.get('profile', '?')} · {STATUS_TEXT.get(session.get('status'), session.get('status'))}",
         colors["structure"])
     deltas = compare_deltas(session, state["previous"]) if state["compare"] else {}
-    columns = result_columns(w, bool(deltas))
     models = sorted_models(session, state["sort"], state["descending"])
+    columns = result_columns(w, bool(deltas), models)
     add(scr, 1, 0, result_header(columns), colors["structure"])
     compact = _compact(scr)
     detail_rows = 0 if compact else 6
@@ -2105,10 +2279,13 @@ def _start_run(state, rapl_reader, cooldown, lock):
                                      ("model", "task_id", "rep", "number", "total")}
             elif kind == "task_done":
                 state["last_entry"] = event["entry"]
+            elif kind == "judge_start":
+                state["progress"] = dict(state["progress"], model=event["model"], task_id="Judge-Bewertung")
     runner = BenchRunner(state["host"], models, tasks, repeat=state["repeat"],
                          use_nvidia=state["use_nvidia"], rapl_reader=rapl_reader,
                          execute=state["execute"], cooldown=cooldown, on_event=handler,
-                         profile=state["profile"], baseline_s=BASELINE_SECONDS)
+                         profile=state["profile"], baseline_s=BASELINE_SECONDS,
+                         judge_model=state["judge"])
     state.update(runner=runner, phase="run", progress={}, last_entry=None, session=None,
                  started_mono=time.monotonic(), cancelling=False, message="")
     thread = threading.Thread(target=runner.run, name="llmtop-bench", daemon=True)

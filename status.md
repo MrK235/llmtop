@@ -1,8 +1,22 @@
 # status.md — llmtop
 
-**Version 2.4.1** · Stand 29.11.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.0** · Stand 29.11.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
+
+`llmtop --bench` führt einen festen, versionierten Aufgabenkatalog (10 Kategorien,
+`quick` 9 und `full` 18 Aufgaben) sequenziell gegen ausgewählte lokale Ollama-
+Modelle aus. Alle Modelle erhalten dieselben Anfragen und Optionen; die
+`suite_id` hält fest, welche Ergebnisse vergleichbar sind. Erfasst werden
+Kaltstart, TTFT, Prefill- und Decode-Rate, Energie je Quelle, VRAM-Anteil und
+-Spitze, Auslastung und Temperatur. Deterministische Prüfer bewerten jede
+Aufgabe mit 0 bis 1; ein optionales Judge-Modell bewertet offene Aufgaben
+getrennt von der Qualität. Die Ansicht (Auswahl, Lauf, Ergebnis mit Overlay und
+Vergleich) läuft in `llmtop_bench.py` ab 40×18; ohne Terminal oder mit `--once`
+gibt der Textmodus denselben Bericht aus. Sitzungen stehen begrenzt in
+`bench.jsonl`; Bench-Runs erscheinen inhaltsfrei in der Run-History. Der
+Benchmark wurde bisher gegen einen Mock-Ollama und in einem Pseudo-Terminal
+geprüft; ein Lauf mit echten Modellen und Energiequellen steht noch aus.
 
 Open-WebUI-Runs übernehmen beim Start den letzten bekannten Kontext derselben
 Chat-/Session-ID. Liegt im Request bereits ein neuer expliziter
@@ -76,6 +90,16 @@ Darstellung mit System- und GPU-Kernwerten, Modellanzahl, Ollama-Status und Hist
 
 ## Weiterhin bekannte Grenzen
 
+- Benchmark: Ergebnisse gelten nur für die eigene Hardware, Ollama-Version und
+  `suite_id`. Der Faktenanteil ist klein; Trainingsdaten-Kontamination ist nicht
+  ausschließbar. Thinking-Modelle können ihr Ausgabelimit beim Nachdenken
+  aufbrauchen und erhalten 0 Punkte (Hinweis „Tokenlimit erreicht“). Der Judge
+  ist selbst ein Modell, fließt nicht in die Qualität ein und kann irren.
+  Die Code-Sandbox (`-I -S`, Ressourcenlimits) isoliert weder Netzwerk noch
+  Dateisystem; `--bench-no-exec` schaltet die Ausführung ab. Die Energiemessung
+  startet je Anfrage einen eigenen Sampler und ist bei sehr kurzen Antworten
+  ungenau; Wiederholungen mit `--bench-repeat` mitteln das. Jede Aufgabe belegt
+  einen der 500 Plätze der Run-History.
 - Der Kontextbalken verwendet Prompt- plus Ausgabetoken. Das Limit stammt aus `options.num_ctx` oder wird für passende Runs zuverlässig aus `context_length` des aktuell geladenen Modells in `/api/ps` übernommen und in der Run-History nachgetragen. Ein serverseitiger KV-Cache ist nicht separat sichtbar. Wenn der Provider Usage bereits während des Streams liefert, wird der Liveverbrauch aktualisiert; andernfalls bleibt er bis zum Abschluss unbekannt.
 
 - GPU-Auslastung ist geräteweit und nicht exklusiv Ollama zurechenbar.

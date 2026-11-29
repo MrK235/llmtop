@@ -5,7 +5,7 @@
 
 ![llmtop-Beispielansicht](assets/llmtop-screenshot.png)
 
-> **Version 2.4.1** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.0** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -23,6 +23,8 @@ werden nicht gespeichert.
 - Hermes/custom-Runs zeigen den bekannten Modellnamen direkt in Quelle und History
 - JSONL-Speicherung mit begrenzter Größe und atomarem Schreiben
 - optionale Run-Energiequellen: CPU-RAPL, AMD-sysfs und NVIDIA-`nvidia-smi`
+- Benchmark für lokale Ollama-Modelle (`--bench`): fester Aufgabenkatalog, Metriken
+  und geprüfte Qualität, mit eigener TUI-Ansicht oder als Text
 
 ## Voraussetzungen
 
@@ -54,7 +56,7 @@ nur die Python-Dateien, installiert sie nach `/usr/lib/llmtop` und legt den
 Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.4.1_all.deb
+sudo apt install ./llmtop_2.5.0_all.deb
 llmtop --version
 ```
 
@@ -74,6 +76,17 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--chat JSON` | direkten Streaming-Request an `/api/chat` instrumentieren |
 | `--generate JSON` | direkten Streaming-Request an `/api/generate` instrumentieren |
 | `--energy-rapl-sudo` | bei `--chat`/`--generate` CPU-RAPL über vorhandenes sudo-Caching lesen |
+| `--bench` | Benchmark für lokale Ollama-Modelle ausführen (siehe [Benchmark](#benchmark-für-lokale-modelle)) |
+| `--bench-models A,B` | Modelle für `--bench` (kommagetrennt oder `all`); im Textmodus Pflicht, in der TUI Vorauswahl |
+| `--bench-categories X,Y` | Kategorien einschränken; Standard alle |
+| `--bench-profile quick\|full` | Aufgabenumfang; Standard `quick` |
+| `--bench-repeat N` | Wiederholungen je Aufgabe (1–10); Standard 1 |
+| `--bench-judge MODELL` | optionales Judge-Modell für offene Aufgaben |
+| `--bench-no-exec` | Code-Aufgaben nicht ausführen, nur Syntax prüfen |
+| `--bench-cooldown S` | Pause in Sekunden zwischen Modellen |
+| `--bench-list` | gespeicherte Benchmark-Sitzungen auflisten |
+| `--bench-show ID` | Bericht einer Sitzung ausgeben (`last` oder ID-Präfix) |
+| `--bench-rejudge ID` | gespeicherte Antworten nachträglich mit `--bench-judge` bewerten |
 | `--collector` | lokalen Collector als blockierenden Dienst starten |
 | `--collector-bind ADRESSE` | Collector-Bind-Adresse; Standard `127.0.0.1` |
 | `--collector-port PORT` | Collector-Port; Standard `11435` |
@@ -97,7 +110,7 @@ python3 llmtop.py --generate '{"model":"qwen3.5:4b","prompt":"Hallo"}'
 python3 llmtop.py --emit event.json
 ```
 
-`--energy-rapl-sudo` ist ausschließlich mit `--chat` oder `--generate`
+`--energy-rapl-sudo` ist ausschließlich mit `--chat`, `--generate` oder `--bench`
 erlaubt. Ohne TTY beendet sich der normale Vollbildmodus mit Exit-Code `1`;
 verwende dann `--once`.
 
@@ -212,6 +225,99 @@ statt einer Schätzung. Die TTFT wird beim ersten inhaltlichen Stream-Delta
 gemessen; die Prefill-Dauer wird nur aus echten Providerwerten übernommen.
 Die Tabellenspalten `PREF` und `TTFT` enthalten ausschließlich Dauerwerte,
 keine kombinierten P-/T-Kürzel.
+
+## Benchmark für lokale Modelle
+
+`llmtop --bench` schickt einen festen, versionierten Aufgabenkatalog unverändert an
+ausgewählte, lokal installierte Ollama-Modelle, erfasst dabei die Run-Metriken und
+prüft anschließend die Qualität der Antworten. Ergebnis ist ein reproduzierbarer
+Vergleich von Qualität, Geschwindigkeit und Energie auf der eigenen Hardware.
+
+```bash
+python3 llmtop.py --bench                                   # TUI: Auswahl, Lauf, Ergebnis
+python3 llmtop.py --bench --bench-models qwen3.5:4b,llama3.2:3b --once   # Textmodus
+python3 llmtop.py --bench --bench-models all --bench-profile full --bench-repeat 3
+python3 llmtop.py --bench --bench-models a:1b --bench-judge b:7b
+python3 llmtop.py --bench-list
+python3 llmtop.py --bench-show last
+```
+
+Mit einem Terminal öffnet `--bench` die eigene Ansicht; mit `--once` oder ohne
+Terminal läuft der Textmodus (Fortschritt auf stderr, Bericht auf stdout).
+Exit-Codes: `0` Erfolg, `1` Fehler (unbekanntes Modell, fehlendes
+`--bench-models`, Ollama nicht erreichbar, kein Modell bewertet), `130` Abbruch
+mit gespeichertem Teilstand; falsche Argumente beendet argparse mit `2`.
+
+### Aufgaben und Fairness
+
+Alle Modelle erhalten dieselben Aufgaben und Einstellungen: Temperatur 0, `top_p` 1,
+Seed 42, Kontext 8192, je Aufgabe festes Ausgabelimit, `keep_alive` 10 m. Die
+Suite hat eine Version und eine Prüfsumme (`suite_id`); Ergebnisse sind nur bei
+gleicher `suite_id` direkt vergleichbar. Modelle laufen nacheinander und werden
+vor jedem Modell und danach entladen. Vor jedem Modell wird der Kaltstart mit einer
+Mini-Anfrage getrennt gemessen und fließt nicht in die Aufgabenmittel ein.
+
+| Kategorie | Prüfung |
+|---|---|
+| Rechnen | Zahl in der Markerzeile `ERGEBNIS:` mit Toleranz |
+| Logik | Zuordnung beziehungsweise Reihenfolge, Teilpunkte je Position |
+| Fakten | Antwortliste mit Alias-Abgleich |
+| Code | Python-Funktion wird extrahiert und mit festen Tests in einem begrenzten Prozess ausgeführt |
+| JSON | gültiges JSON, Schlüssel, Typen und Werte |
+| Anweisung | Formregeln (Anzahl, Wortgrenzen, verbotene Wörter oder Zeichen) einzeln gezählt |
+| Zusammenfassen | Pflichtbegriffe, Längengrenze, Sprache; optional Judge |
+| Langkontext | eingebetteter Wert in langem Text (Nadel) |
+| Werkzeug | `tool_calls` mit Funktionsname und Argumenten; Modelle ohne Werkzeug-Fähigkeit erhalten `n/a` |
+| Schreiben (nur `full`) | formelle E-Mail: Anrede, Gruß, Länge, Sprache, Pflichtinhalte; optional Judge |
+
+`quick` führt eine Aufgabe je Kategorie aus (ohne Schreiben), `full` alle. Jede
+Aufgabe liefert 0,0 bis 1,0 mit kurzer Prüfbegründung; nicht prüfbare Aufgaben
+zählen als `n/a` und gehen nicht in Mittelwerte ein. `Qual.` ist das gleich
+gewichtete Mittel der Kategorien (0–100). Qualität, Tempo und Energie werden
+bewusst nicht zu einer Gesamtnote verrechnet; abgeleitet werden nur Qualität je
+Wh (`Q/Wh`) und je Sekunde.
+
+### Gemessene Werte
+
+Je Aufgabe: Prompt-/Ausgabetoken, Ladezeit, TTFT, Prefill- und Decode-Rate, Energie
+(J je 1 000 Ausgabetoken, je Quelle ohne Addition überlappender Messbereiche),
+VRAM-Spitze, RAM-Spitze, mittlere CPU-/GPU-Auslastung, GPU-Leistung und maximale
+Temperatur. Je Modell: Medianwerte, Kaltstart, Anteil im VRAM (`/api/ps`),
+Quantisierung und Größe. Fehlende Sensoren oder Rechte bleiben `n/a`.
+
+### Judge (optional)
+
+`--bench-judge MODELL` lässt ein lokales Modell die offenen Aufgaben (Zusammenfassen,
+Schreiben) nach festem Raster bewerten: Korrektheit, Vollständigkeit, Format,
+Sprache, je 1–5, mit strukturierter JSON-Antwort bei Temperatur 0. Der Judge
+läuft erst nach allen Modellen. Seine Werte erscheinen getrennt in der Spalte
+`Judge` (0–100) und fließen nie in `Qual.` ein. Bewertet der Judge sich selbst,
+steht eine Warnung in der Sitzung. `--bench-rejudge ID --bench-judge MODELL`
+bewertet gespeicherte Antworten nachträglich neu.
+
+### Ansicht
+
+| Ansicht | Tasten |
+|---|---|
+| Auswahl | `↑`/`↓` Cursor, Leertaste wählen, `Tab` Modelle/Kategorien, `a` alle Modelle, `p` Profil, `+`/`-` Wiederholungen, `e` Code ausführen, `j` Judge, `r` Modelle neu suchen, `l` letzte Sitzung laden, `Enter` Start, `q` Ende |
+| Lauf | `q` bricht ab; der Teilstand wird als `abgebrochen` gespeichert. Anzeige: Fortschritt, aktuelle Aufgabe, Sensorbalken, Häkchen-Raster (✓ voll, ◐ teilweise, ✗ falsch, – n/a) |
+| Ergebnis | `↑`/`↓` Cursor, `Tab`/`Shift-Tab` Sortierspalte, `s` Richtung, `Enter` Detail-Overlay mit allen Aufgaben, `v` Vergleich mit der letzten Sitzung gleicher Suite (Δ Qualität, Δ Tok/s), `n` neuer Lauf, `q` Ende |
+
+Die Ansicht funktioniert ab `40×18`; schmale Terminals blenden Spalten aus.
+
+### Speicherung und Datenschutz
+
+Sitzungen liegen in `$XDG_STATE_HOME/llmtop/bench.jsonl` (Pfad überschreibbar mit
+`LLMTOP_BENCH_FILE`), begrenzt auf 100 Sitzungen beziehungsweise 4 MB, atomar und
+mit privaten Rechten geschrieben. Gespeichert werden Scores, Prüfbegründungen,
+Metriken und die auf 2 000 Zeichen gekürzten Antworten auf die festen
+Benchmark-Aufgaben; Prompts stehen nur im Katalog. Jede Aufgabe erscheint
+zusätzlich als inhaltsfreier Run mit Quelle `Bench` in der Run-History, gruppiert
+nach Sitzung.
+
+Code-Aufgaben laufen in einem eigenen Python-Prozess (`-I -S`, leere Umgebung,
+temporäres Verzeichnis, Limits für CPU-Zeit, Speicher und Dateigröße, Zeitlimit).
+Das ist keine vollständige Isolation; `--bench-no-exec` prüft Code nur auf Syntax.
 
 ## Collector und Adapter
 
@@ -353,6 +459,7 @@ kommen aus `.env` oder der Umgebung:
 | `LLMTOP_HISTORY_FILE` | System-Snapshot-Datei überschreiben |
 | `LLMTOP_RUN_FILE` | Live-Run-Datei überschreiben |
 | `LLMTOP_RUN_HISTORY_FILE` | Run-History-Datei überschreiben |
+| `LLMTOP_BENCH_FILE` | Benchmark-Datei überschreiben |
 | `LLMTOP_OPEN_WEBUI_DB` | optionaler lesender Open-WebUI-Datenbank-Fallback |
 | `XDG_STATE_HOME` | Basisverzeichnis für llmtop-Zustandsdaten |
 | `OPEN_WEBUI_URL` | Open-WebUI-Adresse; wird beim Onboarding automatisch ermittelt |
@@ -364,6 +471,7 @@ Standardpfade:
 $XDG_STATE_HOME/llmtop/history.jsonl
 $XDG_STATE_HOME/llmtop/run.jsonl
 $XDG_STATE_HOME/llmtop/runs.jsonl
+$XDG_STATE_HOME/llmtop/bench.jsonl
 $XDG_STATE_HOME/llmtop/pi-collector.json
 $XDG_STATE_HOME/llmtop/config.json
 $XDG_STATE_HOME/llmtop/llmtop.log       # nur bei --debug im TUI-Modus
@@ -387,7 +495,14 @@ die dauerhafte Run-History bleibt erhalten.
 - Viele geladene Modelle können auf kleinen Terminals aus dem sichtbaren Bereich
   laufen; es gibt keinen separaten Modell-Scrollmodus.
 - Run-History und System-History enthalten keine Prompts oder vollständigen
-  Modellantworten.
+  Modellantworten; nur `bench.jsonl` speichert gekürzte Antworten auf die festen
+  Benchmark-Aufgaben.
+- Benchmark-Ergebnisse gelten nur für die eigene Hardware, Ollama-Version und
+  `suite_id`. Der Faktenanteil ist klein und ersetzt keine öffentlichen
+  Benchmarks; Thinking-Modelle können ihr Ausgabelimit beim Nachdenken
+  aufbrauchen und erhalten dann 0 Punkte. Ein Judge ist selbst ein Modell und
+  kann irren. Die Code-Sandbox begrenzt Ressourcen, isoliert aber weder Netzwerk
+  noch Dateisystem.
 - Der Datenbank-Fallback für Open WebUI ergänzt nur eindeutig zuordenbare Werte.
 
 ## Projektstruktur
@@ -399,6 +514,7 @@ die dauerhafte Run-History bleibt erhalten.
 | `llmtop_metrics.py` | Run-Schema, Collector und History |
 | `llmtop_adapters.py` | Onboarding, Diensterkennung sowie Installation der Open-WebUI-, Pi- und Hermes-Adapter |
 | `llmtop_tui.py` | curses-Rendering und Sampler (Sensor- und Ollama-Thread) |
+| `llmtop_bench.py` | Benchmark: Aufgabenkatalog, Prüfer, Runner, Judge, Textbericht und curses-Ansicht |
 | `open_webui/llmtop_run_metrics.py` | Open-WebUI-Filter |
 | `pi/llmtop_run_metrics.ts` | Pi-Adapter |
 | `status.md` | aktueller Projektstand und Grenzen |
@@ -411,10 +527,11 @@ die dauerhafte Run-History bleibt erhalten.
 Die kleinsten Projektprüfungen sind:
 
 ```bash
-python3 -m py_compile llmtop.py llmtop_sources.py llmtop_metrics.py llmtop_adapters.py llmtop_tui.py
+python3 -m py_compile llmtop.py llmtop_sources.py llmtop_metrics.py llmtop_adapters.py llmtop_tui.py llmtop_bench.py
 python3 llmtop.py --version
 python3 llmtop.py --once
 python3 llmtop.py --once --no-nvidia
+python3 test_llmtop.py
 python3 open_webui/test_llmtop_run_metrics.py
 ```
 
