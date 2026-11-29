@@ -214,6 +214,8 @@ def main(argv=None):
                   or args.chat or args.generate or args.once or args.rapl_helper
                   or args.bench or args.bench_list or args.bench_show
                   or args.setup or args.discover or args.reset_setup)
+    bench_interactive = bool(args.bench and not args.once and sys.stdin.isatty() and sys.stdout.isatty())
+    is_tui = is_tui or bench_interactive
     try:
         configure_logging(args.debug, args.log_file, tui=is_tui)
     except OSError as exc:
@@ -320,6 +322,12 @@ def main(argv=None):
             if args.energy_rapl_sudo:
                 from llmtop_sources import PrivilegedRaplReader
                 rapl_reader = PrivilegedRaplReader.start(os.path.abspath(__file__))
+            if bench_interactive:
+                preset = {"models": args.bench_models, "categories": categories,
+                          "profile": args.bench_profile, "repeat": args.bench_repeat,
+                          "execute": not args.bench_no_exec, "cooldown": args.bench_cooldown}
+                return llmtop_bench.run_tui(host, preset, use_nvidia=not args.no_nvidia,
+                                            rapl_reader=rapl_reader, version=VERSION)
             return llmtop_bench.cli_run(
                 host, args.bench_models, categories, args.bench_profile or "quick",
                 args.bench_repeat or 1, not args.bench_no_exec, args.bench_cooldown or 0.0,

@@ -1488,6 +1488,284 @@ def test_bench_shared_rapl_reader_is_not_stopped_per_run():
     assert Reader.stopped == 0 and runner.rapl_reader.energy_snapshot()['energy_j'] == 1.0
 
 
+class BenchScreen:
+    """Testdouble für curses: zeichnet Aufrufe auf und liefert skriptgesteuerte Tasten."""
+
+    def __init__(self, height=24, width=100, keys=(), state=None, cancel_on_progress=False):
+        self.h, self.w = height, width
+        self.keys = list(keys)
+        self.state = state
+        self.cancel_on_progress = cancel_on_progress
+        self.frames, self.current, self.oob = [], [], []
+
+    def getmaxyx(self):
+        return self.h, self.w
+
+    def erase(self):
+        self.current = []
+
+    def addstr(self, y, x, text, attr=0):
+        if not (0 <= y < self.h and x >= 0 and x + len(text) <= self.w):
+            self.oob.append((y, x, text))
+        self.current.append((y, x, text, attr))
+
+    def refresh(self):
+        self.frames.append(self.current)
+
+    def timeout(self, _ms):
+        pass
+
+    def text(self, frame=-1):
+        return '\n'.join(item[2] for item in self.frames[frame])
+
+    def all_text(self):
+        return '\n'.join(item[2] for frame in self.frames for item in frame)
+
+    def getch(self):
+        if self.state is not None and self.state['phase'] == 'run':
+            time.sleep(0.03)
+            if self.cancel_on_progress and self.state['progress'].get('number'):
+                self.cancel_on_progress = False
+                return ord('q')
+            return -1
+        return self.keys.pop(0) if self.keys else ord('q')
+
+
+BENCH_COLORS = {name: 0 for name in (
+    'structure', 'secondary', 'group', 'cursor', 'model_name', 'context_label', 'status_green',
+    'status_yellow', 'status_amber', 'status_orange', 'rate_green', 'rate_yellow', 'rate_error',
+    'error', 'offload_good', 'offload_mixed', 'offload_cpu', 'bar_bracket')}
+BENCH_COLORS['cursor'] = 7
+
+
+def _bench_state(**preset):
+    installed = [{'model': name, 'params': '4B', 'quant': 'Q4_K_M', 'size_bytes': 3_000_000_000,
+                  'hint': 'passt in VRAM'} for name in ('a:1b', 'b:2b', 'c:3b')]
+    return llmtop_bench.new_state('http://127.0.0.1:9', False, preset, installed, '2.4.1')
+
+
+def _bench_session():
+    def model(name, quality, tps):
+        task = {'task_id': 'rechnen.1', 'category': 'rechnen', 'rep': 1, 'score': 1.0,
+                'check': 'ERGEBNIS 200 korrekt', 'answer': 'Antwort',
+                'metrics': {'decode_tps': tps, 'first_token_duration_s': 0.2, 'output_tokens': 50}}
+        return {'model': name, 'status': 'completed', 'params': '4B', 'quant': 'Q4_K_M',
+                'cold': {'load_s': 1.5, 'ttft_s': 2.0}, 'offload_gpu_pct': 100.0, 'vram_peak_mb': 4096,
+                'summary': {'quality': quality, 'decode_tps_med': tps, 'ttft_med_s': 0.2,
+                            'prefill_tps_med': 1500.0, 'j_per_1k_out_med': 400.0,
+                            'quality_per_wh': 90.0, 'tasks_run': 1, 'tasks_scored': 1, 'wall_s': 3.0},
+                'scores': {'quality': quality, 'categories': {'rechnen': quality / 100} if quality is not None else {}},
+                'tasks': [task]}
+    return {'schema': 'bench-1', 'bench_id': 'new-1', 'started_at': '2026-11-29T20:00:00Z',
+            'status': 'completed', 'suite': {'id': 'S' * 64, 'profile': 'quick', 'version': 1},
+            'models': [model('a:1b', 60.0, 80.0), model('b:2b', 90.0, 30.0), model('c:3b', None, None)]}
+
+
+def test_bench_select_keys_and_validation():
+    state = _bench_state(models='a:1b,zzz:9b', categories=['rechnen', 'code'], profile='full', repeat=2)
+    assert state['selected'] == {'a:1b'} and state['categories'] == ['rechnen', 'code']
+    assert state['profile'] == 'full' and state['repeat'] == 2
+    assert _bench_state(models='all')['selected'] == {'a:1b', 'b:2b', 'c:3b'}
+    handle = llmtop_bench.handle_select_key
+    state = _bench_state()
+    assert handle(state, 10) is None and 'Modell' in state['message']
+    handle(state, curses.KEY_DOWN)
+    handle(state, ord(' '))
+    assert state['selected'] == {'b:2b'} and state['cursor'] == 1
+    handle(state, curses.KEY_END)
+    assert state['cursor'] == 2
+    handle(state, ord('a'))
+    assert len(state['selected']) == 3
+    handle(state, ord('a'))
+    assert state['selected'] == set()
+    handle(state, ord('a'))
+    handle(state, 9)
+    assert state['focus'] == 'categories'
+    handle(state, ord(' '))
+    assert 'rechnen' not in state['categories']
+    handle(state, ord(' '))
+    assert state['categories'][0] == 'rechnen'
+    for _ in range(len(llmtop_bench.CATEGORIES)):
+        handle(state, curses.KEY_DOWN)
+        handle(state, ord(' '))
+    assert state['categories'] == [] or len(state['categories']) < len(llmtop_bench.CATEGORIES)
+    state['categories'] = []
+    assert handle(state, 10) is None and 'Kategorie' in state['message']
+    state['categories'] = ['rechnen']
+    assert handle(state, 10) == 'start'
+    handle(state, ord('p'))
+    assert state['profile'] == 'full'
+    for _ in range(12):
+        handle(state, ord('+'))
+    assert state['repeat'] == 10
+    for _ in range(12):
+        handle(state, ord('-'))
+    assert state['repeat'] == 1
+    handle(state, ord('e'))
+    assert state['execute'] is False
+    assert handle(state, ord('r')) == 'rescan' and handle(state, ord('l')) == 'load_last'
+    assert handle(state, ord('q')) == 'quit'
+
+
+def test_bench_result_keys_sorting_and_compare():
+    session = _bench_session()
+    models = llmtop_bench.sorted_models(session, 'qualitaet', True)
+    assert [m['model'] for m in models] == ['b:2b', 'a:1b', 'c:3b']
+    assert [m['model'] for m in llmtop_bench.sorted_models(session, 'qualitaet', False)] == ['a:1b', 'b:2b', 'c:3b']
+    assert llmtop_bench.sorted_models(session, 'modell', False)[0]['model'] == 'a:1b'
+    state = _bench_state()
+    state.update(phase='result', session=session)
+    handle = llmtop_bench.handle_result_key
+    handle(state, ord('v'))
+    assert not state['compare'] and 'Keine frühere' in state['message']
+    older = json.loads(json.dumps(session))
+    older.update(bench_id='old-1', started_at='2026-11-28T20:00:00Z')
+    older['models'][0]['summary'].update(quality=50.0, decode_tps_med=70.0)
+    state['sessions'] = [older, session]
+    state['previous'] = llmtop_bench.find_previous(state['sessions'], session)
+    assert state['previous']['bench_id'] == 'old-1'
+    other_suite = json.loads(json.dumps(older))
+    other_suite['suite']['id'] = 'X' * 64
+    assert llmtop_bench.find_previous([other_suite, session], session) is None
+    deltas = llmtop_bench.compare_deltas(session, older)
+    assert deltas['a:1b'] == {'quality': 10.0, 'decode_tps': 10.0} and deltas['c:3b'] == {}
+    handle(state, ord('v'))
+    assert state['compare']
+    handle(state, curses.KEY_DOWN)
+    handle(state, 10)
+    assert state['overlay'] == 'a:1b'
+    handle(state, curses.KEY_DOWN)
+    assert state['overlay_offset'] == 1
+    assert handle(state, 27) is None and state['overlay'] is None
+    handle(state, 9)
+    assert state['sort'] == 'tps'
+    handle(state, curses.KEY_BTAB)
+    handle(state, curses.KEY_BTAB)
+    assert state['sort'] == 'modell' and state['descending'] is False
+    handle(state, ord('s'))
+    assert state['descending'] is True
+    assert handle(state, ord('n')) == 'new' and handle(state, ord('q')) == 'quit'
+    assert llmtop_bench.session_exit_code(session) == 0
+    assert llmtop_bench.session_exit_code(dict(session, status='aborted')) == 130
+    assert llmtop_bench.session_exit_code({'models': [{'status': 'failed'}]}) == 1
+    assert llmtop_bench.session_exit_code(None) == 1
+
+
+def test_bench_views_render_within_bounds_at_all_sizes():
+    session = _bench_session()
+    session['models'][0]['tasks'] += [dict(session['models'][0]['tasks'][0], score=0.5, task_id='x.%d' % i)
+                                      for i in range(30)]
+    for height, width in ((18, 40), (22, 69), (24, 80), (40, 120)):
+        screen = BenchScreen(height, width)
+        state = _bench_state(models='all')
+        llmtop_bench.draw_select(screen, state, BENCH_COLORS)
+        assert 'llmtop bench' in screen.text() and 'Modelle' in screen.text(), (height, width)
+        state.update(phase='result', session=session, previous=dict(session, bench_id='old'), compare=True)
+        for _ in range(2):
+            llmtop_bench.draw_result(screen, state, BENCH_COLORS)
+        assert 'a:1b' in screen.text() and 'Ergebnis' in screen.text()
+        state['overlay'] = 'a:1b'
+        llmtop_bench.draw_result(screen, state, BENCH_COLORS)
+        assert 'Modell-Details' in screen.text() and 'Aufgaben' in screen.text()
+        state.update(phase='run', progress={'model': 'a:1b', 'task_id': 'code.1', 'rep': 1,
+                                            'number': 3, 'total': 9},
+                     session=dict(session, models=[dict(session['models'][0], status='running')]),
+                     last_entry=session['models'][0]['tasks'][0], started_mono=time.monotonic() - 65)
+        llmtop_bench.draw_run(screen, state, BENCH_COLORS)
+        assert '00:01:0' in screen.text() and 'code.1' in screen.text()
+        assert screen.oob == [], (height, width, screen.oob[:3])
+    small = BenchScreen(17, 39)
+    llmtop_bench.draw_select(small, _bench_state(), BENCH_COLORS)
+    llmtop_bench.draw_result(small, dict(_bench_state(), session=session), BENCH_COLORS)
+    assert 'zu klein' in small.all_text() and small.oob == [] or 'zu klein' in small.all_text()
+
+
+def test_bench_result_columns_fit_width():
+    assert [c[0] for c in llmtop_bench.result_columns(40)] == ['modell', 'qualitaet', 'tps']
+    wide = llmtop_bench.result_columns(120, compare=True)
+    assert [c[0] for c in wide][:5] == ['modell', 'qualitaet', 'dq', 'tps', 'dt']
+    assert len(llmtop_bench.result_columns(120)) == len(llmtop_bench.RESULT_COLUMNS)
+    assert 'Platz' not in llmtop_bench.result_header(wide)
+
+
+def test_bench_overlay_lines_and_symbols():
+    model = _bench_session()['models'][0]
+    model['tasks'].append({'task_id': 'code.1', 'rep': 2, 'score': None, 'check': 'n/a', 'answer': '', 'metrics': None})
+    lines = llmtop_bench.model_overlay_lines(model)
+    text = '\n'.join(t for t, _h in lines)
+    assert 'a:1b' in text and 'rechnen.1 #1' in text and 'code.1 #2' in text and 'Antwort: Antwort' in text
+    assert llmtop_bench.task_symbol({'score': 1.0}) == '✓' and llmtop_bench.task_symbol({'score': 0.0}) == '✗'
+    assert llmtop_bench.task_symbol({'score': 0.4}) == '◐' and llmtop_bench.task_symbol({'score': None}) == '–'
+    assert llmtop_bench.fit_hint(3_000_000_000, 8192) == 'passt in VRAM'
+    assert 'Offload' in llmtop_bench.fit_hint(20_000_000_000, 8192) and llmtop_bench.fit_hint(None, 8192) == ''
+    tasks = llmtop_bench.select_tasks('quick')
+    assert llmtop_bench.estimate_seconds(tasks, 1, 2) > llmtop_bench.estimate_seconds(tasks, 1, 1)
+    prior = [{'models': [{'tasks': [{'metrics': {'wall_s': 1.0}}]}]}]
+    assert llmtop_bench.estimate_seconds(tasks, 1, 1, prior) < llmtop_bench.estimate_seconds(tasks, 1, 1)
+
+
+def test_bench_ui_loop_full_flow_with_mock_ollama():
+    original = llmtop_bench.BASELINE_SECONDS
+    llmtop_bench.BASELINE_SECONDS = 0
+    try:
+        with _bench_environment(), _MockOllama({'gut:1b': 'good', 'schlecht:1b': 'bad'}) as mock:
+            installed = llmtop_bench.scan_models(mock.url, False)
+            assert [m['model'] for m in installed] == ['gut:1b', 'schlecht:1b']
+            state = llmtop_bench.new_state(mock.url, False, {'models': 'gut:1b', 'categories': ['rechnen', 'logik']},
+                                           installed, '2.4.1')
+            screen = BenchScreen(30, 110, [10, 10, curses.KEY_DOWN, 27, ord('v'), ord('q')], state)
+            code = llmtop_bench.ui_loop(screen, state, BENCH_COLORS, cooldown=0.0)
+            assert code == 0 and state['phase'] == 'result'
+            assert state['session']['status'] == 'completed' and state['session']['models'][0]['model'] == 'gut:1b'
+            text = screen.all_text()
+            assert 'läuft' in text and 'Erledigt' in text and '✓' in text
+            assert 'Ergebnis' in text and 'Modell-Details' in text and 'rechnen.1' in text
+            assert 'Keine frühere Sitzung' in text
+            assert screen.oob == []
+            assert len(llmtop_bench.load_sessions()) == 1
+            # zweite Sitzung: Vergleich mit der ersten möglich, danach "n" und Beenden
+            state['phase'] = 'select'
+            state['selected'] = {'gut:1b'}
+            screen = BenchScreen(30, 110, [10, ord('v'), ord('n'), ord('q')], state)
+            assert llmtop_bench.ui_loop(screen, state, BENCH_COLORS) == 0
+            assert 'ΔQual' in screen.all_text() and len(llmtop_bench.load_sessions()) == 2
+            # letzte Sitzung laden und neu suchen
+            state = llmtop_bench.new_state(mock.url, False, None, installed)
+            screen = BenchScreen(30, 110, [ord('l'), ord('q')], state)
+            assert llmtop_bench.ui_loop(screen, state, BENCH_COLORS, rescan=lambda: installed[:1]) == 0
+            assert 'Ergebnis' in screen.all_text()
+            state = llmtop_bench.new_state(mock.url, False, {'models': 'all'}, installed)
+            screen = BenchScreen(30, 110, [ord('r'), ord('q')], state)
+            llmtop_bench.ui_loop(screen, state, BENCH_COLORS, rescan=lambda: installed[:1])
+            assert len(state['installed']) == 1 and state['selected'] == {'gut:1b'}
+    finally:
+        llmtop_bench.BASELINE_SECONDS = original
+
+
+def test_bench_ui_loop_cancel_returns_130_and_saves_partial_state():
+    original = llmtop_bench.BASELINE_SECONDS
+    llmtop_bench.BASELINE_SECONDS = 0
+    try:
+        with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock:
+            installed = llmtop_bench.scan_models(mock.url, False)
+            state = llmtop_bench.new_state(mock.url, False, {'models': 'all'}, installed)
+            screen = BenchScreen(24, 80, [10, ord('q')], state, cancel_on_progress=True)
+            code = llmtop_bench.ui_loop(screen, state, BENCH_COLORS)
+            assert code == 130 and state['session']['status'] == 'aborted'
+            assert llmtop_bench.load_sessions()[0]['status'] == 'aborted'
+            assert 'Abbruch' in screen.all_text()
+    finally:
+        llmtop_bench.BASELINE_SECONDS = original
+
+
+def test_bench_without_models_shows_hint_and_start_is_blocked():
+    state = llmtop_bench.new_state('http://127.0.0.1:9', False)
+    screen = BenchScreen(24, 80)
+    llmtop_bench.draw_select(screen, state, BENCH_COLORS)
+    assert 'Keine Modelle gefunden' in screen.text()
+    assert llmtop_bench.handle_select_key(state, 10) is None and state['message']
+
+
 def run_all():
     """Führt alle test_*-Funktionen ohne pytest aus (nur Standardbibliothek)."""
     failed = 0

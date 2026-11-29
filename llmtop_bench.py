@@ -6,6 +6,7 @@ abgeschottete Codeausführung und die Score-Aggregation. Es importiert weder
 curses noch Ollama-Zugriffe.
 """
 import ast
+import curses
 import hashlib
 import json
 import logging
@@ -1087,6 +1088,7 @@ class BenchRunner:
         self.sampler_interval = sampler_interval
         self.task_timeout = task_timeout
         self.session = None
+        self.sampler = None
 
     def _emit(self, **event):
         if self.on_event is not None:
@@ -1243,7 +1245,7 @@ class BenchRunner:
         """Führt den gesamten Benchmark aus und gibt die Sitzung zurück."""
         self.session = self._new_session()
         bench_id = self.session["bench_id"]
-        sampler = SystemSampler(self.use_nvidia, self.sampler_interval).start()
+        sampler = self.sampler = SystemSampler(self.use_nvidia, self.sampler_interval).start()
         self._emit(type="start", session=self.session)
         try:
             infos = {t["name"]: model_info(self.host, t) for t in list_models(self.host)}
@@ -1311,6 +1313,38 @@ STATUS_TEXT = {"completed": "abgeschlossen", "aborted": "abgebrochen", "running"
                "failed": "fehlgeschlagen"}
 
 
+def _summary(model):
+    return model.get("summary") or {}
+
+
+RESULT_COLUMNS = (
+    # (Kennung, Kopf, Breite, Ausrichtung, Zellenfunktion)
+    ("modell", "Modell", 18, "<", lambda m, _d: _name(m.get("model"), 18)),
+    ("qualitaet", "Qual.", 5, ">", lambda m, _d: _num(_summary(m).get("quality"), ".1f")),
+    ("tps", "Tok/s", 6, ">", lambda m, _d: _num(_summary(m).get("decode_tps_med"), ".1f")),
+    ("ttft", "TTFT", 6, ">", lambda m, _d: _num(_summary(m).get("ttft_med_s"), ".2f", "s")),
+    ("prefill", "Prefill", 8, ">", lambda m, _d: _prefill(_summary(m).get("prefill_tps_med"))),
+    ("load", "Load", 5, ">", lambda m, _d: _num((m.get("cold") or {}).get("load_s"), ".1f", "s")),
+    ("j1k", "J/1k", 5, ">", lambda m, _d: _num(_summary(m).get("j_per_1k_out_med"), ".0f")),
+    ("vram", "VRAM", 5, ">", lambda m, _d: _vram(m.get("vram_peak_mb"))),
+    ("gpu", "GPU%", 4, ">", lambda m, _d: _num(m.get("offload_gpu_pct"), ".0f")),
+    ("qwh", "Q/Wh", 5, ">", lambda m, _d: _num(_summary(m).get("quality_per_wh"), ".0f")),
+)
+DELTA_COLUMNS = {
+    "dq": ("dq", "ΔQual", 6, ">", lambda m, d: _num((d or {}).get("quality"), "+.1f")),
+    "dt": ("dt", "ΔTok/s", 7, ">", lambda m, d: _num((d or {}).get("decode_tps"), "+.1f")),
+}
+
+
+def result_header(columns):
+    return " ".join(f"{label:{align}{width}}" for _id, label, width, align, _fn in columns)
+
+
+def result_row(model, columns, delta=None):
+    return " ".join(f"{fn(model, delta):{align}{width}}"[:width] if align == "<" else
+                    f"{fn(model, delta):{align}{width}}" for _id, _l, width, align, fn in columns)
+
+
 def format_results(session, detail=False):
     """Erzeugt den Ergebnisbericht einer Sitzung als Textzeilen."""
     suite = session.get("suite") or {}
@@ -1333,20 +1367,10 @@ def format_results(session, detail=False):
     if not models:
         lines.append("Keine Modelle bewertet.")
         return lines
-    lines += ["", f"{'Modell':<18} {'Qual.':>5} {'Tok/s':>6} {'TTFT':>6} {'Prefill':>8} "
-                  f"{'Load':>5} {'J/1k':>5} {'VRAM':>5} {'GPU%':>4} {'Q/Wh':>5}"]
+    columns = [c for c in RESULT_COLUMNS]
+    lines += ["", result_header(columns)]
     for model in models:
-        summary = model.get("summary") or {}
-        cold = model.get("cold") or {}
-        lines.append(
-            f"{_name(model.get('model'), 18):<18} {_num(summary.get('quality'), '5.1f'):>5} "
-            f"{_num(summary.get('decode_tps_med'), '.1f'):>6} "
-            f"{_num(summary.get('ttft_med_s'), '.2f', 's'):>6} "
-            f"{_prefill(summary.get('prefill_tps_med')):>8} "
-            f"{_num(cold.get('load_s'), '.1f', 's'):>5} "
-            f"{_num(summary.get('j_per_1k_out_med'), '.0f'):>5} {_vram(model.get('vram_peak_mb')):>5} "
-            f"{_num(model.get('offload_gpu_pct'), '.0f'):>4} "
-            f"{_num(summary.get('quality_per_wh'), '.0f'):>5}")
+        lines.append(result_row(model, columns))
     categories = [c for c in CATEGORIES if any(c in ((m.get('scores') or {}).get('categories') or {})
                                               or any(t.get('category') == c for t in m.get('tasks', []))
                                               for m in models)]
@@ -1501,4 +1525,683 @@ def cli_run(host, models=None, categories=None, profile="quick", repeat=1, execu
     print("\n".join(format_results(session)), file=out)
     if session["status"] == "aborted":
         return EXIT_ABORTED
-    return 0 if any(m["status"] == "completed" for m in session["models"]) else 1
+    return session_exit_code(session)
+
+
+# ------------------------------------------------------------- curses-Ansicht --
+# Drei Phasen: Auswahl -> Lauf -> Ergebnis. Zustand, Tastensteuerung und
+# Zeilenaufbau sind reine Funktionen; gezeichnet wird mit den Helfern der TUI.
+
+MIN_WIDTH, MIN_HEIGHT = 40, 18
+RESULT_SORT_COLUMNS = ("modell", "qualitaet", "tps", "ttft", "prefill", "load", "j1k", "vram", "qwh")
+KEY_ENTER_CODES = (10, 13, getattr(curses, "KEY_ENTER", 343))
+DEFAULT_SECONDS_PER_TASK = 15.0
+SECONDS_PER_MODEL_OVERHEAD = 12.0
+
+
+def _tui():
+    import llmtop_tui
+    return llmtop_tui
+
+
+def estimate_seconds(tasks, repeat, model_count, sessions=()):
+    """Schätzt die Laufzeit aus früheren Aufgabenzeiten, sonst aus einem Standardwert."""
+    walls = [t["metrics"]["wall_s"] for s in sessions for m in s.get("models", [])
+             for t in m.get("tasks", []) if (t.get("metrics") or {}).get("wall_s")]
+    per_task = statistics.median(walls) if walls else DEFAULT_SECONDS_PER_TASK
+    per_model = len(tasks) * repeat * per_task + SECONDS_PER_MODEL_OVERHEAD
+    return BASELINE_SECONDS + model_count * per_model
+
+
+def fit_hint(size_bytes, vram_mb):
+    """Kurzer Hinweis, ob ein Modell vermutlich in den VRAM passt."""
+    if not isinstance(size_bytes, (int, float)) or not vram_mb:
+        return ""
+    model_mb = size_bytes / (1024 * 1024)
+    if model_mb <= vram_mb * 0.9:
+        return "passt in VRAM"
+    return f"Offload ~{max(0, round(100 * (1 - vram_mb * 0.9 / model_mb)))} % CPU"
+
+
+def _total_vram_mb(use_nvidia):
+    try:
+        gpus = llmtop_sources.collect_gpus(use_nvidia)[0]
+    except Exception:
+        return None
+    totals = [g["mem_total"] for g in gpus if isinstance(g.get("mem_total"), (int, float))]
+    return sum(totals) or None
+
+
+def scan_models(host, use_nvidia):
+    """Installierte Modelle samt Größe, Quantisierung und VRAM-Hinweis für die Auswahl."""
+    vram = _total_vram_mb(use_nvidia)
+    entries = []
+    for tag in list_models(host):
+        details = tag.get("details") if isinstance(tag.get("details"), dict) else {}
+        size = tag.get("size") if isinstance(tag.get("size"), (int, float)) else None
+        entries.append({"model": tag["name"], "params": details.get("parameter_size") or "",
+                        "quant": details.get("quantization_level") or "", "size_bytes": size,
+                        "hint": fit_hint(size, vram)})
+    return entries
+
+
+def new_state(host, use_nvidia=True, preset=None, installed=None, version=None):
+    """Startzustand der Bench-Ansicht; `preset` übernimmt die Kommandozeilenoptionen."""
+    preset = preset or {}
+    installed = installed if installed is not None else []
+    names = [m["model"] for m in installed]
+    wanted = preset.get("models")
+    if isinstance(wanted, str) and wanted.strip().lower() == "all":
+        chosen = list(names)
+    elif isinstance(wanted, str):
+        chosen = [n.strip() for n in wanted.split(",") if n.strip() and n.strip() in names]
+    else:
+        chosen = []
+    categories = preset.get("categories") or list(CATEGORIES)
+    return {
+        "phase": "select", "host": host, "use_nvidia": use_nvidia, "version": version,
+        "installed": installed, "selected": set(chosen), "focus": "models",
+        "cursor": 0, "cat_cursor": 0, "offset": 0,
+        "categories": [c for c in CATEGORIES if c in categories],
+        "profile": preset.get("profile") or "quick", "repeat": preset.get("repeat") or 1,
+        "execute": preset.get("execute", True), "cooldown": preset.get("cooldown") or 0.0,
+        "message": "", "sessions": [], "session": None, "runner": None, "thread": None,
+        "progress": {}, "last_entry": None, "started_mono": None, "cancelling": False,
+        "result_cursor": 0, "result_offset": 0, "sort": "qualitaet", "descending": True,
+        "overlay": None, "overlay_offset": 0, "compare": False, "previous": None,
+        "exit_code": 0,
+    }
+
+
+def selected_tasks(state):
+    return select_tasks(state["profile"], state["categories"]) if state["categories"] else []
+
+
+# ----------------------------------------------------------- reine Logik --
+
+def _move(value, delta, count):
+    return max(0, min(count - 1, value + delta)) if count else 0
+
+
+_MOVE_KEYS = {curses.KEY_UP: -1, curses.KEY_DOWN: 1, curses.KEY_PPAGE: -5, curses.KEY_NPAGE: 5}
+
+
+def handle_select_key(state, key):
+    """Verarbeitet eine Taste der Auswahl; Rückgabe: None, quit, start, rescan, load_last."""
+    state["message"] = ""
+    models, cats = state["installed"], list(CATEGORIES)
+    in_models = state["focus"] == "models"
+    if key in (ord("q"), ord("Q")):
+        return "quit"
+    if key in _MOVE_KEYS or key in (curses.KEY_HOME, curses.KEY_END):
+        count = len(models) if in_models else len(cats)
+        name = "cursor" if in_models else "cat_cursor"
+        if key == curses.KEY_HOME:
+            state[name] = 0
+        elif key == curses.KEY_END:
+            state[name] = max(0, count - 1)
+        else:
+            state[name] = _move(state[name], _MOVE_KEYS[key], count)
+    elif key in (9, curses.KEY_BTAB):
+        state["focus"] = "categories" if in_models else "models"
+    elif key == ord(" "):
+        if in_models and models:
+            name = models[state["cursor"]]["model"]
+            state["selected"].symmetric_difference_update({name})
+        elif not in_models:
+            category = cats[state["cat_cursor"]]
+            if category in state["categories"]:
+                state["categories"].remove(category)
+            else:
+                state["categories"] = [c for c in cats if c in state["categories"] + [category]]
+    elif key in (ord("a"), ord("A")):
+        names = {m["model"] for m in models}
+        state["selected"] = set() if names and names <= state["selected"] else names
+    elif key in (ord("p"), ord("P")):
+        state["profile"] = "full" if state["profile"] == "quick" else "quick"
+    elif key in (ord("+"), ord("=")):
+        state["repeat"] = min(10, state["repeat"] + 1)
+    elif key == ord("-"):
+        state["repeat"] = max(1, state["repeat"] - 1)
+    elif key in (ord("e"), ord("E")):
+        state["execute"] = not state["execute"]
+    elif key in (ord("r"), ord("R")):
+        return "rescan"
+    elif key in (ord("l"), ord("L")):
+        return "load_last"
+    elif key in KEY_ENTER_CODES:
+        if not state["selected"]:
+            state["message"] = "Bitte mindestens ein Modell wählen (Leertaste)"
+        elif not selected_tasks(state):
+            state["message"] = "Bitte mindestens eine Kategorie wählen"
+        else:
+            return "start"
+    return None
+
+
+def handle_run_key(state, key):
+    if key in (ord("q"), ord("Q")) and state["runner"] is not None:
+        state["runner"].cancel.set()
+        state["cancelling"] = True
+        state["message"] = "Abbruch angefordert, Teilstand wird gespeichert …"
+        return "cancel"
+    return None
+
+
+def _sort_value(model, column):
+    summary = _summary(model)
+    if column == "modell":
+        return str(model.get("model", "")).casefold()
+    return {"qualitaet": summary.get("quality"), "tps": summary.get("decode_tps_med"),
+            "ttft": summary.get("ttft_med_s"), "prefill": summary.get("prefill_tps_med"),
+            "load": (model.get("cold") or {}).get("load_s"), "j1k": summary.get("j_per_1k_out_med"),
+            "vram": model.get("vram_peak_mb"), "qwh": summary.get("quality_per_wh")}.get(column)
+
+
+def sorted_models(session, column="qualitaet", descending=True):
+    """Modelle sortiert; fehlende Werte stehen immer am Ende."""
+    models = [m for m in (session or {}).get("models", []) if isinstance(m, dict)]
+    present = [m for m in models if _sort_value(m, column) is not None]
+    missing = [m for m in models if _sort_value(m, column) is None]
+    present.sort(key=lambda m: _sort_value(m, column), reverse=descending)
+    return present + missing
+
+
+def find_previous(sessions, session):
+    """Letzte frühere Sitzung mit identischer Suite (für den Vergleich)."""
+    if not session:
+        return None
+    suite = (session.get("suite") or {}).get("id")
+    earlier = [s for s in sessions if s.get("bench_id") != session.get("bench_id")
+               and (s.get("suite") or {}).get("id") == suite and s.get("models")
+               and (s.get("started_at") or "") <= (session.get("started_at") or "")]
+    return earlier[-1] if earlier else None
+
+
+def compare_deltas(session, previous):
+    """Differenzen je Modell (Qualität, Tok/s) gegenüber der früheren Sitzung."""
+    if not previous:
+        return {}
+    old = {m.get("model"): _summary(m) for m in previous.get("models", []) if isinstance(m, dict)}
+    result = {}
+    for model in session.get("models", []):
+        before, now = old.get(model.get("model")), _summary(model)
+        if not before:
+            continue
+        item = {}
+        for key, source in (("quality", "quality"), ("decode_tps", "decode_tps_med")):
+            if isinstance(now.get(source), (int, float)) and isinstance(before.get(source), (int, float)):
+                item[key] = now[source] - before[source]
+        result[model["model"]] = item
+    return result
+
+
+def handle_result_key(state, key):
+    """Tasten der Ergebnisansicht; Rückgabe: None, quit oder new."""
+    session = state["session"]
+    models = sorted_models(session, state["sort"], state["descending"])
+    state["message"] = ""
+    if state["overlay"] is not None:
+        if key in KEY_ENTER_CODES or key in (27, ord(" ")):
+            state["overlay"], state["overlay_offset"] = None, 0
+        elif key in _MOVE_KEYS:
+            state["overlay_offset"] = max(0, state["overlay_offset"] + _MOVE_KEYS[key])
+        elif key in (ord("q"), ord("Q")):
+            return "quit"
+        return None
+    if key in (ord("q"), ord("Q")):
+        return "quit"
+    if key in (ord("n"), ord("N")):
+        return "new"
+    if key in _MOVE_KEYS:
+        state["result_cursor"] = _move(state["result_cursor"], _MOVE_KEYS[key], len(models))
+    elif key == curses.KEY_HOME:
+        state["result_cursor"] = 0
+    elif key == curses.KEY_END:
+        state["result_cursor"] = max(0, len(models) - 1)
+    elif key in (9, curses.KEY_BTAB):
+        step = 1 if key == 9 else -1
+        index = RESULT_SORT_COLUMNS.index(state["sort"])
+        state["sort"] = RESULT_SORT_COLUMNS[(index + step) % len(RESULT_SORT_COLUMNS)]
+        state["descending"] = state["sort"] != "modell"
+        state["result_cursor"] = 0
+    elif key in (ord("s"), ord("S")):
+        state["descending"] = not state["descending"]
+        state["result_cursor"] = 0
+    elif key in (ord("v"), ord("V")):
+        if state["compare"]:
+            state["compare"] = False
+        elif state["previous"]:
+            state["compare"] = True
+        else:
+            state["message"] = "Keine frühere Sitzung mit gleicher Suite vorhanden"
+    elif key in KEY_ENTER_CODES and models:
+        state["overlay"] = models[state["result_cursor"]]["model"]
+        state["overlay_offset"] = 0
+    return None
+
+
+def session_exit_code(session):
+    """Exit-Code einer Sitzung: 0 Erfolg, 1 nichts bewertet, 130 abgebrochen."""
+    if session is None:
+        return 1
+    if session.get("status") == "aborted":
+        return EXIT_ABORTED
+    return 0 if any(m.get("status") == "completed" for m in session.get("models", [])) else 1
+
+
+def task_symbol(entry):
+    score = entry.get("score")
+    if score is None:
+        return "–"
+    return "✓" if score >= 0.99 else "✗" if score <= 0.0 else "◐"
+
+
+def model_overlay_lines(model):
+    """Detailzeilen (Text, Überschrift?) für ein Modell im Ergebnis-Overlay."""
+    summary = _summary(model)
+    cold = model.get("cold") or {}
+    info = " ".join(str(x) for x in (model.get("params"), model.get("quant")) if x) or "n/a"
+    lines = [(f"{model.get('model')} · {info} · {STATUS_TEXT.get(model.get('status'), model.get('status'))}", True),
+             (f"Qualität {_num(summary.get('quality'), '.1f')} · {_num(summary.get('decode_tps_med'), '.1f', ' Tok/s')}"
+              f" · TTFT {_num(summary.get('ttft_med_s'), '.2f', ' s')} · Prefill {_prefill(summary.get('prefill_tps_med'))}", False),
+             (f"Kaltstart: Load {_num(cold.get('load_s'), '.1f', ' s')} · TTFT {_num(cold.get('ttft_s'), '.2f', ' s')}"
+              f" · im VRAM {_num(model.get('offload_gpu_pct'), '.0f', ' %')} · VRAM-Spitze {_vram(model.get('vram_peak_mb'))}", False),
+             (f"Energie {_num(summary.get('energy_wh'), '.3f', ' Wh')} · {_num(summary.get('j_per_1k_out_med'), '.0f', ' J je 1k Ausgabe-Token')}"
+              f" · Q/Wh {_num(summary.get('quality_per_wh'), '.0f')}", False),
+             ("", False), ("Aufgaben", True)]
+    for task in model.get("tasks", []):
+        metrics = task.get("metrics") or {}
+        lines.append((f"{task_symbol(task)} {task.get('task_id', '?')} #{task.get('rep', 1)}  "
+                      f"{_num(task.get('score'), '.2f')}  {task.get('check', '')}", False))
+        detail = " · ".join(x for x in (
+            _num(metrics.get("decode_tps"), ".1f", " Tok/s", none=""),
+            _num(metrics.get("first_token_duration_s"), ".2f", " s TTFT", none=""),
+            _num(metrics.get("output_tokens"), ".0f", " Tok", none=""),
+            _num(metrics.get("j_per_1k_out"), ".0f", " J/1k", none="")) if x)
+        if detail:
+            lines.append(("    " + detail, False))
+        answer = " ".join(str(task.get("answer") or "").split())
+        if answer:
+            lines.append(("    Antwort: " + answer[:120], False))
+    return lines
+
+
+# --------------------------------------------------------------- Zeichnen --
+
+def _fits(scr, colors):
+    h, w = scr.getmaxyx()
+    if h < MIN_HEIGHT or w < MIN_WIDTH:
+        _tui()._add(scr, 0, 0, f"Terminal zu klein (min. {MIN_WIDTH}x{MIN_HEIGHT})", colors["error"])
+        scr.refresh()
+        return False
+    return True
+
+
+def _section(scr, colors, row, title, width):
+    _tui()._add(scr, row, 0, ("── " + title + " ").ljust(max(0, width - 2), "─"), colors["structure"])
+
+
+def _compact(scr):
+    h, w = scr.getmaxyx()
+    return w < 70 or h < 22
+
+
+def draw_select(scr, state, colors):
+    add = _tui()._add
+    scr.erase()
+    h, w = scr.getmaxyx()
+    if not _fits(scr, colors):
+        return
+    tasks = selected_tasks(state)
+    add(scr, 0, 0, f"llmtop bench · Suite v{SUITE_VERSION} {state['profile']} ({len(tasks)} Aufgaben)",
+        colors["structure"])
+    status = "● Ollama" if state["installed"] else "● keine Modelle"
+    add(scr, 0, max(0, w - len(status) - 3), status,
+        colors["status_green"] if state["installed"] else colors["error"])
+    # Kategoriezeilen vorab packen, um die Höhe der Modellliste zu bestimmen
+    tokens = [("[x] " if c in state["categories"] else "[ ] ") + CATEGORIES[c] for c in CATEGORIES]
+    rows, current = [], []
+    for index, token in enumerate(tokens):
+        if current and sum(len(t) + 2 for _i, t in current) + len(token) > w - 4:
+            rows.append(current)
+            current = []
+        current.append((index, token))
+    rows.append(current)
+    model_rows = max(1, h - 7 - len(rows))
+    compact = _compact(scr)
+    _section(scr, colors, 1, "Modelle", w)
+    installed = state["installed"]
+    if state["cursor"] < state["offset"]:
+        state["offset"] = state["cursor"]
+    if state["cursor"] >= state["offset"] + model_rows:
+        state["offset"] = state["cursor"] - model_rows + 1
+    if not installed:
+        add(scr, 2, 0, "Keine Modelle gefunden – läuft Ollama? (r erneut suchen)", colors["secondary"])
+    for line, model in enumerate(installed[state["offset"]:state["offset"] + model_rows]):
+        index = state["offset"] + line
+        mark = "[x]" if model["model"] in state["selected"] else "[ ]"
+        size = f"{model['size_bytes'] / 1e9:.1f}G" if model.get("size_bytes") else ""
+        if compact:
+            text = f"{mark} {model['model'][:w - 12]}"
+        else:
+            text = (f"{mark} {model['model']:<26.26} {model['params']:>6} {model['quant']:<8.8} "
+                    f"{size:>6}  {model['hint']}")
+        active = state["focus"] == "models" and index == state["cursor"]
+        add(scr, 2 + line, 0, text.ljust(w - 3) if active else text,
+            colors["cursor"] if active else colors["status_green"] if mark == "[x]" else colors["secondary"])
+    row = 2 + model_rows
+    _section(scr, colors, row, "Kategorien", w)
+    for offset, group in enumerate(rows):
+        x = 0
+        for index, token in group:
+            active = state["focus"] == "categories" and index == state["cat_cursor"]
+            checked = token.startswith("[x]")
+            add(scr, row + 1 + offset, x, token,
+                colors["cursor"] if active else colors["status_green"] if checked else colors["secondary"])
+            x += len(token) + 2
+    row += 1 + len(rows)
+    minutes = estimate_seconds(tasks, state["repeat"], len(state["selected"]), state["sessions"]) / 60.0
+    settings = (f"Profil {state['profile']} · Wdh. {state['repeat']} · Code {'ja' if state['execute'] else 'nein'}"
+                f" · {len(state['selected'])} Modelle · ~{max(1, round(minutes))} min")
+    add(scr, row, 0, settings, colors["structure"])
+    if state["message"]:
+        add(scr, row + 1, 0, state["message"], colors["error"])
+    footer = ("Leertaste wählen · Tab Bereich · p Profil · +/- Wdh. · Enter Start · q Ende" if not compact
+              else "Space Tab p +/- Enter q")
+    add(scr, h - 1, 0, footer, colors["secondary"])
+    scr.refresh()
+
+
+def _sensor(scr, colors, row, label, pct, text, width):
+    tui = _tui()
+    tui._add(scr, row, 0, label.ljust(5), colors["structure"])
+    attr = tui._util_color(colors, pct)
+    tui._add(scr, row, 5, "[", colors.get("bar_bracket", colors["structure"]))
+    meter = tui.bar(pct, width)
+    tui._add(scr, row, 6, meter[1:-1], attr)
+    tui._add(scr, row, 6 + width, "]", colors.get("bar_bracket", colors["structure"]))
+    tui._add(scr, row, 8 + width, text, attr)
+
+
+def draw_run(scr, state, colors):
+    add = _tui()._add
+    scr.erase()
+    h, w = scr.getmaxyx()
+    if not _fits(scr, colors):
+        return
+    progress = state["progress"]
+    number, total = progress.get("number", 0), max(1, progress.get("total", 1))
+    elapsed = int(time.monotonic() - state["started_mono"]) if state["started_mono"] else 0
+    title = "abbrechend" if state["cancelling"] else "läuft"
+    add(scr, 0, 0, f"llmtop bench · {title}", colors["structure"])
+    clock = f"{elapsed // 3600:02d}:{elapsed % 3600 // 60:02d}:{elapsed % 60:02d}"
+    add(scr, 0, max(0, w - len(clock) - 3), clock, colors["secondary"])
+    models_total = max(1, len(state["runner"].models) if state["runner"] else 1)
+    records_now = list((state["session"] or {}).get("models", []))
+    finished = sum(1 for m in records_now if m.get("status") != "running")
+    running = next((m for m in records_now if m.get("status") == "running"), None)
+    pct = 100.0 * (finished + (len(running["tasks"]) / total if running else 0.0)) / models_total
+    _sensor(scr, colors, 1, "Lauf", min(100.0, pct), f"{number}/{total} · {progress.get('model', '')}", max(8, min(24, w - 30)))
+    _section(scr, colors, 2, "Aktuell", w)
+    add(scr, 3, 0, f"{progress.get('model', '…')} · {progress.get('task_id', 'Vorbereitung')}"
+                   f" · Wdh. {progress.get('rep', 1)}", colors["structure"])
+    last = state["last_entry"]
+    if last:
+        metrics = last.get("metrics") or {}
+        add(scr, 4, 0, f"zuletzt {last['task_id']}: {_num(last['score'], '.2f')} · "
+                       f"{_num(metrics.get('decode_tps'), '.1f', ' Tok/s')} · "
+                       f"TTFT {_num(metrics.get('first_token_duration_s'), '.2f', 's')}",
+            colors["secondary"])
+    _section(scr, colors, 5, "System", w)
+    latest = (state["runner"].sampler.latest if state["runner"] and state["runner"].sampler else {}) or {}
+    gpu = (latest.get("gpus") or [{}])[0]
+    cpu, ram = latest.get("cpu_pct"), latest.get("ram_pct")
+    util, vram = gpu.get("util"), gpu.get("vram_pct")
+    temp, power = gpu.get("temp_c"), gpu.get("power_watt")
+    fmt = lambda v: "n/a" if v is None else f"{v:.0f}%"
+    row = 6
+    if _compact(scr):
+        add(scr, row, 0, f"CPU {fmt(cpu)} RAM {fmt(ram)}", colors["secondary"])
+        add(scr, row + 1, 0, f"GPU {fmt(util)} VRAM {fmt(vram)}" + (f" {temp:.0f}°C" if temp else ""),
+            colors["secondary"])
+        row += 2
+    else:
+        bar_width = max(8, min(24, w - 24))
+        _sensor(scr, colors, row, "CPU", cpu, fmt(cpu), bar_width)
+        _sensor(scr, colors, row + 1, "RAM", ram, fmt(ram), bar_width)
+        _sensor(scr, colors, row + 2, "GPU", util, fmt(util) + (f"  {temp:.0f}°C" if temp else "")
+                + (f"  {power:.0f} W" if power else ""), bar_width)
+        _sensor(scr, colors, row + 3, "VRAM", vram, fmt(vram), bar_width)
+        row += 4
+    _section(scr, colors, row, "Erledigt", w)
+    records = list((state["session"] or {}).get("models", []))
+    room = max(1, h - row - 3)
+    for line, record in enumerate(records[-room:]):
+        symbols = "".join(task_symbol(t) for t in record.get("tasks", []))
+        quality = _summary(record).get("quality")
+        add(scr, row + 1 + line, 0,
+            f"{_name(record.get('model'), 14):<14} {symbols[-(w - 28):]}" + (f"  {quality:.0f}" if quality is not None else ""),
+            colors["structure"] if record.get("status") == "completed" else colors["secondary"])
+    add(scr, h - 2, 0, state["message"], colors["error"])
+    add(scr, h - 1, 0, "q abbrechen (Teilstand wird gespeichert)" if not _compact(scr) else "q abbrechen",
+        colors["secondary"])
+    scr.refresh()
+
+
+def result_columns(width, compare=False):
+    """Wählt die Spalten, die in die Breite passen (Reihenfolge = Priorität)."""
+    columns = [c for c in RESULT_COLUMNS]
+    if compare:
+        columns.insert(2, DELTA_COLUMNS["dq"])
+        columns.insert(4, DELTA_COLUMNS["dt"])
+    chosen, used = [], 0
+    for column in columns:
+        needed = column[2] + (1 if chosen else 0)
+        if used + needed > width - 3:
+            break
+        chosen.append(column)
+        used += needed
+    return chosen
+
+
+def draw_result(scr, state, colors):
+    add = _tui()._add
+    scr.erase()
+    h, w = scr.getmaxyx()
+    if not _fits(scr, colors):
+        return
+    session = state["session"] or {}
+    suite = session.get("suite") or {}
+    add(scr, 0, 0, f"llmtop bench · Ergebnis {_when(session.get('started_at'))} · Suite "
+                   f"{suite.get('profile', '?')} · {STATUS_TEXT.get(session.get('status'), session.get('status'))}",
+        colors["structure"])
+    deltas = compare_deltas(session, state["previous"]) if state["compare"] else {}
+    columns = result_columns(w, bool(deltas))
+    models = sorted_models(session, state["sort"], state["descending"])
+    add(scr, 1, 0, result_header(columns), colors["structure"])
+    compact = _compact(scr)
+    detail_rows = 0 if compact else 6
+    room = max(1, h - 5 - detail_rows)
+    cursor = state["result_cursor"] = _move(state["result_cursor"], 0, len(models))
+    if cursor < state["result_offset"]:
+        state["result_offset"] = cursor
+    if cursor >= state["result_offset"] + room:
+        state["result_offset"] = cursor - room + 1
+    for line, model in enumerate(models[state["result_offset"]:state["result_offset"] + room]):
+        index = state["result_offset"] + line
+        text = result_row(model, columns, deltas.get(model.get("model")))
+        active = index == cursor
+        quality = _summary(model).get("quality")
+        attr = colors["cursor"] if active else (
+            _tui()._util_color(colors, 100 - quality) if isinstance(quality, (int, float)) else colors["secondary"])
+        add(scr, 2 + line, 0, text.ljust(w - 3) if active else text, attr)
+    if not models:
+        add(scr, 2, 0, "Keine Modelle bewertet.", colors["secondary"])
+    row = 2 + min(room, max(1, len(models)))
+    if models and not compact:
+        current = models[cursor]
+        _section(scr, colors, row, f"Kategorien · {_name(current.get('model'), 30)}", w)
+        scores = (current.get("scores") or {}).get("categories") or {}
+        names = [c for c in CATEGORIES if c in scores]
+        width = max(4, min(8, (w - 40) // 2))
+        for index, category in enumerate(names):
+            column, line = index % 2, index // 2
+            if line >= max(0, h - row - 3):
+                break
+            value = scores[category] * 100
+            x = column * ((w - 4) // 2)
+            attr = _tui()._util_color(colors, 100 - value)
+            add(scr, row + 1 + line, x, f"{CATEGORIES[category][:9]:<10}", colors["structure"])
+            add(scr, row + 1 + line, x + 10, _tui().bar(value, width), attr)
+            add(scr, row + 1 + line, x + 12 + width, f"{value:.0f}", attr)
+    if state["message"]:
+        add(scr, h - 2, 0, state["message"], colors["error"])
+    footer = ("↑↓ Modell · Tab/s sortieren · Enter Details · v Vergleich · n neu · q Ende"
+              if not compact else "↑↓ Tab Enter v n q")
+    add(scr, h - 1, 0, footer, colors["secondary"])
+    if state["overlay"] is not None:
+        model = next((m for m in models if m.get("model") == state["overlay"]), None)
+        if model:
+            state["overlay_offset"] = draw_box(scr, "Modell-Details", model_overlay_lines(model),
+                                               colors, state["overlay_offset"])
+    scr.refresh()
+
+
+def draw_box(scr, title, lines, colors, offset=0):
+    """Scrollbares Overlay; Rückgabe ist der begrenzte Offset."""
+    add = _tui()._add
+    h, w = scr.getmaxyx()
+    content = max((len(text) for text, _heading in lines), default=1)
+    box_w = max(1, min(w - 2, 112, max(50, content + 4)))
+    visible = max(1, min(len(lines), h - 4))
+    offset = max(0, min(offset, max(0, len(lines) - visible)))
+    x0, y0 = max(0, (w - box_w) // 2), max(0, (h - (visible + 2)) // 2)
+    inner = max(0, box_w - 2)
+    label = f" {title} "
+    add(scr, y0, x0, ("╭" + label + "─" * max(0, inner - len(label)) + "╮")[:box_w], colors["structure"], indent=False)
+    for row, (text, heading) in enumerate(lines[offset:offset + visible], 1):
+        body = text[:max(0, inner - 2)].ljust(max(0, inner - 2))
+        add(scr, y0 + row, x0, "│ " + body + " │",
+            colors["structure"] if heading else colors["secondary"], indent=False)
+    add(scr, y0 + visible + 1, x0, ("╰" + "─" * inner + "╯")[:box_w], colors["structure"], indent=False)
+    return offset
+
+
+# ------------------------------------------------------------- Hauptschleife --
+
+def _start_run(state, rapl_reader, cooldown, lock):
+    """Startet den Runner in einem Thread und verbindet seine Ereignisse mit dem Zustand."""
+    tasks = selected_tasks(state)
+    models = [m["model"] for m in state["installed"] if m["model"] in state["selected"]]
+
+    def handler(event):
+        with lock:
+            kind = event.get("type")
+            if kind == "start":
+                state["session"] = event["session"]
+            elif kind == "task_start":
+                state["progress"] = {key: event.get(key) for key in
+                                     ("model", "task_id", "rep", "number", "total")}
+            elif kind == "task_done":
+                state["last_entry"] = event["entry"]
+    runner = BenchRunner(state["host"], models, tasks, repeat=state["repeat"],
+                         use_nvidia=state["use_nvidia"], rapl_reader=rapl_reader,
+                         execute=state["execute"], cooldown=cooldown, on_event=handler,
+                         profile=state["profile"], baseline_s=BASELINE_SECONDS)
+    state.update(runner=runner, phase="run", progress={}, last_entry=None, session=None,
+                 started_mono=time.monotonic(), cancelling=False, message="")
+    thread = threading.Thread(target=runner.run, name="llmtop-bench", daemon=True)
+    state["thread"] = thread
+    thread.start()
+
+
+def _finish_run(state):
+    runner = state["runner"]
+    session = runner.session if runner is not None else None
+    state.update(phase="result", session=session, sessions=load_sessions(), result_cursor=0,
+                 result_offset=0, overlay=None, compare=False, message="",
+                 sort="qualitaet", descending=True)
+    state["previous"] = find_previous(state["sessions"], session)
+    state["exit_code"] = session_exit_code(session)
+
+
+def _show_session(state, session):
+    state.update(phase="result", session=session, result_cursor=0, result_offset=0, overlay=None,
+                 compare=False, sort="qualitaet", descending=True)
+    state["previous"] = find_previous(state["sessions"], session)
+    state["exit_code"] = session_exit_code(session)
+
+
+def ui_loop(scr, state, colors, rapl_reader=None, cooldown=0.0, rescan=None):
+    """Hauptschleife der Bench-Ansicht; `scr` darf ein Testdouble sein."""
+    lock = threading.Lock()
+    scr.timeout(250)
+    while True:
+        phase = state["phase"]
+        with lock:
+            view = state
+            {"select": draw_select, "run": draw_run, "result": draw_result}[phase](scr, view, colors)
+        key = scr.getch()
+        if phase == "run":
+            thread = state["thread"]
+            if thread is not None and not thread.is_alive():
+                thread.join(timeout=1.0)
+                _finish_run(state)
+                continue
+            if key != -1:
+                handle_run_key(state, key)
+            continue
+        if key == -1:
+            continue
+        if key == curses.KEY_RESIZE:
+            continue
+        if phase == "select":
+            action = handle_select_key(state, key)
+            if action == "quit":
+                return state["exit_code"]
+            if action == "start":
+                _start_run(state, rapl_reader, cooldown, lock)
+            elif action == "rescan" and rescan is not None:
+                state["installed"] = rescan()
+                state["selected"] &= {m["model"] for m in state["installed"]}
+                state["cursor"] = _move(state["cursor"], 0, len(state["installed"]))
+                state["message"] = f"{len(state['installed'])} Modelle gefunden"
+            elif action == "load_last":
+                stored = load_sessions()
+                state["sessions"] = stored
+                if stored:
+                    _show_session(state, stored[-1])
+                else:
+                    state["message"] = "Keine gespeicherten Sitzungen"
+        else:
+            action = handle_result_key(state, key)
+            if action == "quit":
+                return state["exit_code"]
+            if action == "new":
+                state["phase"] = "select"
+
+
+def run_tui(host, preset=None, use_nvidia=True, rapl_reader=None, version=None):
+    """Startet die curses-Bench-Ansicht; Rückgabe ist der Exit-Code."""
+    host = llmtop_sources.normalize_host(host)
+    installed = scan_models(host, use_nvidia)
+    state = new_state(host, use_nvidia, preset, installed, version)
+    state["sessions"] = load_sessions()
+    cooldown = float((preset or {}).get("cooldown") or 0.0)
+
+    def session(scr):
+        curses.curs_set(0)
+        scr.keypad(True)
+        colors = _tui()._init_colors()
+        return ui_loop(scr, state, colors, rapl_reader, cooldown,
+                       rescan=lambda: scan_models(host, use_nvidia))
+    try:
+        return curses.wrapper(session)
+    finally:
+        runner = state.get("runner")
+        if runner is not None:
+            runner.cancel.set()
+            thread = state.get("thread")
+            if thread is not None:
+                thread.join(timeout=5.0)
