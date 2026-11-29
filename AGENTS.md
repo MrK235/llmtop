@@ -16,6 +16,7 @@
 
 ### Architektur-Entscheidungen
 - `llmtop_sources.py` enthält Sensoren und Ollama-Zugriffe, `llmtop_metrics.py` Run-Schema, History und Collector, `llmtop_adapters.py` Onboarding, Diensterkennung und Adapter-Installation (importiert `llmtop_metrics`, nie umgekehrt), `llmtop_tui.py` ausschließlich curses-Rendering und Sampler; `llmtop.py` bleibt CLI-Einstieg.
+- `packaging/build_deb.sh` baut das Debian-Paket aus dem Arbeitsbaum (nur `dpkg-deb`); es enthält ausschließlich Projektdateien, keine Abhängigkeiten außer `python3`. Bei neuen Quelldateien das Skript mit anpassen.
 - Die Verzeichnisse `open_webui/` (Filteradapter `llmtop_run_metrics.py`), `pi/` (`llmtop_run_metrics.ts`) und `hermes/` (Plugin `llmtop-hermes-metrics`) sind reine Verteilungsschichten. Alle Adapter senden dasselbe Schema 2 über den Collector; sie sind nicht Teil der Kernmodule.
 - Sensoren greifen auf Systemressourcen zurück: `/proc/stat` (CPU), `/proc/meminfo` (RAM), sysfs oder `nvidia-smi` (GPU/VRAM), `/proc/loadavg` (Load).
 - Collector und History nutzen getrennte, begrenzte JSONL-Dateien unter `$XDG_STATE_HOME/llmtop/`.

@@ -6,3 +6,4 @@ run.jsonl
 runs.jsonl
 history.jsonl
 backup/
+dist/

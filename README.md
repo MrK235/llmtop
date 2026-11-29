@@ -5,7 +5,7 @@
 
 ![llmtop-Beispielansicht](assets/llmtop-screenshot.png)
 
-> **Version 2.3.97** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.4.0** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -46,6 +46,22 @@ python3 llmtop.py --version
 `OLLAMA_HOST` wird als Standard übernommen. Ohne Angabe gilt
 `http://localhost:11434`; Hostwerte ohne Protokoll werden zu `http://...`
 ergänzt.
+
+## Installation als Debian-Paket
+
+Zu jedem Release liegt auf GitHub ein `llmtop_<Version>_all.deb`. Es enthält
+nur die Python-Dateien, installiert sie nach `/usr/lib/llmtop` und legt den
+Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
+
+```bash
+sudo apt install ./llmtop_2.4.0_all.deb
+llmtop --version
+```
+
+Das Paket selbst baut `packaging/build_deb.sh` (benötigt `dpkg-deb`; Ausgabe
+standardmäßig nach `dist/`). Adapter werden weiterhin von llmtop selbst
+installiert; Konfiguration und Zustand liegen wie gewohnt unter
+`$XDG_STATE_HOME/llmtop/`.
 
 ## Kommandozeile
 
@@ -375,6 +391,7 @@ die dauerhafte Run-History bleibt erhalten.
 | `pi/llmtop_run_metrics.ts` | Pi-Adapter |
 | `status.md` | aktueller Projektstand und Grenzen |
 | `version.md` | Versionsschema und Changelog |
+| `packaging/build_deb.sh` | baut das Debian-Paket `llmtop_<Version>_all.deb` |
 | `.env.example` | Beispielkonfiguration |
 
 ## Prüfen

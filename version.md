@@ -12,6 +12,11 @@ gebracht.
 
 ## Changelog
 
+### 2.4.0 — 29.11.2026
+
+- Erstes Release mit Debian-Paket: `packaging/build_deb.sh` baut `llmtop_2.4.0_all.deb` (Architektur `all`, Abhängigkeit `python3 (>= 3.9)`, Installation nach `/usr/lib/llmtop`, Befehl `/usr/bin/llmtop`). Das Paket liegt dem GitHub-Release `v2.4.0` bei.
+- Zusammenfassung seit 2.3.93: Ollama-Abfrage in eigenem Thread, Adapter-Installation und Onboarding in `llmtop_adapters.py`, korrigierte Tok/s-Anzeige von History-Gruppen, `status.md` auf aktuellen Stand und Grenzen reduziert, Tests ohne pytest lauffähig.
+
 ### 2.3.97 — 29.11.2026
 
 - `status.md` enthält nur noch den aktuellen Stand und die bekannten Grenzen; die rund 180 Abschnitte „Neu in/Korrektur in“ und das Prüfprotokoll vom 31.10.2026 sind entfernt. Die ausführlichen Einzeltexte stehen in der Git-Historie von `status.md` (zuletzt vollständig in Commit `46268c8`, Version 2.3.96).
