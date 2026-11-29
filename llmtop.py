@@ -176,6 +176,15 @@ def main(argv=None):
     request_group.add_argument("--emit", metavar="DATEI", help="Schema-2-Testevent an Collector senden ('-' für stdin)")
     request_group.add_argument("--install-open-webui-adapter", action="store_true", help="Open-WebUI-Adapter per API installieren und aktivieren")
     request_group.add_argument("--install-hermes-adapter", action="store_true", help="native Hermes-Observer validieren und installieren")
+    request_group.add_argument("--bench", action="store_true", help="Benchmark für lokale Ollama-Modelle ausführen")
+    request_group.add_argument("--bench-list", action="store_true", help="gespeicherte Benchmark-Sitzungen auflisten")
+    request_group.add_argument("--bench-show", metavar="ID", help="Ergebnisbericht einer Sitzung ('last' oder ID-Präfix)")
+    ap.add_argument("--bench-models", metavar="A,B", help="Modelle für --bench (kommagetrennt oder 'all')")
+    ap.add_argument("--bench-categories", metavar="X,Y", help="Kategorien einschränken; Standard alle")
+    ap.add_argument("--bench-profile", choices=("quick", "full"), help="Aufgabenumfang; Standard quick")
+    ap.add_argument("--bench-repeat", type=int, metavar="N", help="Wiederholungen je Aufgabe (1-10); Standard 1")
+    ap.add_argument("--bench-no-exec", action="store_true", help="Code-Aufgaben nicht ausführen, nur Syntax prüfen")
+    ap.add_argument("--bench-cooldown", type=float, metavar="S", help="Pause in Sekunden zwischen Modellen")
     ap.add_argument("--collector-bind", help="Collector-Bind-Adresse (Default 127.0.0.1)")
     ap.add_argument("--collector-port", type=int, help="Collector-Port (Default 11435)")
     ap.add_argument("--once", action="store_true", help="ein Einzel-Snapshot, kein Vollbild")
@@ -190,10 +199,20 @@ def main(argv=None):
     setup_group.add_argument("--discover", action="store_true", help="lokale, Docker- und LAN-Instanzen anzeigen")
     setup_group.add_argument("--reset-setup", action="store_true", help="gespeicherte Onboarding-Konfiguration entfernen")
     args = ap.parse_args(argv)
-    if args.energy_rapl_sudo and not (args.chat or args.generate):
-        ap.error("--energy-rapl-sudo ist nur mit --chat oder --generate möglich")
+    if args.energy_rapl_sudo and not (args.chat or args.generate or args.bench):
+        ap.error("--energy-rapl-sudo ist nur mit --chat, --generate oder --bench möglich")
+    bench_options = (args.bench_models, args.bench_categories, args.bench_profile, args.bench_repeat,
+                     args.bench_no_exec or None, args.bench_cooldown)
+    if any(option is not None for option in bench_options) and not args.bench:
+        ap.error("--bench-models, --bench-categories, --bench-profile, --bench-repeat, "
+                 "--bench-no-exec und --bench-cooldown sind nur mit --bench möglich")
+    if args.bench_repeat is not None and not 1 <= args.bench_repeat <= 10:
+        ap.error("--bench-repeat muss zwischen 1 und 10 liegen")
+    if args.bench_cooldown is not None and not 0 <= args.bench_cooldown <= 3600:
+        ap.error("--bench-cooldown muss zwischen 0 und 3600 Sekunden liegen")
     is_tui = not (args.install_open_webui_adapter or args.install_hermes_adapter or args.collector or args.emit
                   or args.chat or args.generate or args.once or args.rapl_helper
+                  or args.bench or args.bench_list or args.bench_show
                   or args.setup or args.discover or args.reset_setup)
     try:
         configure_logging(args.debug, args.log_file, tui=is_tui)
@@ -288,6 +307,29 @@ def main(argv=None):
         except (OSError, PermissionError, ValueError, urllib.error.URLError) as exc:
             sys.stderr.write(f"Ollama-Run fehlgeschlagen: {type(exc).__name__}: {exc}\n")
             return 2
+    if args.bench_list or args.bench_show or args.bench:
+        import llmtop_bench
+        if args.bench_list:
+            return llmtop_bench.cli_list()
+        if args.bench_show:
+            return llmtop_bench.cli_show(args.bench_show)
+        categories = ([c.strip() for c in args.bench_categories.split(",") if c.strip()]
+                      if args.bench_categories else None)
+        rapl_reader = None
+        try:
+            if args.energy_rapl_sudo:
+                from llmtop_sources import PrivilegedRaplReader
+                rapl_reader = PrivilegedRaplReader.start(os.path.abspath(__file__))
+            return llmtop_bench.cli_run(
+                host, args.bench_models, categories, args.bench_profile or "quick",
+                args.bench_repeat or 1, not args.bench_no_exec, args.bench_cooldown or 0.0,
+                use_nvidia=not args.no_nvidia, rapl_reader=rapl_reader)
+        except (OSError, PermissionError) as exc:
+            sys.stderr.write(f"Benchmark fehlgeschlagen: {type(exc).__name__}: {exc}\n")
+            return 1
+        finally:
+            if rapl_reader is not None:
+                rapl_reader.stop()
     if args.once:
         print("\n".join(snapshot_lines(host, not args.no_nvidia)))
         return 0

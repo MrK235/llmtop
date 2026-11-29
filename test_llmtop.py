@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import llmtop as llmtop_cli
 import llmtop_adapters
 import llmtop_bench
 import llmtop_metrics as llmtop
@@ -1341,6 +1342,150 @@ def test_bench_system_sampler_reports_window_stats():
         assert sampler.mark()['cpu_mean_pct'] is None
     finally:
         sampler.stop()
+
+
+def _bench_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = llmtop_cli.main(argv)
+        except SystemExit as exc:
+            code = exc.code
+    return code, out.getvalue(), err.getvalue()
+
+
+def test_bench_cli_validates_arguments():
+    for argv in (['--bench-models', 'a'], ['--bench-profile', 'full'], ['--bench-no-exec'],
+                 ['--bench', '--bench-repeat', '0'], ['--bench', '--bench-repeat', '11'],
+                 ['--bench', '--bench-cooldown', '-1'], ['--bench', '--bench-profile', 'x'],
+                 ['--bench', '--chat', '{}'], ['--bench-list', '--bench'], ['--energy-rapl-sudo']):
+        code, _out, err = _bench_cli(argv)
+        assert code == 2 and 'usage:' in err, argv
+    code, _out, err = _bench_cli(['--help'])
+    assert code == 0
+
+
+def test_bench_resolve_models_and_find_session():
+    installed = [{'name': 'a:1b'}, {'name': 'b:2b'}]
+    assert llmtop_bench.resolve_models('all', installed) == ['a:1b', 'b:2b']
+    assert llmtop_bench.resolve_models('b:2b, a:1b,b:2b', installed) == ['b:2b', 'a:1b']
+    for requested, models in ((None, installed), (' ', installed), ('c:3b', installed),
+                              ('a:1b', []), (',', installed)):
+        try:
+            llmtop_bench.resolve_models(requested, models)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError((requested, models))
+    sessions = [{'bench_id': 'abc111'}, {'bench_id': 'abc222'}, {'bench_id': 'xyz333'}]
+    assert llmtop_bench.find_session(sessions, 'last')['bench_id'] == 'xyz333'
+    assert llmtop_bench.find_session(sessions, 'xy')['bench_id'] == 'xyz333'
+    for ref in ('abc', 'nope', ''):
+        try:
+            llmtop_bench.find_session(sessions, ref)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(ref)
+    try:
+        llmtop_bench.find_session([], 'last')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('leer')
+
+
+def test_bench_cli_run_list_and_show_with_mock_ollama():
+    original = llmtop_bench.BASELINE_SECONDS
+    llmtop_bench.BASELINE_SECONDS = 0
+    try:
+        with _bench_environment(), _MockOllama({'gut:1b': 'good', 'schlecht:1b': 'bad'}) as mock:
+            code, out, err = _bench_cli(['--bench', '--host', mock.url, '--no-nvidia',
+                                         '--bench-models', 'gut:1b,schlecht:1b',
+                                         '--bench-categories', 'rechnen,code'])
+            assert code == 0, err
+            assert '== gut:1b' in err and '[1/2] rechnen.1' in err and '[2/2] code.1' in err
+            assert 'Modell' in out and 'Kategorien' in out and 'gut:1b' in out and 'schlecht:1b' in out
+            assert 'Rech.' in out and 'Werk.' not in out and 'Q/Wh' in out
+            good_line = next(line for line in out.splitlines() if line.startswith('gut:1b '))
+            assert good_line.split()[1] == '100.0'
+            bad_line = next(line for line in out.splitlines() if line.startswith('schlecht:1b '))
+            assert float(bad_line.split()[1]) < 50.0
+            code, listing, _err = _bench_cli(['--bench-list'])
+            assert code == 0 and 'quick' in listing and 'gut:1b 100.0' in listing
+            code, report, _err = _bench_cli(['--bench-show', 'last'])
+            assert code == 0 and 'rechnen.1' in report and 'ERGEBNIS' in report
+            session_id = llmtop_bench.load_sessions()[0]['bench_id']
+            code, report2, _err = _bench_cli(['--bench-show', session_id[:6]])
+            assert code == 0 and report2 == report
+            code, _out, err = _bench_cli(['--bench-show', 'unbekannt'])
+            assert code == 1 and 'nicht gefunden' in err
+            # unbekanntes Modell, fehlendes --bench-models, unerreichbarer Host
+            code, _out, err = _bench_cli(['--bench', '--host', mock.url, '--bench-models', 'x:1b'])
+            assert code == 1 and 'Unbekannte Modelle' in err
+            code, _out, err = _bench_cli(['--bench', '--host', mock.url])
+            assert code == 1 and '--bench-models' in err
+            code, _out, err = _bench_cli(['--bench', '--host', mock.url, '--bench-models', 'all',
+                                          '--bench-categories', 'gibtsnicht'])
+            assert code == 1 and 'Unbekannte Kategorie' in err
+            code, _out, err = _bench_cli(['--bench', '--host', 'http://127.0.0.1:9',
+                                          '--bench-models', 'all'])
+            assert code == 1 and 'nicht erreichbar' in err
+    finally:
+        llmtop_bench.BASELINE_SECONDS = original
+
+
+def test_bench_cli_exit_codes_for_failed_and_aborted_runs():
+    with _bench_environment(), _MockOllama({'kaputt:1b': 'broken'}) as mock:
+        out, err = io.StringIO(), io.StringIO()
+        code = llmtop_bench.cli_run(mock.url, 'all', ['rechnen'], 'quick', 1, True, 0.0,
+                                    use_nvidia=False, out=out, err=err, baseline_s=0)
+        assert code == 1 and 'fehlgeschlagen' in out.getvalue()
+    with _bench_environment(), _MockOllama({'a:1b': 'good'}) as mock:
+        session = _bench_runner(mock.url, ['a:1b']).run()
+        session['status'] = 'aborted'
+        assert llmtop_bench.format_results(session)[0].count('abgebrochen') == 1
+
+
+def test_bench_format_results_handles_missing_values():
+    session = {'schema': 'bench-1', 'bench_id': 'x' * 8, 'started_at': '2026-11-29T20:14:00Z',
+               'status': 'completed', 'suite': {'profile': 'quick', 'version': 1, 'id': 'a' * 64},
+               'hardware': {}, 'options': {}, 'warnings': ['Testwarnung'],
+               'models': [{'model': 'sehr-langer-modellname-mit-tag:7b-q4', 'status': 'failed',
+                           'summary': {}, 'scores': None, 'tasks': []}]}
+    lines = llmtop_bench.format_results(session, detail=True)
+    text = '\n'.join(lines)
+    assert '29.11.2026 20:14 UTC' in text and 'Warnung: Testwarnung' in text
+    assert 'sehr-langer-model…' in text and 'fehlgeschlagen' in text
+    assert llmtop_bench.format_results({'models': []})[-1] == 'Keine Modelle bewertet.'
+    assert llmtop_bench.format_session_list([]) == ['Keine Benchmark-Sitzungen gespeichert.']
+
+
+def test_bench_summary_energy_efficiency():
+    base = {'wall_s': 10.0, 'decode_tps': 50.0, 'energy_j': 1800.0}
+    entries = [{'category': 'a', 'score': 1.0, 'metrics': dict(base)},
+               {'category': 'a', 'score': 1.0, 'metrics': dict(base)}]
+    summary = llmtop_bench.summarize_model(entries)
+    assert summary['energy_wh'] == 1.0 and summary['quality_per_wh'] == 100.0
+    assert summary['quality_per_s'] == 5.0
+    entries[1]['metrics']['energy_j'] = None
+    summary = llmtop_bench.summarize_model(entries)
+    assert summary['energy_wh'] is None and summary['quality_per_wh'] is None
+
+
+def test_bench_shared_rapl_reader_is_not_stopped_per_run():
+    class Reader:
+        stopped = 0
+
+        def energy_snapshot(self):
+            return {'scope': 'cpu-package:test', 'energy_j': 1.0}
+
+        def stop(self):
+            Reader.stopped += 1
+    reader = Reader()
+    runner = llmtop_bench.BenchRunner('http://127.0.0.1:9', [], [], rapl_reader=reader)
+    runner.rapl_reader.stop()
+    assert Reader.stopped == 0 and runner.rapl_reader.energy_snapshot()['energy_j'] == 1.0
 
 
 def run_all():

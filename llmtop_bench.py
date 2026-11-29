@@ -56,6 +56,8 @@ ANSWER_LIMIT = 2000
 TASK_TIMEOUT = 300.0
 MAX_CONSECUTIVE_ERRORS = 3
 COLD_PROMPT = "Antworte nur mit OK."
+BASELINE_SECONDS = 5.0
+EXIT_ABORTED = 130
 
 CODE_TIMEOUT = 10.0
 CODE_TEST_TIMEOUT = 2
@@ -1020,21 +1022,42 @@ def _median(values):
 def summarize_model(entries):
     """Median-Kennzahlen und Scores eines Modells aus seinen Aufgabeneinträgen."""
     metrics = [e["metrics"] for e in entries if e.get("metrics")]
+    joules = [m.get("energy_j") for m in metrics]
+    energy_wh = (round(sum(joules) / 3600.0, 4)
+                 if joules and all(isinstance(j, (int, float)) for j in joules) else None)
     scored = [{"category": e["category"], "score": e["score"]} for e in entries]
+    quality = quality_score(scored)
+    wall = round(sum(m.get("wall_s") or 0.0 for m in metrics), 1)
     return {
-        "quality": quality_score(scored),
+        "quality": quality,
+        "energy_wh": energy_wh,
+        "quality_per_wh": (round(quality / energy_wh, 1) if quality is not None and energy_wh else None),
+        "quality_per_s": (round(quality / wall, 3) if quality is not None and wall > 0 else None),
         "categories": {k: round(v, 3) for k, v in category_scores(scored).items()},
         "decode_tps_med": _median(m.get("decode_tps") for m in metrics),
         "ttft_med_s": _median(m.get("first_token_duration_s") for m in metrics),
         "prefill_tps_med": _median(m.get("prefill_tps") for m in metrics),
         "j_per_1k_out_med": _median(m.get("j_per_1k_out") for m in metrics),
-        "wall_s": round(sum(m.get("wall_s") or 0.0 for m in metrics), 1),
+        "wall_s": wall,
         "tasks_run": len(entries),
         "tasks_scored": sum(1 for e in entries if e["score"] is not None),
     }
 
 
 # ----------------------------------------------------------------- Runner --
+
+class _SharedRapl:
+    """Reicht einen geteilten RAPL-Leser durch, ohne ihn nach jedem Run zu beenden."""
+
+    def __init__(self, reader):
+        self._reader = reader
+
+    def energy_snapshot(self):
+        return self._reader.energy_snapshot()
+
+    def stop(self):
+        """Absichtlich ohne Wirkung; der Besitzer beendet den Leser selbst."""
+
 
 class BenchRunner:
     """Führt Modelle sequenziell durch den Katalog und speichert die Sitzung.
@@ -1053,7 +1076,7 @@ class BenchRunner:
         self.tasks = list(tasks)
         self.repeat = max(1, min(10, int(repeat)))
         self.use_nvidia = use_nvidia
-        self.rapl_reader = rapl_reader
+        self.rapl_reader = _SharedRapl(rapl_reader) if rapl_reader is not None else None
         self.execute = execute
         self.cooldown = max(0.0, float(cooldown))
         self.baseline_s = max(0.0, float(baseline_s))
@@ -1200,7 +1223,12 @@ class BenchRunner:
                 continue
             break
         if record["status"] == "running":
-            record["status"] = "aborted" if self.cancel.is_set() else "completed"
+            if self.cancel.is_set():
+                record["status"] = "aborted"
+            elif record["tasks"] and all(t["error"] for t in record["tasks"]):
+                record["status"] = "failed"
+            else:
+                record["status"] = "completed"
         unload_model(self.host, model)
         peaks = [t["metrics"].get("vram_peak_mb") for t in record["tasks"] if t.get("metrics")]
         peaks = [p for p in peaks if p is not None]
@@ -1244,3 +1272,233 @@ class BenchRunner:
             self._persist()
             self._emit(type="done", session=self.session)
         return self.session
+
+
+# --------------------------------------------------------- Textausgabe/CLI --
+
+CATEGORY_SHORT = {"rechnen": "Rech.", "logik": "Logik", "fakten": "Fakt.", "code": "Code",
+                  "json": "JSON", "anweisung": "Anw.", "zusammenfassen": "Zus.",
+                  "langkontext": "Lang", "werkzeug": "Werk.", "schreiben": "Schr."}
+
+
+def _num(value, spec, suffix="", none="–"):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return none
+    return format(value, spec) + suffix
+
+
+def _name(value, width):
+    value = str(value or "?")
+    return value if len(value) <= width else value[:width - 1] + "…"
+
+
+def _prefill(value):
+    if not isinstance(value, (int, float)):
+        return "–"
+    return f"{value / 1000:.1f}k/s" if value >= 1000 else f"{value:.0f}/s"
+
+
+def _vram(megabytes):
+    return "–" if not isinstance(megabytes, (int, float)) else f"{megabytes / 1024:.1f}G"
+
+
+def _when(value):
+    parsed = llmtop_metrics._parse_time(value)
+    return parsed.strftime("%d.%m.%Y %H:%M UTC") if parsed else "?"
+
+
+STATUS_TEXT = {"completed": "abgeschlossen", "aborted": "abgebrochen", "running": "unvollständig",
+               "failed": "fehlgeschlagen"}
+
+
+def format_results(session, detail=False):
+    """Erzeugt den Ergebnisbericht einer Sitzung als Textzeilen."""
+    suite = session.get("suite") or {}
+    hardware = session.get("hardware") or {}
+    models = [m for m in session.get("models", []) if isinstance(m, dict)]
+    lines = [f"llmtop bench · {_when(session.get('started_at'))} · Suite {suite.get('profile', '?')} "
+             f"(v{suite.get('version', '?')}, {str(suite.get('id', ''))[:8]}) · "
+             f"{STATUS_TEXT.get(session.get('status'), session.get('status'))}",
+             "Hardware: " + " · ".join(str(x) for x in (
+                 hardware.get("cpu"), ", ".join(hardware.get("gpus") or []) or None,
+                 _num(hardware.get("ram_gb"), ".0f", " GB RAM", none=None),
+                 ("Ollama " + hardware["ollama_version"]) if hardware.get("ollama_version") else None)
+                 if x) or "Hardware: n/a"]
+    options = session.get("options") or {}
+    lines.append(f"Optionen: Temperatur {options.get('temperature')}, Seed {options.get('seed')}, "
+                 f"Kontext {options.get('num_ctx')}, Wiederholungen {options.get('repeat', 1)}"
+                 + ("" if options.get("execute", True) else ", Code nicht ausgeführt"))
+    for warning in session.get("warnings") or []:
+        lines.append(f"Warnung: {warning}")
+    if not models:
+        lines.append("Keine Modelle bewertet.")
+        return lines
+    lines += ["", f"{'Modell':<18} {'Qual.':>5} {'Tok/s':>6} {'TTFT':>6} {'Prefill':>8} "
+                  f"{'Load':>5} {'J/1k':>5} {'VRAM':>5} {'GPU%':>4} {'Q/Wh':>5}"]
+    for model in models:
+        summary = model.get("summary") or {}
+        cold = model.get("cold") or {}
+        lines.append(
+            f"{_name(model.get('model'), 18):<18} {_num(summary.get('quality'), '5.1f'):>5} "
+            f"{_num(summary.get('decode_tps_med'), '.1f'):>6} "
+            f"{_num(summary.get('ttft_med_s'), '.2f', 's'):>6} "
+            f"{_prefill(summary.get('prefill_tps_med')):>8} "
+            f"{_num(cold.get('load_s'), '.1f', 's'):>5} "
+            f"{_num(summary.get('j_per_1k_out_med'), '.0f'):>5} {_vram(model.get('vram_peak_mb')):>5} "
+            f"{_num(model.get('offload_gpu_pct'), '.0f'):>4} "
+            f"{_num(summary.get('quality_per_wh'), '.0f'):>5}")
+    categories = [c for c in CATEGORIES if any(c in ((m.get('scores') or {}).get('categories') or {})
+                                              or any(t.get('category') == c for t in m.get('tasks', []))
+                                              for m in models)]
+    lines += ["", f"{'Kategorien (0–100)':<18} " + " ".join(f"{CATEGORY_SHORT[c]:>5}" for c in categories)]
+    for model in models:
+        scores = (model.get("scores") or {}).get("categories") or {}
+        lines.append(f"{_name(model.get('model'), 18):<18} " + " ".join(
+            f"{_num(None if c not in scores else scores[c] * 100, '.0f'):>5}" for c in categories))
+    lines.append("")
+    for model in models:
+        info = " ".join(str(x) for x in (model.get("params"), model.get("quant")) if x)
+        status = STATUS_TEXT.get(model.get("status"), model.get("status"))
+        extra = (model.get("summary") or {})
+        lines.append(f"{model.get('model')}: {info or 'n/a'} · {status} · "
+                     f"{extra.get('tasks_scored', 0)}/{extra.get('tasks_run', 0)} Aufgaben bewertet · "
+                     f"{_num(extra.get('wall_s'), '.0f', ' s')}")
+        if detail:
+            for task in model.get("tasks", []):
+                tps = _num((task.get("metrics") or {}).get("decode_tps"), ".1f", " tok/s")
+                lines.append(f"  {task.get('task_id', '?'):<18} #{task.get('rep', 1)} "
+                             f"{_num(task.get('score'), '.2f'):>5}  {task.get('check', '')[:60]}  {tps}")
+    return lines
+
+
+def format_session_list(sessions):
+    """Eine Zeile je Sitzung, neueste zuerst."""
+    if not sessions:
+        return ["Keine Benchmark-Sitzungen gespeichert."]
+    lines = [f"{'ID':<8} {'Datum':<22} {'Profil':<6} {'Suite':<8} {'Modelle':>7}  Status / Bestes Modell"]
+    for item in reversed(sessions):
+        suite = item.get("suite") or {}
+        models = [m for m in item.get("models", []) if isinstance(m, dict)]
+        rated = [(((m.get("scores") or {}).get("quality")), m.get("model")) for m in models
+                 if isinstance((m.get("scores") or {}).get("quality"), (int, float))]
+        best = max(rated, key=lambda pair: pair[0]) if rated else None
+        lines.append(f"{item['bench_id'][:8]:<8} {_when(item.get('started_at')):<22} "
+                     f"{str(suite.get('profile', '?')):<6} {str(suite.get('id', ''))[:8]:<8} "
+                     f"{len(models):>7}  {STATUS_TEXT.get(item.get('status'), item.get('status'))}"
+                     + (f" · {_name(best[1], 24)} {best[0]:.1f}" if best else ""))
+    return lines
+
+
+def find_session(sessions, ref):
+    """Sitzung per `last` oder eindeutigem ID-Präfix; sonst ValueError."""
+    if not sessions:
+        raise ValueError("Keine Benchmark-Sitzungen gespeichert")
+    if ref == "last":
+        return sessions[-1]
+    matches = [s for s in sessions if s["bench_id"].startswith(ref)] if ref else []
+    if not matches:
+        raise ValueError(f"Sitzung {ref} nicht gefunden")
+    if len(matches) > 1:
+        raise ValueError(f"Sitzungs-ID {ref} ist nicht eindeutig")
+    return matches[0]
+
+
+def progress_printer(stream):
+    """Erzeugt einen Fortschritts-Handler, der zeilenweise nach `stream` schreibt."""
+    def handle(event):
+        kind = event.get("type")
+        if kind == "start":
+            suite = event["session"]["suite"]
+            print(f"Benchmark {event['session']['bench_id'][:8]} · {len(suite['tasks'])} Aufgaben "
+                  f"· Suite {suite['id'][:8]}", file=stream, flush=True)
+        elif kind == "model_start":
+            print(f"== {event['model']}", file=stream, flush=True)
+        elif kind == "task_done":
+            entry = event["entry"]
+            tps = _num((entry.get("metrics") or {}).get("decode_tps"), ".1f", " tok/s")
+            print(f"[{event['number']}/{event['total']}] {entry['task_id']} "
+                  f"{_num(entry['score'], '.2f'):>5}  {entry['check'][:70]}  {tps}", file=stream, flush=True)
+        elif kind == "model_done":
+            summary = event["record"].get("summary") or {}
+            print(f"   Qualität {_num(summary.get('quality'), '.1f')} · "
+                  f"{_num(summary.get('decode_tps_med'), '.1f', ' tok/s')}", file=stream, flush=True)
+    return handle
+
+
+def resolve_models(requested, installed):
+    """Wertet `a,b` oder `all` gegen installierte Modelle aus; ValueError bei Fehlern."""
+    names = [m["name"] for m in installed]
+    if not names:
+        raise ValueError("Keine Modelle installiert oder Ollama nicht erreichbar")
+    if requested is None or not requested.strip():
+        raise ValueError("--bench benötigt --bench-models (z. B. a:1b,b:2b oder all)")
+    if requested.strip().lower() == "all":
+        return names
+    wanted = list(dict.fromkeys(p.strip() for p in requested.split(",") if p.strip()))
+    unknown = [n for n in wanted if n not in names]
+    if unknown:
+        raise ValueError("Unbekannte Modelle: " + ", ".join(unknown) + " (verfügbar: " + ", ".join(names) + ")")
+    if not wanted:
+        raise ValueError("--bench-models enthält kein Modell")
+    return wanted
+
+
+def cli_list(out=None):
+    print("\n".join(format_session_list(load_sessions())), file=out or sys.stdout)
+    return 0
+
+
+def cli_show(ref, out=None, err=None):
+    try:
+        session = find_session(load_sessions(), ref)
+    except ValueError as exc:
+        print(str(exc), file=err or sys.stderr)
+        return 1
+    print("\n".join(format_results(session, detail=True)), file=out or sys.stdout)
+    return 0
+
+
+def cli_run(host, models=None, categories=None, profile="quick", repeat=1, execute=True,
+            cooldown=0.0, use_nvidia=True, rapl_reader=None, out=None, err=None,
+            baseline_s=None, store_path=None):
+    """Textmodus: führt den Benchmark aus; Exit 0 Erfolg, 1 Fehler, 130 Abbruch."""
+    out, err = out or sys.stdout, err or sys.stderr
+    host = llmtop_sources.normalize_host(host)
+    try:
+        tasks = select_tasks(profile, categories)
+        if not tasks:
+            raise ValueError("Keine Aufgaben für die gewählten Kategorien")
+        names = resolve_models(models, list_models(host))
+    except ValueError as exc:
+        print(f"Benchmark nicht gestartet: {exc}", file=err)
+        return 1
+    cancel = threading.Event()
+    runner = BenchRunner(host, names, tasks, repeat=repeat, use_nvidia=use_nvidia,
+                         rapl_reader=rapl_reader, execute=execute, cooldown=cooldown,
+                         baseline_s=BASELINE_SECONDS if baseline_s is None else baseline_s,
+                         cancel_event=cancel, on_event=progress_printer(err),
+                         store_path=store_path, profile=profile)
+    result = {}
+    worker = threading.Thread(target=lambda: result.update(session=runner.run()),
+                              name="llmtop-bench", daemon=True)
+    worker.start()
+    interrupted = 0
+    while worker.is_alive():
+        try:
+            worker.join(0.2)
+        except KeyboardInterrupt:
+            interrupted += 1
+            cancel.set()
+            if interrupted == 1:
+                print("Abbruch angefordert, Teilstand wird gespeichert (erneut Strg-C: sofort beenden)",
+                      file=err, flush=True)
+            else:
+                return EXIT_ABORTED
+    session = result.get("session")
+    if session is None:
+        print("Benchmark mit Fehler beendet", file=err)
+        return 1
+    print("\n".join(format_results(session)), file=out)
+    if session["status"] == "aborted":
+        return EXIT_ABORTED
+    return 0 if any(m["status"] == "completed" for m in session["models"]) else 1
