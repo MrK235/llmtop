@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.3.95** · Stand 29.11.2026 · Status: Adapter-Installation und Onboarding in `llmtop_adapters.py` ausgelagert.
+**Version 2.3.96** · Stand 29.11.2026 · Status: Tok/s von History-Gruppen folgt dem repräsentativen Run.
 
 ## Aktueller Stand
 
@@ -70,6 +70,10 @@ Ollama-Tokenmetriken verfügbar; sie werden erst aus dem finalen `done`-Objekt
 gespeichert. Für dieses Layout gilt eine Mindestgröße von
 40×18. Bei dieser Größe verwendet die TUI eine kompakte, überlappungsfreie
 Darstellung mit System- und GPU-Kernwerten, Modellanzahl, Ollama-Status und History-Status.
+
+## Neu in 2.3.96
+
+- `aggregate_history_group` hält die eigene Dauer des neuesten Runs als `eval_duration_s` fest, bevor `total_duration_s` über die Gruppe summiert wird. Betroffen waren Runs ohne `eval_duration_s`: Tok/s ergab dort Ausgabetokens des neuesten Runs geteilt durch die Summe aller Laufzeiten. Bekannte Restgrenze: Hat der neueste Run weder `eval_duration_s` noch `total_duration_s` (Dauer nur aus Start und Ende ableitbar), wird die Rate der Gruppe weiterhin gegen die Gruppensumme berechnet.
 
 ## Neu in 2.3.95
 

@@ -423,6 +423,21 @@ def test_history_group_uses_latest_run_without_cross_run_fallbacks():
     assert llmtop.total_tokens(single) is None
 
 
+def test_history_group_rate_uses_latest_run_duration_not_group_sum():
+    runs = [
+        {'run_id': 'old', 'source': 'pi', 'session_id': 's', 'status': 'completed',
+         'finished_at': '2026-11-02T20:00:00Z', 'output_tokens': 100,
+         'total_duration_s': 30},
+        {'run_id': 'new', 'source': 'pi', 'session_id': 's', 'status': 'completed',
+         'finished_at': '2026-11-02T21:00:05Z', 'output_tokens': 6,
+         'total_duration_s': 5},
+    ]
+    aggregate = llmtop_tui.build_history_groups(runs)[0]['aggregate']
+    assert aggregate['total_duration_s'] == 35
+    assert llmtop.token_rate(aggregate) == 1.2
+    assert llmtop.token_rate(runs[1]) == 1.2
+
+
 def test_history_group_tie_breaks_on_updated_started_and_run_id():
     base = {'source': 'open-webui', 'chat_id': 'chat', 'model': 'm', 'status': 'completed',
             'finished_at': '2026-11-02T20:00:00Z'}

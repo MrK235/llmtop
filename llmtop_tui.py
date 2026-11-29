@@ -182,6 +182,12 @@ def aggregate_history_group(group):
             _token_value(aggregate, "output_tokens") is not None):
         aggregate["context_tokens"] = (aggregate["prompt_tokens"] +
                                         aggregate["output_tokens"])
+    # Die Rate gehört zum repräsentativen Run: ohne eigene Generierungsdauer
+    # wird dessen eigene Dauer festgehalten, bevor die Gruppendauer summiert wird.
+    latest_rate = token_rate(latest)
+    output_tokens = _token_value(latest, "output_tokens")
+    if latest_rate and output_tokens and _token_value(aggregate, "eval_duration_s") is None:
+        aggregate["eval_duration_s"] = output_tokens / latest_rate
     durations = [_history_duration(run) for run in group["runs"]]
     if durations and all(value is not None for value in durations):
         aggregate["total_duration_s"] = sum(durations)

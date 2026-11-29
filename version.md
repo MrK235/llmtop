@@ -12,6 +12,10 @@ gebracht.
 
 ## Changelog
 
+### 2.3.96 — 29.11.2026
+
+- Die Tok/s-Anzeige einer History-Gruppe verwendet die Dauer des repräsentativen Runs statt der summierten Gruppendauer. Zuvor wurde die Rate bei Runs ohne eigene Generierungsdauer um ein Vielfaches zu niedrig angezeigt.
+
 ### 2.3.95 — 29.11.2026
 
 - Adapter-Installation, Diensterkennung und Onboarding wurden aus `llmtop_metrics.py` in das neue Modul `llmtop_adapters.py` ausgelagert. Verhalten, CLI-Optionen und Dateiformate bleiben unverändert.
