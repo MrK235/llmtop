@@ -16,7 +16,6 @@ HISTORY_WRITE_INTERVAL = 5.0
 
 from llmtop_metrics import (
     DEFAULT_RUN_HISTORY_LIMIT, HISTORY_COLUMNS, CollectorService, _parse_time, _token_value,
-    hermes_adapter_status,
     backfill_context_limits, clear_run_history, compact_tokens, context_values,
     format_duration, history_header_label, load_run_events, load_run_history, model_for_run,
     prefill_cell, run_group_key, run_identity_label, run_timing_detail, snapshot_record,
@@ -25,6 +24,7 @@ from llmtop_metrics import (
 )
 log = logging.getLogger(__name__)
 
+from llmtop_adapters import hermes_adapter_status
 from llmtop_sources import (
     CPU_POWER_DISPLAY_SCALE_W, GPU_POWER_DISPLAY_SCALE_W, PrivilegedRaplReader,
     bar, collect_cpu_power,

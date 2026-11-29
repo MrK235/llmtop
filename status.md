@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.3.94** · Stand 29.11.2026 · Status: Ollama-Abfrage in eigenem Thread, Sensoren bleiben bei langsamem Ollama aktuell.
+**Version 2.3.95** · Stand 29.11.2026 · Status: Adapter-Installation und Onboarding in `llmtop_adapters.py` ausgelagert.
 
 ## Aktueller Stand
 
@@ -70,6 +70,10 @@ Ollama-Tokenmetriken verfügbar; sie werden erst aus dem finalen `done`-Objekt
 gespeichert. Für dieses Layout gilt eine Mindestgröße von
 40×18. Bei dieser Größe verwendet die TUI eine kompakte, überlappungsfreie
 Darstellung mit System- und GPU-Kernwerten, Modellanzahl, Ollama-Status und History-Status.
+
+## Neu in 2.3.95
+
+- `llmtop_adapters.py` enthält Onboarding-Ablauf, Diensterkennung (Docker/Discovery) und die Installation der Open-WebUI-, Pi- und Hermes-Adapter (ca. 460 Zeilen). `llmtop_metrics.py` behält Run-Schema, History, Collector und die Onboarding-Konfigurationsdatei und schrumpft von 1784 auf 1346 Zeilen. Abhängigkeit nur in eine Richtung: `llmtop_adapters` importiert `llmtop_metrics`, nicht umgekehrt.
 
 ## Neu in 2.3.94
 

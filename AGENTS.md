@@ -2,28 +2,28 @@
 
 ## Das Projekt
 
-`llmtop` ist eine kleine Python-Terminalanwendung mit `llmtop.py` als Einstieg sowie drei Kernmodulen für Quellen, Metriken und curses-TUI. Sie zeigt über die Ollama-API den Status des geladenen Modells sowie CPU-, RAM-, GPU- und VRAM-Sensoren und bietet `--once`, lokalen Collector und Adapter für Open WebUI, Pi und Hermes Agent.
+`llmtop` ist eine kleine Python-Terminalanwendung mit `llmtop.py` als Einstieg sowie vier Kernmodulen für Quellen, Metriken, Adapter und curses-TUI. Sie zeigt über die Ollama-API den Status des geladenen Modells sowie CPU-, RAM-, GPU- und VRAM-Sensoren und bietet `--once`, lokalen Collector und Adapter für Open WebUI, Pi und Hermes Agent.
 
 **Leitprinzip:** Einfachheit durch Standardbibliothek allein — kein pip, keine System-Packages, keine Konfigurationsdateien neben `.env`. Ausgeführt auf jedem Linux out of the box.
 
 ## 1. Grundsätze
 
 ### Ausrichtung und Ziele
-- **Kleine Kernmodule:** `llmtop.py`, `llmtop_sources.py`, `llmtop_metrics.py` und `llmtop_tui.py` sind die Quellcodedateien im Projektstamm. Keine weitere Aufspaltung ohne konkreten Bedarf.
+- **Kleine Kernmodule:** `llmtop.py`, `llmtop_sources.py`, `llmtop_metrics.py`, `llmtop_adapters.py` und `llmtop_tui.py` sind die Quellcodedateien im Projektstamm. Keine weitere Aufspaltung ohne konkreten Bedarf.
 - **Nur Standardbibliothek:** Keine Pip-Abhängigkeiten, keine System-Packages. Sensoren kommen von `/proc`, sysfs oder dem lokalen Binary `nvidia-smi`; weitere externe Aufrufe siehe §2.
 - **Out-of-the-box auf Linux:** Das Projekt läuft ohne Vorinstallation oder Konfiguration außer optionaler `.env` für Collector und Open-WebUI-Adapter. Es muss keine Installation oder Initialisierung stattfinden.
 - **Fehler-tolerant:** Sensoren greifen kettenbasierte Fallbacks (nvidia-smi → sysfs) zurück; fehlende Hardware wird als `n/a` angezeigt statt zu crashen.
 
 ### Architektur-Entscheidungen
-- `llmtop_sources.py` enthält Sensoren und Ollama-Zugriffe, `llmtop_metrics.py` Run-Schema, History und Collector, `llmtop_tui.py` ausschließlich curses-Rendering und Sampler; `llmtop.py` bleibt CLI-Einstieg.
-- Die Verzeichnisse `open_webui/` (Filteradapter `llmtop_run_metrics.py`), `pi/` (`llmtop_run_metrics.ts`) und `hermes/` (Plugin `llmtop-hermes-metrics`) sind reine Verteilungsschichten. Alle Adapter senden dasselbe Schema 2 über den Collector; sie sind nicht Teil der vier Kernmodule.
+- `llmtop_sources.py` enthält Sensoren und Ollama-Zugriffe, `llmtop_metrics.py` Run-Schema, History und Collector, `llmtop_adapters.py` Onboarding, Diensterkennung und Adapter-Installation (importiert `llmtop_metrics`, nie umgekehrt), `llmtop_tui.py` ausschließlich curses-Rendering und Sampler; `llmtop.py` bleibt CLI-Einstieg.
+- Die Verzeichnisse `open_webui/` (Filteradapter `llmtop_run_metrics.py`), `pi/` (`llmtop_run_metrics.ts`) und `hermes/` (Plugin `llmtop-hermes-metrics`) sind reine Verteilungsschichten. Alle Adapter senden dasselbe Schema 2 über den Collector; sie sind nicht Teil der Kernmodule.
 - Sensoren greifen auf Systemressourcen zurück: `/proc/stat` (CPU), `/proc/meminfo` (RAM), sysfs oder `nvidia-smi` (GPU/VRAM), `/proc/loadavg` (Load).
 - Collector und History nutzen getrennte, begrenzte JSONL-Dateien unter `$XDG_STATE_HOME/llmtop/`.
 
 ## 2. Arbeitsweise mit diesem Projekt
 
 ### Änderungen an den Kernmodulen
-- Fachgrenzen beibehalten: Quellen in `llmtop_sources.py`, Runmetriken und Collector in `llmtop_metrics.py`, curses in `llmtop_tui.py`, CLI in `llmtop.py`.
+- Fachgrenzen beibehalten: Quellen in `llmtop_sources.py`, Runmetriken und Collector in `llmtop_metrics.py`, Adapter und Onboarding in `llmtop_adapters.py`, curses in `llmtop_tui.py`, CLI in `llmtop.py`.
 - Alle neuen Sensoren und Funktionen müssen die Standardbibliothek einhalten. Kein `subprocess` für neue externe Tools außer wo bereits etabliert: `nvidia-smi`, `docker` (Diensterkennung), `hermes` (Plugin-Aktivierung), `busctl`, `sudo` (RAPL-Helper). Jeder Aufruf braucht Timeout und Fallback; fehlende Tools dürfen nie zum Abbruch führen.
 - Bestehende CLI-Optionen, Tastatürkürzel und Exit-Codes nur erweitern, nicht umbenennen oder löschen.
 - Farbschema (Cyan Struktur, abgestufte Auslastungsfarben, Grün/Gelb/Rot für Temperatur und Status) und Balkengeometrie konsistent halten.
@@ -104,4 +104,4 @@ Die vorhandene Suite läuft mit `python3 test_llmtop.py` (nur Standardbibliothek
 ---
 
 **Zusammenfassung in drei Zeilen:**
-Vier kleine Kernmodule, nur Standardbibliothek, läuft ohne Setup auf jedem aktuellen Linux. Keine Pip-, keine Systempaketinstallationen, keine Konfiguration außer optionaler `.env`. Alle Sensoren mit sysfs-Fallback.
+Fünf kleine Quelldateien, nur Standardbibliothek, läuft ohne Setup auf jedem aktuellen Linux. Keine Pip-, keine Systempaketinstallationen, keine Konfiguration außer optionaler `.env`. Alle Sensoren mit sysfs-Fallback.

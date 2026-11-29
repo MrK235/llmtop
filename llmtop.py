@@ -9,7 +9,7 @@ import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.3.94"  # Single Source of Truth; History in version.md
+VERSION = "2.3.95"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -205,12 +205,14 @@ def main(argv=None):
         from llmtop_sources import run_rapl_helper
         return run_rapl_helper()
     from llmtop_sources import normalize_host
+    from llmtop_adapters import (ensure_local_collector, ensure_open_webui_adapter,
+                                 ensure_pi_adapter, install_hermes_adapter,
+                                 install_open_webui_adapter, print_discovery,
+                                 run_onboarding)
     from llmtop_metrics import (configured_ollama_host, emit_run_event,
-                                ensure_local_collector, ensure_open_webui_adapter,
-                                ensure_pi_adapter, install_hermes_adapter, install_open_webui_adapter,
-                                load_onboarding_config, onboarding_needed, print_discovery,
+                                load_onboarding_config, onboarding_needed,
                                 read_request_payload, reset_onboarding_config,
-                                run_collector, run_onboarding, run_ollama_request)
+                                run_collector, run_ollama_request)
     host = normalize_host(args.host or os.environ.get("OLLAMA_HOST") or
                          configured_ollama_host() or DEFAULT_HOST)
     if args.discover:

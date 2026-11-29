@@ -12,6 +12,10 @@ gebracht.
 
 ## Changelog
 
+### 2.3.95 — 29.11.2026
+
+- Adapter-Installation, Diensterkennung und Onboarding wurden aus `llmtop_metrics.py` in das neue Modul `llmtop_adapters.py` ausgelagert. Verhalten, CLI-Optionen und Dateiformate bleiben unverändert.
+
 ### 2.3.94 — 29.11.2026
 
 - Die Ollama-Abfrage läuft in einem eigenen Thread. Ein langsamer oder nicht erreichbarer Ollama-Server verzögert CPU-, RAM-, GPU- und History-Aktualisierung nicht mehr.

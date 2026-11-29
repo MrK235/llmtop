@@ -8,6 +8,7 @@ import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
+import llmtop_adapters
 import llmtop_metrics as llmtop
 import llmtop_tui
 
@@ -599,26 +600,26 @@ def test_pi_events_use_existing_collector_schema():
 
 
 def test_open_webui_adapter_auto_install():
-    original_config = llmtop.open_webui_config
-    original_api = llmtop.open_webui_api
-    original_install = llmtop.install_open_webui_adapter
+    original_config = llmtop_adapters.open_webui_config
+    original_api = llmtop_adapters.open_webui_api
+    original_install = llmtop_adapters.install_open_webui_adapter
     try:
-        llmtop.open_webui_config = lambda: ("http://webui", "key", "token")
-        llmtop.open_webui_api = lambda *_args: (200, {"is_active": True, "is_global": True,
-                                                        "content": Path(llmtop.filter_source_path()).read_text()})
-        llmtop.install_open_webui_adapter = lambda: (_ for _ in ()).throw(AssertionError())
-        assert llmtop.ensure_open_webui_adapter() == "bereit"
+        llmtop_adapters.open_webui_config = lambda: ("http://webui", "key", "token")
+        llmtop_adapters.open_webui_api = lambda *_args: (200, {"is_active": True, "is_global": True,
+                                                        "content": Path(llmtop_adapters.filter_source_path()).read_text()})
+        llmtop_adapters.install_open_webui_adapter = lambda: (_ for _ in ()).throw(AssertionError())
+        assert llmtop_adapters.ensure_open_webui_adapter() == "bereit"
 
         def missing(*_args):
             raise ValueError("Open-WebUI-API HTTP 404")
 
-        llmtop.open_webui_api = missing
-        llmtop.install_open_webui_adapter = lambda: ("installiert", "llmtop_run_metrics")
-        assert llmtop.ensure_open_webui_adapter() == "installiert"
+        llmtop_adapters.open_webui_api = missing
+        llmtop_adapters.install_open_webui_adapter = lambda: ("installiert", "llmtop_run_metrics")
+        assert llmtop_adapters.ensure_open_webui_adapter() == "installiert"
     finally:
-        llmtop.open_webui_config = original_config
-        llmtop.open_webui_api = original_api
-        llmtop.install_open_webui_adapter = original_install
+        llmtop_adapters.open_webui_config = original_config
+        llmtop_adapters.open_webui_api = original_api
+        llmtop_adapters.install_open_webui_adapter = original_install
 
 
 def test_tui_draws_loaded_model():

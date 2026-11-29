@@ -5,7 +5,7 @@
 
 ![llmtop-Beispielansicht](assets/llmtop-screenshot.png)
 
-> **Version 2.3.94** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.3.95** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -368,7 +368,8 @@ die dauerhafte Run-History bleibt erhalten.
 |---|---|
 | `llmtop.py` | CLI, TUI-Start und `--once` |
 | `llmtop_sources.py` | Ollama-, CPU-, RAM- und GPU-Quellen |
-| `llmtop_metrics.py` | Run-Schema, Collector, History und Adapterintegration |
+| `llmtop_metrics.py` | Run-Schema, Collector und History |
+| `llmtop_adapters.py` | Onboarding, Diensterkennung sowie Installation der Open-WebUI-, Pi- und Hermes-Adapter |
 | `llmtop_tui.py` | curses-Rendering und Sampler (Sensor- und Ollama-Thread) |
 | `open_webui/llmtop_run_metrics.py` | Open-WebUI-Filter |
 | `pi/llmtop_run_metrics.ts` | Pi-Adapter |
@@ -381,7 +382,7 @@ die dauerhafte Run-History bleibt erhalten.
 Die kleinsten Projektprüfungen sind:
 
 ```bash
-python3 -m py_compile llmtop.py llmtop_sources.py llmtop_metrics.py llmtop_tui.py
+python3 -m py_compile llmtop.py llmtop_sources.py llmtop_metrics.py llmtop_adapters.py llmtop_tui.py
 python3 llmtop.py --version
 python3 llmtop.py --once
 python3 llmtop.py --once --no-nvidia
