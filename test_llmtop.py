@@ -1,8 +1,10 @@
 import curses
 import json
 import os
+import sys
 import tempfile
 import threading
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -398,7 +400,7 @@ def test_history_group_uses_latest_run_without_cross_run_fallbacks():
         {'run_id': 'new', 'source': 'pi', 'session_id': 's', 'model': 'new-model',
          'provider': 'new', 'status': 'completed', 'started_at': '2026-11-02T21:00:00Z',
          'finished_at': '2026-11-02T21:00:05Z', 'prompt_tokens': 4,
-         'output_tokens': 6},
+         'output_tokens': 6, 'eval_duration_s': 5},
     ]
     group = llmtop_tui.build_history_groups(runs)[0]
     aggregate = group['aggregate']
@@ -406,7 +408,8 @@ def test_history_group_uses_latest_run_without_cross_run_fallbacks():
     assert aggregate['model'] == 'new-model ×2'
     assert aggregate['provider'] == 'new'
     assert aggregate['context_tokens'] == 10
-    assert aggregate['total_duration_s'] == 5
+    # Seit 2.3.x summiert die Gruppe die Laufzeiten aller Runs (30 s + 5 s).
+    assert aggregate['total_duration_s'] == 35
     assert llmtop.total_tokens(aggregate) == 10
     assert llmtop.token_rate(aggregate) == 1.2
 
@@ -697,10 +700,12 @@ def test_tui_draws_loaded_model():
     assert ("▾", colors["structure"]) in screen.calls
     assert ("↑", colors["structure"]) in screen.calls
     assert ("↓", colors["structure"]) in screen.calls
-    assert ("Ollama vtest".ljust(22), 17) in screen.calls
-    assert ("verbunden", 18) in screen.calls
-    assert ("Open-WebUI Collector".ljust(22), 17) in screen.calls
-    assert ("nicht aktiv", 19) in screen.calls
+    assert ("Ollama vtest", 17) in screen.calls
+    # Statuszeile: Ollama verbunden (grün), WebUI-Collector nicht aktiv (rot).
+    assert ("●", 18) in screen.calls
+    assert ("●", 19) in screen.calls
+    assert ("Ollama", 17) in screen.calls
+    assert ("WebUI", 17) in screen.calls
     assert any(text.startswith("── System ") and x == 0 for text, x in screen.positions)
     assert any(text.startswith("CPU") and x == 1 for text, x in screen.positions)
     assert any(text == "1B" and x == 17 for text, x in screen.positions)
@@ -728,20 +733,21 @@ def test_tui_draws_loaded_model():
                for text, attr in screen.calls)
 
 
+def run_all():
+    """Führt alle test_*-Funktionen ohne pytest aus (nur Standardbibliothek)."""
+    failed = 0
+    tests = [(name, fn) for name, fn in sorted(globals().items())
+             if name.startswith('test_') and callable(fn)]
+    for name, fn in tests:
+        try:
+            fn()
+        except Exception:
+            failed += 1
+            print(f'FAIL {name}')
+            traceback.print_exc()
+    print(f'{len(tests) - failed}/{len(tests)} Tests bestanden')
+    return 1 if failed else 0
+
+
 if __name__ == '__main__':
-    test_history_group_is_gray_and_cursor_is_not_bold()
-    test_run_metric_detail()
-    test_run_history_defaults_to_hundred()
-    test_clear_run_history()
-    test_history_sorting_and_context_cells()
-    test_history_groups_keep_all_runs_and_sources_separate()
-    test_live_duration_and_webui_display_deduplication()
-    test_collector_backfills_previous_webui_context()
-    test_live_run_keeps_active_run_until_final()
-    test_final_live_runs_expire_but_history_remains()
-    test_stale_live_runs_are_pruned()
-    test_parallel_live_updates_do_not_resurrect_runs()
-    test_pi_events_use_existing_collector_schema()
-    test_open_webui_adapter_auto_install()
-    test_tui_draws_loaded_model()
-    print('OK')
+    sys.exit(run_all())

@@ -40,6 +40,7 @@
 3. `python3 -m py_compile llmtop.py` → keine Syntaxfehler.
 4. `python3 llmtop.py --once` und `--once --no-nvidia` → fehlerfrei auf beiden Pfaden.
 5. `llmtop.py --version` zeigt die korrekte Versionsnummer mit Exit 0.
+6. `python3 test_llmtop.py` → alle Tests bestanden (Exit 0); kein pytest nötig. Tests, die durch eine Änderung veralten, im selben Schritt anpassen.
 
 ### Dokumentation
 - Bei jeder funktionalen Änderung: `VERSION` (in `llmtop.py`), `README.md`, `status.md` und `version.md` synchronisieren.
