@@ -54,7 +54,7 @@ nur die Python-Dateien, installiert sie nach `/usr/lib/llmtop` und legt den
 Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.4.0_all.deb
+sudo apt install ./llmtop_2.4.1_all.deb
 llmtop --version
 ```
 
