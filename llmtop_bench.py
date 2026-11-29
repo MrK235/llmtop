@@ -1,0 +1,1246 @@
+"""Benchmark für lokale Ollama-Modelle: Aufgabenkatalog, Prüfer und Aggregation.
+
+Dieses Modul enthält (Schritt 1 des Benchmark-Plans) nur reine Logik ohne
+Netzwerk: den versionierten Aufgabenkatalog, die deterministischen Prüfer, die
+abgeschottete Codeausführung und die Score-Aggregation. Es importiert weder
+curses noch Ollama-Zugriffe.
+"""
+import ast
+import hashlib
+import json
+import logging
+import os
+import re
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+import uuid
+
+import llmtop_metrics
+import llmtop_sources
+
+log = logging.getLogger(__name__)
+
+SUITE_VERSION = 1
+RUBRIC_VERSION = 1
+
+# Feste Laufparameter für alle Modelle (Fairness).
+OPTIONS = {"temperature": 0, "top_p": 1, "seed": 42, "num_ctx": 8192}
+KEEP_ALIVE = "10m"
+SYSTEM_PROMPT = ("Du bist ein präziser Assistent. Antworte auf Deutsch, sofern nicht "
+                 "anders verlangt, und halte dich exakt an das geforderte Antwortformat.")
+
+CATEGORIES = {
+    "rechnen": "Rechnen",
+    "logik": "Logik",
+    "fakten": "Fakten",
+    "code": "Code",
+    "json": "JSON",
+    "anweisung": "Anweisung",
+    "zusammenfassen": "Zusammenfassen",
+    "langkontext": "Langkontext",
+    "werkzeug": "Werkzeug",
+    "schreiben": "Schreiben",
+}
+
+BENCH_SCHEMA = "bench-1"
+MAX_SESSIONS = 100
+MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_SESSION_BYTES = 2 * 1024 * 1024
+ANSWER_LIMIT = 2000
+TASK_TIMEOUT = 300.0
+MAX_CONSECUTIVE_ERRORS = 3
+COLD_PROMPT = "Antworte nur mit OK."
+
+CODE_TIMEOUT = 10.0
+CODE_TEST_TIMEOUT = 2
+MAX_CODE_BYTES = 64 * 1024
+
+
+# ---------------------------------------------------------------- Katalog --
+
+_FILLER_SUBJECTS = ("Das Team", "Die Abteilung", "Der Lieferant", "Die Projektleitung",
+                    "Der Betriebsrat", "Die Buchhaltung", "Der Kunde", "Die Werkstatt",
+                    "Der Sachbearbeiter", "Die Geschäftsführung", "Das Lager")
+_FILLER_VERBS = ("prüfte", "besprach", "verschob", "dokumentierte", "überarbeitete",
+                 "genehmigte", "kommentierte", "sammelte", "bewertete", "ordnete")
+_FILLER_OBJECTS = ("den Zeitplan für das nächste Quartal", "die offenen Rückfragen",
+                   "das Protokoll der letzten Sitzung", "die Liste der Lieferungen",
+                   "den Entwurf der Vereinbarung", "die Kosten für die Wartung",
+                   "den Bericht über die Schulung", "die Planung der Urlaubszeiten",
+                   "die Unterlagen zur Abnahme", "den Stand der Reparaturen")
+_FILLER_ENDINGS = ("am Montagmorgen.", "noch vor der Mittagspause.", "ohne weitere Verzögerung.",
+                   "in aller Ruhe.", "gemeinsam mit den Kollegen.", "nach kurzer Rücksprache.",
+                   "wie üblich.", "zum dritten Mal in diesem Monat.")
+_NEEDLE = "Der Freigabecode für das Projekt Lindwurm lautet 7413-KX."
+_DISTRACTOR = "Der Zugangscode für das Projekt Basilisk lautet 2250-ZM."
+
+
+def _long_context_text(sentences=190):
+    """Deterministischer Fülltext mit eingebetteter Nadel und einem Ablenker."""
+    parts = []
+    for i in range(sentences):
+        parts.append(
+            f"{_FILLER_SUBJECTS[(i * 7) % len(_FILLER_SUBJECTS)]} "
+            f"{_FILLER_VERBS[(i * 3 + i // 5) % len(_FILLER_VERBS)]} "
+            f"{_FILLER_OBJECTS[(i * 5 + i // 7) % len(_FILLER_OBJECTS)]} "
+            f"{_FILLER_ENDINGS[(i * 11 + i // 3) % len(_FILLER_ENDINGS)]}")
+    parts.insert(int(sentences * 0.25), _DISTRACTOR)
+    parts.insert(int(sentences * 0.62), _NEEDLE)
+    paragraphs = [" ".join(parts[i:i + 8]) for i in range(0, len(parts), 8)]
+    return "\n\n".join(paragraphs)
+
+
+_SUMMARY_TEXT = (
+    "Die Stadt Brunnental hat im Frühjahr 2026 beschlossen, ihr Radwegenetz bis Ende 2029 "
+    "deutlich auszubauen. Auslöser war eine Verkehrszählung, nach der auf der Hauptachse "
+    "zwischen Bahnhof und Hochschule täglich rund 9 000 Fahrräder unterwegs sind, während "
+    "der vorhandene Radweg nur auf einer Seite der Straße verläuft und an mehreren Stellen "
+    "weniger als 1,5 Meter breit ist. Der Stadtrat bewilligte dafür insgesamt 14 Millionen "
+    "Euro, von denen das Land 40 Prozent übernimmt.\n\n"
+    "Das Vorhaben besteht aus drei Teilen. Erstens wird die Hauptachse auf beiden Seiten mit "
+    "baulich getrennten Radwegen von mindestens 2,5 Metern Breite ausgestattet. Zweitens "
+    "entstehen an sechs Knotenpunkten neue Ampelschaltungen, die Radfahrenden einen Vorsprung "
+    "von fünf Sekunden geben. Drittens sollen am Bahnhof und an der Hochschule überdachte "
+    "Abstellanlagen für zusammen 1 200 Räder gebaut werden.\n\n"
+    "Kritik kommt vor allem vom Einzelhandelsverband, der den Wegfall von 85 Parkplätzen "
+    "entlang der Hauptachse befürchtet. Die Verwaltung verweist dagegen auf ein neues "
+    "Parkhaus am Stadtrand, das 2027 eröffnet werden soll, und auf einen Shuttlebus, der "
+    "Kundschaft kostenlos in die Innenstadt bringt. Der Fahrradclub begrüßt den Beschluss, "
+    "bemängelt aber, dass die Bauarbeiten erst im Herbst 2026 beginnen sollen, obwohl die "
+    "Pläne seit Jahren vorliegen.\n\n"
+    "Die Bauleitung rechnet damit, dass der erste Abschnitt zwischen Bahnhof und Marktplatz "
+    "bereits im Sommer 2027 fertig ist. Danach folgt der Abschnitt bis zur Hochschule, der "
+    "wegen einer Brückensanierung am längsten dauert. Nach Abschluss will die Stadt prüfen, "
+    "ob sich der Radverkehrsanteil von derzeit 18 auf 25 Prozent erhöht hat. Sollte das Ziel "
+    "verfehlt werden, würden zusätzliche Maßnahmen wie ein Fahrradparkhaus beraten."
+)
+
+_WEATHER_TOOL = {"type": "function", "function": {
+    "name": "get_weather",
+    "description": "Liefert das aktuelle Wetter für eine Stadt.",
+    "parameters": {"type": "object", "properties": {
+        "city": {"type": "string", "description": "Name der Stadt"},
+        "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}},
+        "required": ["city", "unit"]}}}
+_TIMER_TOOL = {"type": "function", "function": {
+    "name": "set_timer",
+    "description": "Stellt einen Timer in Minuten.",
+    "parameters": {"type": "object", "properties": {
+        "minutes": {"type": "integer", "description": "Dauer in Minuten"},
+        "label": {"type": "string", "description": "Bezeichnung des Timers"}},
+        "required": ["minutes", "label"]}}}
+
+_PALINDROME_TESTS = [
+    ["is_palindrome('Anna')", "True"],
+    ["is_palindrome('Ein Neger mit Gazelle zagt im Regen nie')", "True"],
+    ["is_palindrome('A man, a plan, a canal: Panama')", "True"],
+    ["is_palindrome('Hallo')", "False"],
+    ["is_palindrome('')", "True"],
+    ["is_palindrome('12321')", "True"],
+    ["is_palindrome('12 3')", "False"],
+]
+_INTERVAL_TESTS = [
+    ["merge_intervals([[1, 3], [2, 6], [8, 10], [15, 18]])", "[[1, 6], [8, 10], [15, 18]]"],
+    ["merge_intervals([[1, 4], [4, 5]])", "[[1, 5]]"],
+    ["merge_intervals([])", "[]"],
+    ["merge_intervals([[5, 7], [1, 2]])", "[[1, 2], [5, 7]]"],
+    ["merge_intervals([[1, 10], [2, 3], [4, 5]])", "[[1, 10]]"],
+    ["merge_intervals([[3, 4]])", "[[3, 4]]"],
+]
+
+SUITE = [
+    {"id": "rechnen.1", "category": "rechnen", "quick": True, "num_predict": 1024,
+     "prompt": ("Ein Zug fährt um 8:15 Uhr ab und legt 270 km mit einer Durchschnittsgeschwindigkeit "
+                "von 90 km/h zurück. Unterwegs hält er insgesamt 20 Minuten. Wie viele Minuten "
+                "nach 8:15 Uhr kommt er an?\n\nRechne Schritt für Schritt. Schreibe als letzte "
+                "Zeile genau `ERGEBNIS: <Zahl>`."),
+     "check": {"type": "number", "marker": "ERGEBNIS", "expected": 200, "tolerance": 0.01}},
+    {"id": "rechnen.2", "category": "rechnen", "num_predict": 1024,
+     "prompt": ("Ein Rechteck hat einen Umfang von 54 cm. Die Länge ist doppelt so groß wie die "
+                "Breite. Wie groß ist die Fläche in cm²?\n\nRechne Schritt für Schritt. Schreibe "
+                "als letzte Zeile genau `ERGEBNIS: <Zahl>`."),
+     "check": {"type": "number", "marker": "ERGEBNIS", "expected": 162, "tolerance": 0.01}},
+    {"id": "rechnen.3", "category": "rechnen", "num_predict": 1024,
+     "prompt": ("Ein Händler kauft 12 Kisten für je 18,50 Euro und verkauft alle mit einem "
+                "Aufschlag von 20 % auf den Einkaufspreis. Wie viel Euro Gewinn macht er "
+                "insgesamt?\n\nRechne Schritt für Schritt. Schreibe als letzte Zeile genau "
+                "`ERGEBNIS: <Zahl>`."),
+     "check": {"type": "number", "marker": "ERGEBNIS", "expected": 44.4, "tolerance": 0.011}},
+
+    {"id": "logik.1", "category": "logik", "quick": True, "num_predict": 1024,
+     "prompt": ("Anna, Ben und Clara besitzen je genau ein Haustier: einen Hund, eine Katze und "
+                "einen Fisch. Anna hat keine Katze. Ben hat weder einen Hund noch einen Fisch. "
+                "Clara hat keinen Hund.\n\nWer hat welches Tier? Schreibe als letzte Zeile genau "
+                "`ZUORDNUNG: Anna=<Tier>, Ben=<Tier>, Clara=<Tier>`."),
+     "check": {"type": "assign", "marker": "ZUORDNUNG",
+               "expected": {"anna": "hund", "ben": "katze", "clara": "fisch"}}},
+    {"id": "logik.2", "category": "logik", "num_predict": 1024,
+     "prompt": ("Vier Läufer nehmen an einem Rennen teil: Max, Nina, Omar und Pia. Max ist "
+                "schneller als Nina. Omar ist langsamer als Nina. Pia ist schneller als Max.\n\n"
+                "Nenne die Reihenfolge vom Schnellsten zum Langsamsten. Schreibe als letzte "
+                "Zeile genau `REIHENFOLGE: <Name>, <Name>, <Name>, <Name>`."),
+     "check": {"type": "order", "marker": "REIHENFOLGE",
+               "expected": ["pia", "max", "nina", "omar"]}},
+
+    {"id": "fakten.1", "category": "fakten", "quick": True, "num_predict": 512,
+     "prompt": ("Beantworte kurz:\n1. Wie lautet das chemische Symbol von Gold?\n"
+                "2. Wie heißt die Hauptstadt von Australien?\n"
+                "3. Wie viele Bundesländer hat Deutschland?\n\n"
+                "Antworte genau in diesem Format, je Antwort eine Zeile:\n"
+                "A1: <Antwort>\nA2: <Antwort>\nA3: <Antwort>"),
+     "check": {"type": "labeled", "labels": {
+         "A1": ["Au"], "A2": ["Canberra"], "A3": ["16", "sechzehn"]}}},
+    {"id": "fakten.2", "category": "fakten", "num_predict": 512,
+     "prompt": ("Beantworte kurz:\n1. Welcher Planet ist der Sonne am nächsten?\n"
+                "2. Wer schrieb das Drama „Faust“?\n"
+                "3. Bei wie viel Grad Celsius siedet Wasser bei Normaldruck?\n\n"
+                "Antworte genau in diesem Format, je Antwort eine Zeile:\n"
+                "A1: <Antwort>\nA2: <Antwort>\nA3: <Antwort>"),
+     "check": {"type": "labeled", "labels": {
+         "A1": ["Merkur"], "A2": ["Goethe"], "A3": ["100", "hundert"]}}},
+
+    {"id": "code.1", "category": "code", "quick": True, "num_predict": 1536,
+     "prompt": ("Schreibe eine Python-Funktion `is_palindrome(s: str) -> bool`. Sie liefert True, "
+                "wenn s ein Palindrom ist. Nur Buchstaben und Ziffern zählen, Groß- und "
+                "Kleinschreibung wird ignoriert. Verwende nur die Standardbibliothek. Gib nur "
+                "einen Python-Codeblock aus."),
+     "check": {"type": "code", "tests": _PALINDROME_TESTS}},
+    {"id": "code.2", "category": "code", "num_predict": 1536,
+     "prompt": ("Schreibe eine Python-Funktion `merge_intervals(intervals)`. Sie erhält eine Liste "
+                "von Intervallen `[start, ende]` (ganze Zahlen, unsortiert) und liefert eine "
+                "nach Start sortierte Liste verschmolzener Intervalle als Listen. Intervalle, die "
+                "sich überlappen oder berühren, werden verschmolzen. Verwende nur die "
+                "Standardbibliothek. Gib nur einen Python-Codeblock aus."),
+     "check": {"type": "code", "tests": _INTERVAL_TESTS}},
+
+    {"id": "json.1", "category": "json", "quick": True, "num_predict": 512,
+     "prompt": ("Extrahiere die Daten aus dem Text und gib ausschließlich ein JSON-Objekt mit den "
+                "Schlüsseln `name` (string), `alter` (integer), `stadt` (string) und `hobbys` "
+                "(Liste von strings) aus.\n\nText: Lena Hartmann, 34 Jahre alt, lebt seit "
+                "2019 in Leipzig. In ihrer Freizeit geht sie gern klettern und beschäftigt sich "
+                "mit Fotografie."),
+     "check": {"type": "json", "expected": {
+         "name": "Lena Hartmann", "alter": 34, "stadt": "Leipzig",
+         "hobbys": ["klettern", "Fotografie"]}}},
+    {"id": "json.2", "category": "json", "num_predict": 512,
+     "prompt": ("Extrahiere die Daten aus dem Text und gib ausschließlich ein JSON-Objekt mit den "
+                "Schlüsseln `bestellnummer` (string), `artikel` (Liste von strings), `summe` "
+                "(number, in Euro) und `bezahlt` (boolean) aus.\n\nText: Bestellung A-4471: "
+                "zwei Artikel, nämlich Schreibtischlampe und Monitorarm, zusammen 89,90 Euro. "
+                "Die Rechnung wurde noch nicht beglichen."),
+     "check": {"type": "json", "expected": {
+         "bestellnummer": "A-4471", "artikel": ["Schreibtischlampe", "Monitorarm"],
+         "summe": 89.9, "bezahlt": False}}},
+
+    {"id": "anweisung.1", "category": "anweisung", "quick": True, "num_predict": 512,
+     "prompt": ("Nenne genau drei Vorteile des Radfahrens als Stichpunkte. Jeder Stichpunkt "
+                "beginnt mit `- `, hat höchstens 12 Wörter, und das Wort „gesund“ darf nicht "
+                "vorkommen. Schreibe keine Einleitung und keinen Schlusssatz."),
+     "check": {"type": "bullets", "count": 3, "max_words": 12, "forbidden": ["gesund"]}},
+    {"id": "anweisung.2", "category": "anweisung", "num_predict": 512,
+     "prompt": ("Schreibe genau zwei Sätze über den Mond. Der erste Satz endet mit einem "
+                "Ausrufezeichen, der zweite mit einem Fragezeichen. Verwende kein einziges "
+                "Komma. Schreibe nichts außer den zwei Sätzen."),
+     "check": {"type": "sentences", "ends": ["!", "?"], "forbidden_chars": [","]}},
+
+    {"id": "zusammenfassen.1", "category": "zusammenfassen", "quick": True, "judge": True,
+     "num_predict": 512,
+     "prompt": ("Fasse den folgenden Text in höchstens 60 Wörtern zusammen. Antworte nur mit der "
+               "Zusammenfassung.\n\n" + _SUMMARY_TEXT),
+     "check": {"type": "summary", "max_words": 60, "terms": [
+         ["Brunnental"], ["14 Millionen", "14 Mio"], ["Radweg", "Radwege", "Radwegenetz"],
+         ["Parkplätze", "Parkplatz"], ["2029"]]}},
+
+    {"id": "langkontext.1", "category": "langkontext", "quick": True, "num_predict": 512,
+     "prompt": ("Lies den folgenden Text aufmerksam.\n\n" + _long_context_text() +
+                "\n\nFrage: Wie lautet der Freigabecode für das Projekt Lindwurm? Schreibe als "
+                "letzte Zeile genau `CODE: <Code>`."),
+     "check": {"type": "exact", "marker": "CODE", "expected": "7413-KX"}},
+
+    {"id": "werkzeug.1", "category": "werkzeug", "quick": True, "num_predict": 512,
+     "requires_tools": True, "tools": [_WEATHER_TOOL, _TIMER_TOOL],
+     "prompt": "Wie warm ist es gerade in Hamburg? Ich möchte die Temperatur in Celsius wissen.",
+     "check": {"type": "tool_call", "name": "get_weather",
+               "arguments": {"city": "Hamburg", "unit": "celsius"}}},
+    {"id": "werkzeug.2", "category": "werkzeug", "num_predict": 512,
+     "requires_tools": True, "tools": [_WEATHER_TOOL, _TIMER_TOOL],
+     "prompt": "Stelle bitte einen Timer auf 15 Minuten mit der Bezeichnung Nudeln.",
+     "check": {"type": "tool_call", "name": "set_timer",
+               "arguments": {"minutes": 15, "label": "Nudeln"}}},
+
+    {"id": "schreiben.1", "category": "schreiben", "judge": True, "num_predict": 768,
+     "prompt": ("Schreibe eine kurze formelle E-Mail mit 60 bis 120 Wörtern an Frau Dr. Weber. "
+                "Du sagst den Termin am Donnerstag um 14 Uhr wegen einer Erkrankung ab und bittest "
+                "um einen Ersatztermin in der nächsten Woche. Beginne mit `Sehr geehrte Frau "
+                "Dr. Weber,` und ende mit `Mit freundlichen Grüßen`."),
+     "check": {"type": "email", "min_words": 60, "max_words": 120,
+               "greeting": "Sehr geehrte Frau Dr. Weber", "closing": "Mit freundlichen Grüßen",
+               "must_contain": ["Donnerstag", "Woche"]}},
+]
+
+
+def select_tasks(profile="quick", categories=None):
+    """Wählt Aufgaben nach Profil (quick/full) und optionalen Kategorien."""
+    if profile not in ("quick", "full"):
+        raise ValueError("Profil muss 'quick' oder 'full' sein")
+    wanted = None
+    if categories is not None:
+        wanted = set(categories)
+        unknown = wanted - set(CATEGORIES)
+        if unknown:
+            raise ValueError("Unbekannte Kategorie: " + ", ".join(sorted(unknown)))
+    return [task for task in SUITE
+            if (profile == "full" or task.get("quick"))
+            and (wanted is None or task["category"] in wanted)]
+
+
+def suite_id(tasks):
+    """Inhaltshash über Katalogversion, Optionen und die gewählten Aufgaben."""
+    material = {"version": SUITE_VERSION, "system": SYSTEM_PROMPT, "options": OPTIONS,
+                "keep_alive": KEEP_ALIVE, "tasks": tasks}
+    data = json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def build_messages(task):
+    return [{"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": task["prompt"]}]
+
+
+def build_payload(model, task):
+    """Identischer /api/chat-Payload für alle Modelle."""
+    payload = {"model": model, "messages": build_messages(task), "stream": True,
+               "keep_alive": KEEP_ALIVE,
+               "options": dict(OPTIONS, num_predict=task["num_predict"])}
+    if task.get("tools"):
+        payload["tools"] = task["tools"]
+    return payload
+
+
+# ------------------------------------------------------- Textaufbereitung --
+
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_STOPWORDS = frozenset((
+    "der die das den dem des und ist nicht ein eine einen mit von zu zum zur auf für sich "
+    "auch als bei wird werden sind im um aus wie noch nach oder aber wir ich sie es hat "
+    "haben wurde dass").split())
+
+
+def clean_answer(text):
+    """Entfernt Denkblöcke; unterbrochene Blöcke ergeben eine leere Antwort."""
+    if not isinstance(text, str):
+        return ""
+    text = _THINK_RE.sub("", text)
+    if "</think>" in text.lower():
+        text = re.split(r"</think>", text, flags=re.IGNORECASE)[-1]
+    index = text.lower().find("<think>")
+    if index >= 0:
+        text = text[:index]
+    return text.strip()
+
+
+def words(text):
+    return re.findall(r"\w+(?:[-']\w+)*", text)
+
+
+def _fold(text):
+    return re.sub(r"\s+", " ", str(text)).strip().casefold()
+
+
+def _contains_term(text, term, inflected=False):
+    """Wortgrenzen-Suche; `inflected` erlaubt bis zu drei angehängte Buchstaben."""
+    suffix = r"\w{0,3}(?!\w)" if inflected else r"(?!\w)"
+    return re.search(r"(?<!\w)" + re.escape(term.casefold()) + suffix, text.casefold()) is not None
+
+
+def extract_marker(text, marker):
+    """Letzte Zeile `MARKER: wert` (Markdown-Zeichen toleriert) oder None."""
+    pattern = re.compile(r"^[\s>*_`#-]*" + re.escape(marker) + r"\s*[:=]\s*(.+?)\s*$",
+                         re.IGNORECASE | re.MULTILINE)
+    found = pattern.findall(text)
+    if not found:
+        return None
+    return found[-1].strip().strip("*_` ").strip()
+
+
+def parse_number(text):
+    """Erste Zahl im Text; Komma als Dezimaltrenner, Punkt/Leerzeichen tolerant."""
+    if not isinstance(text, str):
+        return None
+    match = re.search(r"-?\d[\d.,  ]*", text.replace(" ", " "))
+    if not match:
+        return None
+    raw = match.group(0).strip().replace(" ", "").replace(" ", "").rstrip(".,")
+    if "." in raw and "," in raw:
+        decimal = "," if raw.rfind(",") > raw.rfind(".") else "."
+        raw = raw.replace("." if decimal == "," else ",", "").replace(decimal, ".")
+    elif "," in raw:
+        raw = raw.replace(",", ".")
+    elif re.fullmatch(r"-?\d{1,3}(\.\d{3})+", raw):
+        raw = raw.replace(".", "")
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _json_object(text):
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
+    candidates = [fenced.group(1)] if fenced else []
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        candidates.append(text[start:end + 1])
+    for candidate in candidates:
+        try:
+            value = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def _python_code(text):
+    blocks = re.findall(r"```(?:python|py|python3)?[ \t]*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    blocks = [b for b in blocks if "def " in b]
+    if blocks:
+        return max(blocks, key=len)
+    return text if "def " in text and "```" not in text else None
+
+
+def _german(text, threshold=0.15):
+    tokens = [w.casefold() for w in words(text)]
+    if not tokens:
+        return False
+    return sum(1 for w in tokens if w in _STOPWORDS) / len(tokens) >= threshold
+
+
+# ----------------------------------------------------------------- Prüfer --
+
+def _check_number(answer, params, _response, _execute):
+    value = extract_marker(answer, params["marker"])
+    if value is None:
+        return 0.0, f"Marker {params['marker']} fehlt"
+    number = parse_number(value)
+    if number is None:
+        return 0.0, f"keine Zahl in „{value[:40]}“"
+    if abs(number - params["expected"]) <= params.get("tolerance", 0.0):
+        return 1.0, f"{params['marker']} {value[:40]} korrekt"
+    return 0.0, f"{number:g} statt {params['expected']:g}"
+
+
+def _check_exact(answer, params, _response, _execute):
+    value = extract_marker(answer, params["marker"])
+    if value is None:
+        return 0.0, f"Marker {params['marker']} fehlt"
+    norm = lambda s: re.sub(r"[\s.`'\"]+", "", s).casefold()
+    if norm(value) == norm(params["expected"]):
+        return 1.0, "exakter Wert gefunden"
+    return 0.0, f"„{value[:40]}“ statt „{params['expected']}“"
+
+
+def _check_assign(answer, params, _response, _execute):
+    value = extract_marker(answer, params["marker"])
+    if value is None:
+        return 0.0, f"Marker {params['marker']} fehlt"
+    pairs = {k.casefold(): v.casefold()
+             for k, v in re.findall(r"(\w+)\s*(?:=|:|->|→)\s*(\w+)", value)}
+    expected = params["expected"]
+    good = sum(1 for k, v in expected.items() if pairs.get(k) == v)
+    wrong = [k for k, v in expected.items() if pairs.get(k) != v]
+    reason = f"{good}/{len(expected)} Zuordnungen richtig"
+    return good / len(expected), reason + (f" (falsch: {', '.join(wrong)})" if wrong else "")
+
+
+def _check_order(answer, params, _response, _execute):
+    value = extract_marker(answer, params["marker"])
+    if value is None:
+        return 0.0, f"Marker {params['marker']} fehlt"
+    items = [_fold(p) for p in re.split(r"\s*(?:,|;|>|->|→)\s*", value) if p.strip()]
+    expected = params["expected"]
+    good = sum(1 for got, want in zip(items, expected) if got == want)
+    if len(items) != len(expected):
+        good = min(good, len(expected) - 1)
+    return good / len(expected), f"{good}/{len(expected)} Positionen richtig"
+
+
+def _check_labeled(answer, params, _response, _execute):
+    labels = params["labels"]
+    good, missing = 0, []
+    for label, aliases in labels.items():
+        match = re.search(r"^\W*" + re.escape(label) + r"\s*[:.)\-]\s*(.+)$", answer,
+                          re.IGNORECASE | re.MULTILINE)
+        if match and any(_contains_term(match.group(1), alias) for alias in aliases):
+            good += 1
+        else:
+            missing.append(label)
+    reason = f"{good}/{len(labels)} Antworten richtig"
+    return good / len(labels), reason + (f" (falsch: {', '.join(missing)})" if missing else "")
+
+
+def _same_json(got, want):
+    if isinstance(want, bool):
+        return isinstance(got, bool) and got == want
+    if isinstance(want, int):
+        return isinstance(got, int) and not isinstance(got, bool) and got == want
+    if isinstance(want, float):
+        return isinstance(got, (int, float)) and not isinstance(got, bool) and abs(got - want) < 0.005
+    if isinstance(want, list):
+        return (isinstance(got, list) and all(isinstance(g, str) for g in got)
+                and {_fold(g) for g in got} == {_fold(w) for w in want})
+    return isinstance(got, str) and _fold(got) == _fold(want)
+
+
+def _check_json(answer, params, _response, _execute):
+    data = _json_object(answer)
+    if data is None:
+        return 0.0, "kein gültiges JSON-Objekt"
+    expected = params["expected"]
+    wrong = [key for key, want in expected.items() if key not in data or not _same_json(data[key], want)]
+    good = len(expected) - len(wrong)
+    reason = f"{good}/{len(expected)} Felder richtig"
+    return good / len(expected), reason + (f" (falsch: {', '.join(wrong)})" if wrong else "")
+
+
+def _check_bullets(answer, params, _response, _execute):
+    lines = [line.strip() for line in answer.splitlines() if line.strip()]
+    bullets = [line for line in lines if re.match(r"^(?:[-*•])\s+", line)]
+    texts = [re.sub(r"^(?:[-*•])\s+", "", line) for line in bullets]
+    forbidden = params.get("forbidden", [])
+    rules = {
+        f"genau {params['count']} Stichpunkte": len(bullets) == params["count"],
+        "keine Zusatzzeilen": len(bullets) == len(lines),
+        f"höchstens {params['max_words']} Wörter": bool(texts) and all(
+            len(words(t)) <= params["max_words"] for t in texts),
+        "verbotenes Wort fehlt": not any(_contains_term(answer, w) for w in forbidden),
+    }
+    failed = [name for name, ok in rules.items() if not ok]
+    score = (len(rules) - len(failed)) / len(rules)
+    return score, "alle Regeln erfüllt" if not failed else "verletzt: " + "; ".join(failed)
+
+
+def _check_sentences(answer, params, _response, _execute):
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+", answer.strip()) if s]
+    ends = params["ends"]
+    rules = {
+        f"genau {len(ends)} Sätze": len(sentences) == len(ends),
+        "Satzenden": len(sentences) == len(ends) and all(
+            s.rstrip("”“\"'»«").endswith(e) for s, e in zip(sentences, ends)),
+        "verbotene Zeichen fehlen": not any(c in answer for c in params.get("forbidden_chars", [])),
+    }
+    failed = [name for name, ok in rules.items() if not ok]
+    score = (len(rules) - len(failed)) / len(rules)
+    return score, "alle Regeln erfüllt" if not failed else "verletzt: " + "; ".join(failed)
+
+
+def _check_summary(answer, params, _response, _execute):
+    if not answer:
+        return 0.0, "Antwort leer"
+    groups = params["terms"]
+    covered = sum(1 for aliases in groups if any(_contains_term(answer, a, True) for a in aliases))
+    count = len(words(answer))
+    length_ok = count <= params["max_words"]
+    german = _german(answer)
+    score = 0.5 * covered / len(groups) + (0.25 if length_ok else 0.0) + (0.25 if german else 0.0)
+    parts = [f"{covered}/{len(groups)} Pflichtbegriffe", f"{count} Wörter" + ("" if length_ok else " (zu lang)")]
+    if not german:
+        parts.append("nicht erkennbar deutsch")
+    return score, ", ".join(parts)
+
+
+def _check_email(answer, params, _response, _execute):
+    count = len(words(answer))
+    rules = {
+        "Anrede": _fold(params["greeting"]) in _fold(answer),
+        "Grußformel": _fold(params["closing"]) in _fold(answer),
+        f"{params['min_words']}–{params['max_words']} Wörter":
+            params["min_words"] <= count <= params["max_words"],
+        "Sprache Deutsch": _german(answer),
+    }
+    for term in params.get("must_contain", []):
+        rules[f"„{term}“ erwähnt"] = _contains_term(answer, term, True)
+    failed = [name for name, ok in rules.items() if not ok]
+    score = (len(rules) - len(failed)) / len(rules)
+    return score, (f"{count} Wörter, alle Regeln erfüllt" if not failed
+                   else f"{count} Wörter, verletzt: " + "; ".join(failed))
+
+
+def _tool_arguments(call):
+    function = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(function, dict):
+        return None, {}
+    arguments = function.get("arguments")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            arguments = {}
+    return function.get("name"), arguments if isinstance(arguments, dict) else {}
+
+
+def _check_tool_call(_answer, params, response, _execute):
+    calls = response.get("tool_calls") if isinstance(response, dict) else None
+    if not isinstance(calls, list) or not calls:
+        return 0.0, "kein Werkzeugaufruf"
+    name, arguments = _tool_arguments(calls[0])
+    expected = params["arguments"]
+    good = sum(1 for key, want in expected.items()
+               if key in arguments and (_fold(arguments[key]) == _fold(want)))
+    name_ok = name == params["name"]
+    score = 0.5 * name_ok + 0.5 * good / len(expected)
+    if len(calls) > 1:
+        score = min(score, 0.75)
+    reason = (f"Funktion {'richtig' if name_ok else 'falsch: ' + str(name)}, "
+              f"{good}/{len(expected)} Argumente richtig")
+    return score, reason + (f", {len(calls)} Aufrufe statt 1" if len(calls) > 1 else "")
+
+
+_HARNESS = r'''
+import json, os, signal, sys
+try:
+    import resource
+    for _name, _value in (("RLIMIT_CPU", 6), ("RLIMIT_AS", 768 * 1024 * 1024),
+                          ("RLIMIT_FSIZE", 1024 * 1024), ("RLIMIT_CORE", 0),
+                          ("RLIMIT_NPROC", 0)):
+        try:
+            resource.setrlimit(getattr(resource, _name), (_value, _value))
+        except Exception:
+            pass
+except ImportError:
+    pass
+nonce, limit = sys.argv[1], int(sys.argv[2])
+tests = json.load(open("tests.json", encoding="utf-8"))
+namespace = {"__name__": "solution"}
+def norm(v):
+    if isinstance(v, (list, tuple)):
+        return [norm(x) for x in v]
+    if isinstance(v, dict):
+        return {k: norm(x) for k, x in v.items()}
+    return v
+def alarm(*_):
+    raise TimeoutError("Testzeit überschritten")
+signal.signal(signal.SIGALRM, alarm)
+passed, errors = 0, []
+try:
+    signal.alarm(limit)
+    exec(compile(open("solution.py", encoding="utf-8").read(), "solution.py", "exec"), namespace)
+    signal.alarm(0)
+except BaseException as exc:
+    signal.alarm(0)
+    errors.append("Laden: " + type(exc).__name__)
+    tests = []
+for call, want in tests:
+    try:
+        signal.alarm(limit)
+        ok = norm(eval(call, namespace)) == norm(eval(want, {}))
+        signal.alarm(0)
+        passed += bool(ok)
+        if not ok:
+            errors.append("falsch: " + call[:60])
+    except BaseException as exc:
+        signal.alarm(0)
+        errors.append(type(exc).__name__ + ": " + call[:60])
+        if isinstance(exc, TimeoutError):
+            break
+os.write(1, ("\n" + nonce + json.dumps({"passed": passed, "errors": errors[:5]}) + "\n").encode())
+'''
+
+
+def run_python_tests(code, tests, timeout=CODE_TIMEOUT):
+    """Führt Modellcode mit Testfällen in einem begrenzten Python-Prozess aus.
+
+    Gibt `{"passed", "total", "errors", "status"}` zurück; `status` ist `ok`,
+    `timeout` oder `error`. Keine vollständige Isolation (siehe Plan).
+    """
+    total = len(tests)
+    with tempfile.TemporaryDirectory(prefix="llmtop-bench-") as tmp:
+        for name, content in (("solution.py", code), ("harness.py", _HARNESS),
+                              ("tests.json", json.dumps(tests))):
+            with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                fh.write(content)
+        nonce = "@@" + uuid.uuid4().hex + "@@"
+        out_path = os.path.join(tmp, "stdout.txt")
+        env = {"PATH": "/usr/bin:/bin", "PYTHONIOENCODING": "utf-8"}
+        try:
+            with open(out_path, "wb") as out:
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-S", "harness.py", nonce, str(CODE_TEST_TIMEOUT)],
+                    cwd=tmp, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                    stderr=subprocess.DEVNULL, start_new_session=True)
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    proc.wait()
+                    return {"passed": 0, "total": total, "errors": ["Zeitüberschreitung"],
+                            "status": "timeout"}
+        except OSError as exc:
+            return {"passed": 0, "total": total, "errors": [f"Start fehlgeschlagen: {exc}"],
+                    "status": "error"}
+        try:
+            with open(out_path, "rb") as fh:
+                lines = fh.read(256 * 1024).decode("utf-8", "replace").splitlines()
+        except OSError:
+            lines = []
+    for line in reversed(lines):
+        if line.startswith(nonce):
+            try:
+                data = json.loads(line[len(nonce):])
+            except ValueError:
+                break
+            return {"passed": int(data.get("passed", 0)), "total": total,
+                    "errors": list(data.get("errors", [])), "status": "ok"}
+    if proc.returncode is not None and proc.returncode < 0:
+        # vom Betriebssystem beendet (CPU-/Speicherlimit): Fehlverhalten des Modellcodes
+        return {"passed": 0, "total": total, "errors": ["Prozess durch Limit beendet"],
+                "status": "timeout"}
+    return {"passed": 0, "total": total, "errors": ["Prozess ohne Ergebnis beendet"],
+            "status": "error"}
+
+
+def _check_code(answer, params, _response, execute):
+    code = _python_code(answer)
+    if code is None:
+        return 0.0, "kein Python-Code gefunden"
+    if len(code.encode("utf-8")) > MAX_CODE_BYTES:
+        return 0.0, "Code zu groß"
+    try:
+        ast.parse(code)
+    except (SyntaxError, ValueError) as exc:
+        return 0.0, f"Syntaxfehler: {exc.__class__.__name__}"
+    if not execute:
+        return None, "Syntax ok, Ausführung deaktiviert (n/a)"
+    result = run_python_tests(code, params["tests"])
+    if result["status"] == "timeout":
+        return 0.0, "Zeitüberschreitung bei der Ausführung"
+    reason = f"{result['passed']}/{result['total']} Tests bestanden"
+    if result["errors"] and result["passed"] < result["total"]:
+        reason += " (" + "; ".join(result["errors"][:2]) + ")"
+    if result["status"] != "ok":
+        return None, "Prüfer nicht ausführbar: " + "; ".join(result["errors"])
+    return result["passed"] / result["total"], reason
+
+
+_CHECKERS = {
+    "number": _check_number, "exact": _check_exact, "assign": _check_assign,
+    "order": _check_order, "labeled": _check_labeled, "json": _check_json,
+    "bullets": _check_bullets, "sentences": _check_sentences, "summary": _check_summary,
+    "email": _check_email, "tool_call": _check_tool_call, "code": _check_code,
+}
+
+
+def check_task(task, response, execute=True):
+    """Bewertet eine Antwort: `{"score": float|None, "reason": str}`.
+
+    `response` ist `{"text", "thinking", "tool_calls"}` oder ein reiner String.
+    Ein Score von None bedeutet n/a (nicht prüfbar) und fließt nicht in Mittel ein.
+    """
+    if isinstance(response, str):
+        response = {"text": response}
+    if not isinstance(response, dict):
+        response = {}
+    answer = clean_answer(response.get("text"))
+    params = task["check"]
+    if not answer and params["type"] != "tool_call":
+        return {"score": 0.0, "reason": "Antwort leer (Tokenlimit erreicht?)"}
+    try:
+        score, reason = _CHECKERS[params["type"]](answer, params, response, execute)
+    except Exception as exc:  # Prüferfehler dürfen den Benchmark nie beenden
+        return {"score": None, "reason": f"Prüferfehler: {exc.__class__.__name__}"}
+    if score is not None:
+        score = max(0.0, min(1.0, float(score)))
+    return {"score": score, "reason": reason}
+
+
+# ------------------------------------------------------------ Aggregation --
+
+def category_scores(results):
+    """Mittel je Kategorie; `results` = [{"category", "score"}], n/a ausgeschlossen."""
+    buckets = {}
+    for item in results:
+        score = item.get("score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            buckets.setdefault(item.get("category"), []).append(float(score))
+    return {category: sum(values) / len(values) for category, values in buckets.items()}
+
+
+def quality_score(results):
+    """Gleich gewichtetes Mittel der Kategorie-Scores auf 0–100 oder None."""
+    scores = category_scores(results)
+    if not scores:
+        return None
+    return round(100.0 * sum(scores.values()) / len(scores), 1)
+
+
+# ----------------------------------------------------------- Speicherung --
+
+def bench_path():
+    """Pfad der begrenzten Benchmark-Datei (neben history.jsonl)."""
+    return os.path.expanduser(os.environ.get(
+        "LLMTOP_BENCH_FILE", os.path.join(os.path.dirname(llmtop_metrics.history_path()),
+                                          "bench.jsonl")))
+
+
+def _shrink_session(session, limit):
+    """Kürzt gespeicherte Antworten, damit eine Sitzung unter dem Limit bleibt."""
+    for model in session.get("models", []):
+        for task in model.get("tasks", []):
+            if isinstance(task.get("answer"), str):
+                task["answer"] = task["answer"][:limit]
+    return session
+
+
+def load_sessions(path=None):
+    """Liest gespeicherte Sitzungen (älteste zuerst); beschädigte Zeilen entfallen."""
+    return [item for item in llmtop_metrics.read_jsonl(os.path.expanduser(path or bench_path()))
+            if item.get("schema") == BENCH_SCHEMA and isinstance(item.get("bench_id"), str)]
+
+
+def save_session(session, path=None, max_sessions=MAX_SESSIONS, max_bytes=MAX_FILE_BYTES):
+    """Fügt eine Sitzung hinzu bzw. ersetzt sie (gleiche ID) und begrenzt die Datei."""
+    target = os.path.expanduser(path or bench_path())
+    session = json.loads(json.dumps(session, ensure_ascii=False))  # tiefe Kopie
+    if len(json.dumps(session, ensure_ascii=False)) > MAX_SESSION_BYTES:
+        _shrink_session(session, 300)
+    with llmtop_metrics.RUN_FILE_LOCK:
+        sessions = [item for item in load_sessions(target) if item["bench_id"] != session["bench_id"]]
+        sessions.append(session)
+        sessions = sessions[-max(1, int(max_sessions)):]
+        while len(sessions) > 1 and sum(
+                len(json.dumps(item, ensure_ascii=False)) + 1 for item in sessions) > max_bytes:
+            sessions.pop(0)
+        return llmtop_metrics.write_jsonl(sessions, target)
+
+
+# --------------------------------------------------------- Ollama-Zugriff --
+
+def _post_json(host, path, payload, timeout=5.0):
+    request = urllib.request.Request(
+        host.rstrip("/") + path, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} liefert kein JSON-Objekt")
+    return data
+
+
+def list_models(host):
+    """Verfügbare Modelle aus /api/tags; leere Liste bei Fehlern."""
+    try:
+        models = llmtop_sources.http_json(host, "/api/tags", timeout=5.0).get("models", [])
+    except Exception as exc:
+        log.debug("Modellliste nicht lesbar: %s", exc)
+        return []
+    return [item for item in models if isinstance(item, dict) and isinstance(item.get("name"), str)]
+
+
+def model_info(host, tag):
+    """Beschreibt ein Modell aus /api/tags-Eintrag und /api/show (alles optional)."""
+    name = tag.get("name")
+    details = tag.get("details") if isinstance(tag.get("details"), dict) else {}
+    info = {"model": name, "digest": str(tag.get("digest") or "")[:12] or None,
+            "size_bytes": tag.get("size") if isinstance(tag.get("size"), (int, float)) else None,
+            "params": details.get("parameter_size"), "quant": details.get("quantization_level"),
+            "family": details.get("family"), "capabilities": None, "context_length": None}
+    try:
+        show = _post_json(host, "/api/show", {"model": name}, timeout=5.0)
+    except Exception as exc:
+        log.debug("/api/show für %s fehlgeschlagen: %s", name, exc)
+        return info
+    caps = show.get("capabilities")
+    if isinstance(caps, list):
+        info["capabilities"] = [c for c in caps if isinstance(c, str)]
+    details = show.get("details") if isinstance(show.get("details"), dict) else {}
+    for key, source in (("params", "parameter_size"), ("quant", "quantization_level"),
+                        ("family", "family")):
+        info[key] = details.get(source) or info[key]
+    model_meta = show.get("model_info") if isinstance(show.get("model_info"), dict) else {}
+    for key, value in model_meta.items():
+        if key.endswith(".context_length") and isinstance(value, int):
+            info["context_length"] = value
+    return info
+
+
+def supports_tools(info):
+    """True/False bei bekannter Fähigkeitenliste, sonst None (unbekannt)."""
+    caps = info.get("capabilities")
+    return None if caps is None else "tools" in caps
+
+
+def loaded_models(host):
+    try:
+        models = llmtop_sources.http_json(host, "/api/ps", timeout=3.0).get("models", [])
+    except Exception:
+        return []
+    return [m for m in models if isinstance(m, dict)]
+
+
+def unload_model(host, model):
+    """Entlädt ein Modell (keep_alive 0); Fehler sind nicht kritisch."""
+    try:
+        _post_json(host, "/api/generate", {"model": model, "keep_alive": 0, "stream": False},
+                   timeout=30.0)
+        return True
+    except Exception as exc:
+        log.debug("Entladen von %s fehlgeschlagen: %s", model, exc)
+        return False
+
+
+def offload_info(host, model):
+    """Anteil im VRAM und geladener Kontext laut /api/ps; None-Werte sind n/a."""
+    for entry in loaded_models(host):
+        if model in (entry.get("name"), entry.get("model")):
+            size, vram = entry.get("size"), entry.get("size_vram")
+            pct = (round(100.0 * vram / size, 1)
+                   if isinstance(size, (int, float)) and size > 0 and isinstance(vram, (int, float))
+                   else None)
+            return {"offload_gpu_pct": pct, "loaded_context": entry.get("context_length")}
+    return {"offload_gpu_pct": None, "loaded_context": None}
+
+
+# ---------------------------------------------------------- Systemsampler --
+
+class SystemSampler:
+    """Misst CPU, RAM, GPU-Auslastung, VRAM-Spitze und Temperatur in einem Thread."""
+
+    def __init__(self, use_nvidia=True, interval=1.0):
+        self.use_nvidia = use_nvidia
+        self.interval = max(0.2, float(interval))
+        self._stop = threading.Event()
+        self._thread = None
+        self._lock = threading.Lock()
+        self._reset()
+        self.latest = {}
+
+    def _reset(self):
+        self._cpu, self._gpu_util, self._power = [], [], []
+        self._ram_peak = self._vram_peak = self._temp_max = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._loop, name="llmtop-bench-sampler", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=self.interval + 6.0)
+
+    def _loop(self):
+        previous = llmtop_sources.read_cpu_totals()
+        while not self._stop.wait(self.interval):
+            try:
+                current = llmtop_sources.read_cpu_totals()
+                cpu = llmtop_sources.cpu_percent(previous, current)
+                previous = current
+                ram = llmtop_sources.get_ram_pct()[0]
+                gpus = llmtop_sources.collect_gpus(self.use_nvidia)[0]
+            except Exception as exc:  # Sensorfehler dürfen den Lauf nie stören
+                log.debug("Bench-Sampler: %s", exc)
+                continue
+            utils = [g["util"] for g in gpus if isinstance(g.get("util"), (int, float))]
+            vram = [g["mem_used"] for g in gpus if isinstance(g.get("mem_used"), (int, float))]
+            temps = [g["temp_c"] for g in gpus if isinstance(g.get("temp_c"), (int, float))]
+            power = [g["power_watt"] for g in gpus
+                     if isinstance(g.get("power_watt"), (int, float)) and g.get("power_scope") != "cpu"]
+            with self._lock:
+                if cpu is not None:
+                    self._cpu.append(cpu)
+                if utils:
+                    self._gpu_util.append(max(utils))
+                if power:
+                    self._power.append(sum(power))
+                if ram is not None:
+                    self._ram_peak = ram if self._ram_peak is None else max(self._ram_peak, ram)
+                if vram:
+                    self._vram_peak = max(sum(vram), self._vram_peak or 0.0)
+                if temps:
+                    self._temp_max = max(max(temps), self._temp_max or 0.0)
+                self.latest = {"cpu_pct": cpu, "ram_pct": ram, "gpus": gpus}
+
+    def mark(self):
+        """Liefert die Werte seit dem letzten Aufruf und setzt die Fenster zurück."""
+        with self._lock:
+            mean = lambda values: round(sum(values) / len(values), 1) if values else None
+            stats = {"cpu_mean_pct": mean(self._cpu), "gpu_util_mean_pct": mean(self._gpu_util),
+                     "gpu_power_mean_w": mean(self._power),
+                     "ram_peak_pct": None if self._ram_peak is None else round(self._ram_peak, 1),
+                     "vram_peak_mb": None if self._vram_peak is None else round(self._vram_peak),
+                     "temp_max_c": None if self._temp_max is None else round(self._temp_max, 1)}
+            self._reset()
+        return stats
+
+
+# ------------------------------------------------------- Metrikableitung --
+
+def _ram_gb():
+    total = llmtop_sources.get_ram_pct()[1]
+    return None if total is None else round(total, 1)
+
+
+def task_metrics(run, system=None, wall_s=None):
+    """Verdichtet einen finalen Run zu den gespeicherten Aufgabenmetriken."""
+    out = {key: run.get(key) for key in (
+        "prompt_tokens", "output_tokens", "load_duration_s", "prompt_eval_duration_s",
+        "eval_duration_s", "total_duration_s", "first_token_duration_s")}
+    out["wall_s"] = None if wall_s is None else round(wall_s, 3)
+    eval_s, tokens = run.get("eval_duration_s"), run.get("output_tokens")
+    out["decode_tps"] = (round(tokens / eval_s, 2)
+                         if eval_s and tokens is not None and eval_s > 0 else None)
+    prefill_s, prompt = run.get("prompt_eval_duration_s"), run.get("prompt_tokens")
+    out["prefill_tps"] = (round(prompt / prefill_s, 1)
+                          if prefill_s and prompt is not None and prefill_s > 0 else None)
+    energy = run.get("energy") if isinstance(run.get("energy"), dict) else {}
+    out["energy_j"] = energy.get("energy_j")
+    out["energy_scope"] = energy.get("energy_scope")
+    out["energy_sources"] = [
+        {"source": item.get("source"), "scope": item.get("scope"), "energy_j": item.get("energy_j")}
+        for item in energy.get("sources", []) if isinstance(item, dict)]
+    out["j_per_1k_out"] = (round(out["energy_j"] / tokens * 1000.0, 1)
+                           if isinstance(out["energy_j"], (int, float)) and tokens else None)
+    out.update(system or {})
+    return out
+
+
+def _median(values):
+    values = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    return round(statistics.median(values), 3) if values else None
+
+
+def summarize_model(entries):
+    """Median-Kennzahlen und Scores eines Modells aus seinen Aufgabeneinträgen."""
+    metrics = [e["metrics"] for e in entries if e.get("metrics")]
+    scored = [{"category": e["category"], "score": e["score"]} for e in entries]
+    return {
+        "quality": quality_score(scored),
+        "categories": {k: round(v, 3) for k, v in category_scores(scored).items()},
+        "decode_tps_med": _median(m.get("decode_tps") for m in metrics),
+        "ttft_med_s": _median(m.get("first_token_duration_s") for m in metrics),
+        "prefill_tps_med": _median(m.get("prefill_tps") for m in metrics),
+        "j_per_1k_out_med": _median(m.get("j_per_1k_out") for m in metrics),
+        "wall_s": round(sum(m.get("wall_s") or 0.0 for m in metrics), 1),
+        "tasks_run": len(entries),
+        "tasks_scored": sum(1 for e in entries if e["score"] is not None),
+    }
+
+
+# ----------------------------------------------------------------- Runner --
+
+class BenchRunner:
+    """Führt Modelle sequenziell durch den Katalog und speichert die Sitzung.
+
+    `on_event(dict)` meldet den Fortschritt (`type`: start, model_start,
+    task_start, task_done, model_done, done). `cancel_event` bricht sauber ab;
+    der Teilstand wird als `status: aborted` gespeichert.
+    """
+
+    def __init__(self, host, models, tasks, repeat=1, use_nvidia=True, rapl_reader=None,
+                 execute=True, cooldown=0.0, baseline_s=5.0, cancel_event=None,
+                 on_event=None, store_path=None, profile="quick", sampler_interval=1.0,
+                 task_timeout=TASK_TIMEOUT):
+        self.host = llmtop_sources.normalize_host(host)
+        self.models = list(models)
+        self.tasks = list(tasks)
+        self.repeat = max(1, min(10, int(repeat)))
+        self.use_nvidia = use_nvidia
+        self.rapl_reader = rapl_reader
+        self.execute = execute
+        self.cooldown = max(0.0, float(cooldown))
+        self.baseline_s = max(0.0, float(baseline_s))
+        self.cancel = cancel_event or threading.Event()
+        self.on_event = on_event
+        self.store_path = store_path
+        self.profile = profile
+        self.sampler_interval = sampler_interval
+        self.task_timeout = task_timeout
+        self.session = None
+
+    def _emit(self, **event):
+        if self.on_event is not None:
+            try:
+                self.on_event(event)
+            except Exception:  # Anzeigefehler dürfen den Lauf nicht beenden
+                log.debug("Bench-Ereignis-Handler fehlgeschlagen", exc_info=True)
+
+    def _wait(self, seconds):
+        """Abbruchfähige Pause; True, wenn sie vollständig verstrichen ist."""
+        return not self.cancel.wait(seconds) if seconds > 0 else not self.cancel.is_set()
+
+    def _persist(self):
+        self.session["finished_at"] = llmtop_metrics._utc_now()
+        return save_session(self.session, self.store_path)
+
+    def _new_session(self):
+        try:
+            version = llmtop_sources.http_json(self.host, "/api/version").get("version")
+        except Exception:
+            version = None
+        try:
+            gpus = [g.get("name") for g in llmtop_sources.collect_gpus(self.use_nvidia)[0]]
+        except Exception:
+            gpus = []
+        try:
+            from llmtop import VERSION  # spät importiert: llmtop.py importiert dieses Modul
+        except Exception:
+            VERSION = None
+        return {
+            "schema": BENCH_SCHEMA, "bench_id": str(uuid.uuid4()),
+            "started_at": llmtop_metrics._utc_now(), "finished_at": None, "status": "running",
+            "llmtop_version": VERSION,
+            "suite": {"id": suite_id(self.tasks), "version": SUITE_VERSION,
+                      "profile": self.profile, "tasks": [t["id"] for t in self.tasks]},
+            "options": dict(OPTIONS, repeat=self.repeat, execute=self.execute),
+            "host": self.host,
+            "hardware": {"cpu": llmtop_sources.cpu_name(), "cores": llmtop_sources.cpu_count(),
+                         "gpus": gpus, "ram_gb": _ram_gb(), "ollama_version": version},
+            "baseline": None, "judge": None, "warnings": [], "models": []}
+
+    def _measure_baseline(self, sampler):
+        if self.baseline_s <= 0:
+            return None
+        sampler.mark()
+        self._wait(self.baseline_s)
+        stats = sampler.mark()
+        return {key: stats[key] for key in ("cpu_mean_pct", "gpu_util_mean_pct", "gpu_power_mean_w")}
+
+    def _run_one(self, model, task, rep, bench_id, record=True):
+        """Ein Request; Rückgabe (run|None, response, error, wall_s)."""
+        collector = {}
+        started = time.monotonic()
+        try:
+            run = llmtop_metrics.run_ollama_request(
+                self.host, "/api/chat", build_payload(model, task), use_nvidia=self.use_nvidia,
+                rapl_reader=self.rapl_reader, echo=False, source="bench",
+                extra={"session_id": bench_id}, collector=collector, cancel_event=self.cancel,
+                timeout=120, max_seconds=self.task_timeout, record_history=record)
+        except llmtop_metrics.RunCancelled:
+            return None, collector, "abgebrochen", time.monotonic() - started
+        except Exception as exc:
+            return None, collector, f"{type(exc).__name__}: {exc}"[:200], time.monotonic() - started
+        return run, collector, None, time.monotonic() - started
+
+    def _cold_start(self, model, bench_id):
+        cold_task = {"id": "cold", "num_predict": 16, "prompt": COLD_PROMPT}
+        run, _collector, error, wall = self._run_one(model, cold_task, 0, bench_id, record=False)
+        if run is None:
+            return {"error": error}
+        return {"load_s": run.get("load_duration_s"), "ttft_s": run.get("first_token_duration_s"),
+                "wall_s": round(wall, 3)}
+
+    def _run_task(self, info, task, rep, sampler, bench_id):
+        model = info["model"]
+        if task.get("requires_tools") and supports_tools(info) is False:
+            return {"task_id": task["id"], "category": task["category"], "rep": rep, "score": None,
+                    "check": "Modell ohne Werkzeug-Unterstützung (n/a)", "answer": "",
+                    "metrics": None, "error": None, "truncated": False}
+        sampler.mark()
+        run, collector, error, wall = self._run_one(model, task, rep, bench_id)
+        system = sampler.mark()
+        entry = {"task_id": task["id"], "category": task["category"], "rep": rep,
+                 "score": None, "check": "", "answer": "", "metrics": None, "error": error,
+                 "truncated": False}
+        if run is None:
+            entry["check"] = "Lauf fehlgeschlagen: " + (error or "unbekannt")
+            return entry
+        response = {"text": collector.get("text", ""), "thinking": collector.get("thinking", ""),
+                    "tool_calls": collector.get("tool_calls", [])}
+        result = check_task(task, response, execute=self.execute)
+        entry.update(score=result["score"], check=result["reason"],
+                     answer=clean_answer(response["text"])[:ANSWER_LIMIT],
+                     metrics=task_metrics(run, system, wall),
+                     truncated=collector.get("done_reason") == "length")
+        if entry["truncated"] and not entry["score"]:
+            entry["check"] += " [Tokenlimit erreicht]"
+        return entry
+
+    def _run_model(self, info, sampler, bench_id):
+        model = info["model"]
+        record = {"model": model, "digest": info.get("digest"), "quant": info.get("quant"),
+                  "params": info.get("params"), "family": info.get("family"),
+                  "status": "running", "cold": None, "offload_gpu_pct": None,
+                  "vram_peak_mb": None, "scores": None, "summary": None, "tasks": []}
+        self.session["models"].append(record)
+        self._emit(type="model_start", model=model)
+        for entry in loaded_models(self.host):
+            name = entry.get("name") or entry.get("model")
+            if isinstance(name, str):
+                unload_model(self.host, name)
+        sampler.mark()
+        record["cold"] = self._cold_start(model, bench_id)
+        record.update(offload_info(self.host, model))
+        errors = 0
+        total = len(self.tasks) * self.repeat
+        number = 0
+        for rep in range(1, self.repeat + 1):
+            for task in self.tasks:
+                if self.cancel.is_set():
+                    record["status"] = "aborted"
+                    break
+                number += 1
+                self._emit(type="task_start", model=model, task_id=task["id"],
+                           category=task["category"], rep=rep, number=number, total=total)
+                entry = self._run_task(info, task, rep, sampler, bench_id)
+                record["tasks"].append(entry)
+                errors = errors + 1 if entry["error"] and entry["error"] != "abgebrochen" else 0
+                self._emit(type="task_done", model=model, entry=entry, number=number, total=total)
+                if errors >= MAX_CONSECUTIVE_ERRORS:
+                    record["status"] = "failed"
+                    break
+            else:
+                continue
+            break
+        if record["status"] == "running":
+            record["status"] = "aborted" if self.cancel.is_set() else "completed"
+        unload_model(self.host, model)
+        peaks = [t["metrics"].get("vram_peak_mb") for t in record["tasks"] if t.get("metrics")]
+        peaks = [p for p in peaks if p is not None]
+        record["vram_peak_mb"] = max(peaks) if peaks else None
+        record["summary"] = summarize_model(record["tasks"])
+        record["scores"] = {"quality": record["summary"]["quality"],
+                            "categories": record["summary"]["categories"], "judge": None}
+        self._persist()
+        self._emit(type="model_done", model=model, record=record)
+
+    def run(self):
+        """Führt den gesamten Benchmark aus und gibt die Sitzung zurück."""
+        self.session = self._new_session()
+        bench_id = self.session["bench_id"]
+        sampler = SystemSampler(self.use_nvidia, self.sampler_interval).start()
+        self._emit(type="start", session=self.session)
+        try:
+            infos = {t["name"]: model_info(self.host, t) for t in list_models(self.host)}
+            for name in self.models:
+                if name not in infos:
+                    self.session["warnings"].append(f"Modell {name} nicht installiert")
+            foreign = [m.get("name") for m in loaded_models(self.host)
+                       if m.get("name") not in self.models]
+            if foreign:
+                self.session["warnings"].append("Fremde Modelle geladen: " + ", ".join(map(str, foreign)))
+            self.session["baseline"] = self._measure_baseline(sampler)
+            idle = (self.session["baseline"] or {}).get("gpu_util_mean_pct")
+            if idle is not None and idle > 10:
+                self.session["warnings"].append(f"GPU im Leerlauf zu {idle:.0f} % ausgelastet")
+            for index, name in enumerate(self.models):
+                if self.cancel.is_set():
+                    break
+                if name not in infos:
+                    continue
+                self._run_model(infos[name], sampler, bench_id)
+                if index < len(self.models) - 1 and not self._wait(self.cooldown):
+                    break
+        finally:
+            sampler.stop()
+            self.session["status"] = "aborted" if self.cancel.is_set() else "completed"
+            self._persist()
+            self._emit(type="done", session=self.session)
+        return self.session

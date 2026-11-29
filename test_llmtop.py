@@ -1,14 +1,19 @@
 import curses
+import contextlib
+import io
 import json
 import os
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import llmtop_adapters
+import llmtop_bench
 import llmtop_metrics as llmtop
 import llmtop_tui
 
@@ -805,6 +810,537 @@ def test_tui_draws_loaded_model():
     assert ("n/a               ", 21) in screen.calls
     assert any(text.startswith("01.01 00:00") and attr == 21
                for text, attr in screen.calls)
+
+
+BENCH_REFERENCES = {
+    'rechnen.1': 'Fahrzeit 3 h = 180 min, plus 20 min.\nERGEBNIS: 200',
+    'rechnen.2': 'b = 9, l = 18.\n**ERGEBNIS: 162**',
+    'rechnen.3': 'Einkauf 222 Euro, 20 % sind 44,40 Euro.\nERGEBNIS: 44,40',
+    'logik.1': 'ZUORDNUNG: Anna=Hund, Ben=Katze, Clara=Fisch',
+    'logik.2': 'REIHENFOLGE: Pia, Max, Nina, Omar',
+    'fakten.1': 'A1: Au\nA2: Canberra\nA3: 16',
+    'fakten.2': 'A1: Merkur\nA2: Johann Wolfgang von Goethe\nA3: 100',
+    'code.1': '```python\nimport re\ndef is_palindrome(s: str) -> bool:\n'
+              '    t = re.sub(r"[^a-z0-9]", "", s.lower())\n    return t == t[::-1]\n```',
+    'code.2': '```python\ndef merge_intervals(intervals):\n    out = []\n'
+              '    for a, b in sorted(intervals):\n        if out and a <= out[-1][1]:\n'
+              '            out[-1][1] = max(out[-1][1], b)\n        else:\n'
+              '            out.append([a, b])\n    return out\n```',
+    'json.1': '```json\n{"name": "Lena Hartmann", "alter": 34, "stadt": "Leipzig", '
+              '"hobbys": ["klettern", "Fotografie"]}\n```',
+    'json.2': '{"bestellnummer": "A-4471", "artikel": ["Schreibtischlampe", "Monitorarm"], '
+              '"summe": 89.9, "bezahlt": false}',
+    'anweisung.1': '- Spart Geld im Alltag\n- Schont die Umwelt\n- Macht Spaß an der frischen Luft',
+    'anweisung.2': 'Der Mond leuchtet hell am Nachthimmel! Wer hat ihn zuerst betreten?',
+    'zusammenfassen.1': 'Die Stadt Brunnental baut bis 2029 ihr Radwegenetz für 14 Millionen Euro '
+                        'aus. Der Handel fürchtet den Verlust von 85 Parkplätzen, die Verwaltung '
+                        'verweist auf ein Parkhaus. Der erste Abschnitt soll 2027 fertig sein.',
+    'langkontext.1': 'Im Text steht der Code.\nCODE: 7413-KX',
+    'schreiben.1': 'Sehr geehrte Frau Dr. Weber,\n\nleider muss ich unseren Termin am Donnerstag um '
+                   '14 Uhr wegen einer Erkrankung absagen. Ich bitte Sie dafür um Verständnis und '
+                   'möchte Sie fragen, ob wir einen Ersatztermin in der nächsten Woche vereinbaren '
+                   'können. Gerne richte ich mich nach Ihrem Kalender und bin an den meisten Tagen '
+                   'vormittags wie nachmittags erreichbar. Sobald es mir wieder besser geht, melde '
+                   'ich mich außerdem noch einmal telefonisch bei Ihnen, um alles Weitere zu '
+                   'besprechen.\n\nMit freundlichen Grüßen\nMax Muster',
+}
+BENCH_TOOL_REFERENCES = {
+    'werkzeug.1': [{'function': {'name': 'get_weather',
+                                 'arguments': {'city': 'Hamburg', 'unit': 'celsius'}}}],
+    'werkzeug.2': [{'function': {'name': 'set_timer',
+                                 'arguments': '{"minutes": 15, "label": "Nudeln"}'}}],
+}
+
+
+def _bench_task(task_id):
+    return next(t for t in llmtop_bench.SUITE if t['id'] == task_id)
+
+
+def test_bench_catalog_is_consistent():
+    ids = [t['id'] for t in llmtop_bench.SUITE]
+    assert len(ids) == len(set(ids))
+    assert {t['category'] for t in llmtop_bench.SUITE} == set(llmtop_bench.CATEGORIES)
+    quick = llmtop_bench.select_tasks('quick')
+    full = llmtop_bench.select_tasks('full')
+    assert len(full) == len(llmtop_bench.SUITE) and len(quick) < len(full)
+    quick_categories = [t['category'] for t in quick]
+    assert len(quick_categories) == len(set(quick_categories))
+    assert 'schreiben' not in quick_categories
+    only = llmtop_bench.select_tasks('full', ['code'])
+    assert {t['category'] for t in only} == {'code'}
+    for bad in (lambda: llmtop_bench.select_tasks('x'),
+                lambda: llmtop_bench.select_tasks('quick', ['gibtsnicht'])):
+        try:
+            bad()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('ValueError erwartet')
+    for task in llmtop_bench.SUITE:
+        assert task['check']['type'] in llmtop_bench._CHECKERS
+        assert task['num_predict'] > 0
+
+
+def test_bench_suite_id_is_stable_and_content_dependent():
+    quick = llmtop_bench.select_tasks('quick')
+    assert llmtop_bench.suite_id(quick) == llmtop_bench.suite_id(llmtop_bench.select_tasks('quick'))
+    assert llmtop_bench.suite_id(quick) != llmtop_bench.suite_id(llmtop_bench.select_tasks('full'))
+    changed = [dict(quick[0], prompt=quick[0]['prompt'] + ' ')] + quick[1:]
+    assert llmtop_bench.suite_id(changed) != llmtop_bench.suite_id(quick)
+    assert len(llmtop_bench.suite_id(quick)) == 64
+
+
+def test_bench_payload_is_identical_for_all_models():
+    task = _bench_task('werkzeug.1')
+    a = llmtop_bench.build_payload('a:1b', task)
+    b = llmtop_bench.build_payload('b:2b', task)
+    assert dict(a, model='x') == dict(b, model='x')
+    assert a['stream'] is True and a['tools'] == task['tools']
+    assert a['options']['temperature'] == 0 and a['options']['seed'] == 42
+    assert a['options']['num_ctx'] == 8192 and a['options']['num_predict'] == 512
+    assert a['messages'][0]['role'] == 'system'
+    assert 'tools' not in llmtop_bench.build_payload('a:1b', _bench_task('rechnen.1'))
+
+
+def test_bench_long_context_has_single_needle_and_fits():
+    prompt = _bench_task('langkontext.1')['prompt']
+    assert prompt.count('7413-KX') == 1 and prompt.count('2250-ZM') == 1
+    assert prompt.index('2250-ZM') < prompt.index('7413-KX')
+    assert 9000 < len(prompt) < 22000
+    assert llmtop_bench._long_context_text() == llmtop_bench._long_context_text()
+
+
+def test_bench_references_score_full_marks():
+    for task in llmtop_bench.SUITE:
+        if task['id'] in BENCH_TOOL_REFERENCES:
+            response = {'text': '', 'tool_calls': BENCH_TOOL_REFERENCES[task['id']]}
+        else:
+            response = {'text': BENCH_REFERENCES[task['id']]}
+        result = llmtop_bench.check_task(task, response)
+        assert result['score'] == 1.0, (task['id'], result)
+
+
+def test_bench_wrong_answers_score_low():
+    check = llmtop_bench.check_task
+    assert check(_bench_task('rechnen.1'), 'ERGEBNIS: 190')['score'] == 0.0
+    assert check(_bench_task('rechnen.1'), 'keine Ahnung')['score'] == 0.0
+    assert check(_bench_task('rechnen.1'), '')['score'] == 0.0
+    assert check(_bench_task('logik.1'), 'ZUORDNUNG: Anna=Fisch, Ben=Katze, Clara=Hund')['score'] == 1 / 3
+    assert check(_bench_task('logik.2'), 'REIHENFOLGE: Max, Pia, Nina, Omar')['score'] == 0.5
+    assert check(_bench_task('logik.2'), 'REIHENFOLGE: Pia, Max, Nina')['score'] < 1.0
+    assert check(_bench_task('fakten.1'), 'A1: Ag\nA2: Sydney\nA3: 16')['score'] == 1 / 3
+    assert check(_bench_task('langkontext.1'), 'CODE: 2250-ZM')['score'] == 0.0
+    assert check(_bench_task('json.1'), 'kein json')['score'] == 0.0
+    partial = check(_bench_task('json.1'), '{"name": "Lena Hartmann", "alter": "34", '
+                                           '"stadt": "Leipzig", "hobbys": ["klettern"]}')
+    assert partial['score'] == 0.5 and 'alter' in partial['reason']
+
+
+def test_bench_answer_cleaning_and_markers():
+    clean = llmtop_bench.clean_answer
+    assert clean('<think>ERGEBNIS: 1</think>\nERGEBNIS: 200') == 'ERGEBNIS: 200'
+    assert clean('<THINK>nie beendet') == ''
+    assert clean('Gedanken</think>Antwort') == 'Antwort'
+    assert clean(None) == ''
+    task = _bench_task('rechnen.1')
+    assert llmtop_bench.check_task(task, '<think>ERGEBNIS: 1</think>ERGEBNIS: 200')['score'] == 1.0
+    assert llmtop_bench.check_task(task, '<think>endlos')['score'] == 0.0
+    assert llmtop_bench.extract_marker('a\n- **Ergebnis:** 5\nERGEBNIS = 7', 'ERGEBNIS') == '7'
+    assert llmtop_bench.extract_marker('nichts', 'ERGEBNIS') is None
+
+
+def test_bench_number_parsing():
+    parse = llmtop_bench.parse_number
+    assert parse('200 Minuten') == 200
+    assert parse('44,40 €') == 44.4
+    assert parse('1.250') == 1250
+    assert parse('1.250,5') == 1250.5
+    assert parse('1,250.5') == 1250.5
+    assert parse('-3,5') == -3.5
+    assert parse('keine') is None and parse(None) is None
+
+
+def test_bench_format_checkers_report_violations():
+    bullets = _bench_task('anweisung.1')
+    bad = llmtop_bench.check_task(bullets, 'Hier sind sie:\n- gesund und fit\n- zwei\n- drei\n- vier')
+    assert bad['score'] == 0.25 and 'genau 3' in bad['reason']
+    long_line = '- ' + ' '.join(['wort'] * 13)
+    assert llmtop_bench.check_task(bullets, f'{long_line}\n- b\n- c')['score'] == 0.75
+    sentences = _bench_task('anweisung.2')
+    assert llmtop_bench.check_task(sentences, 'Der Mond, rund und hell! Warum?')['score'] < 1.0
+    assert llmtop_bench.check_task(sentences, 'Eins! Zwei! Drei?')['score'] < 1.0
+
+
+def test_bench_summary_and_email_checkers():
+    summary = _bench_task('zusammenfassen.1')
+    assert llmtop_bench.check_task(summary, 'Brunnental baut Radwege.')['score'] < 1.0
+    long = ' '.join(['Die Stadt Brunnental baut Radwege und der Handel ist nicht begeistert'] * 8)
+    result = llmtop_bench.check_task(summary, long)
+    assert 'zu lang' in result['reason'] and result['score'] < 1.0
+    english = 'The city of Brunnental builds new bike lanes for 14 Millionen and 2029 Parkplätze'
+    assert 'nicht erkennbar deutsch' in llmtop_bench.check_task(summary, english)['reason']
+    email = _bench_task('schreiben.1')
+    result = llmtop_bench.check_task(email, 'Hallo Frau Weber, ich kann nicht kommen.')
+    assert result['score'] < 0.5
+
+
+def test_bench_tool_call_checker():
+    task = _bench_task('werkzeug.1')
+    check = llmtop_bench.check_task
+    assert check(task, {'text': 'Es sind 20 Grad.'})['score'] == 0.0
+    wrong_name = [{'function': {'name': 'set_timer', 'arguments': {'city': 'Hamburg', 'unit': 'celsius'}}}]
+    assert check(task, {'tool_calls': wrong_name})['score'] == 0.5
+    wrong_arg = [{'function': {'name': 'get_weather', 'arguments': {'city': 'Hamburg', 'unit': 'fahrenheit'}}}]
+    assert check(task, {'tool_calls': wrong_arg})['score'] == 0.75
+    broken = [{'function': {'name': 'get_weather', 'arguments': '{kaputt'}}]
+    assert check(task, {'tool_calls': broken})['score'] == 0.5
+    twice = BENCH_TOOL_REFERENCES['werkzeug.1'] * 2
+    assert check(task, {'tool_calls': twice})['score'] == 0.75
+    assert check(task, {'tool_calls': ['müll']})['score'] == 0.0
+
+
+def test_bench_code_sandbox():
+    task = _bench_task('code.1')
+
+    def run(code, **kwargs):
+        return llmtop_bench.check_task(task, '```python\n' + code + '\n```', **kwargs)
+    wrong = run('def is_palindrome(s):\n    return s == s[::-1]')
+    assert 0.0 < wrong['score'] < 1.0 and 'Tests bestanden' in wrong['reason']
+    assert run('def is_palindrome(s:\n    pass')['score'] == 0.0
+    assert run('raise RuntimeError("x")')['score'] == 0.0
+    assert run('def is_palindrome(s):\n    raise ValueError("x")')['score'] == 0.0
+    loop = run('def is_palindrome(s):\n    while True:\n        pass')
+    assert loop['score'] == 0.0
+    skipped = run('def is_palindrome(s):\n    return True', execute=False)
+    assert skipped['score'] is None and 'deaktiviert' in skipped['reason']
+    assert llmtop_bench.check_task(task, 'kein Code hier')['score'] == 0.0
+    assert llmtop_bench.check_task(task, '```python\ndef is_palindrome(s:\n```')['score'] == 0.0
+
+
+def test_bench_sandbox_isolated_and_bounded():
+    code = ('import os, sys\n'
+            'print("Nonce-Fälschung @@x@@{}")\n'
+            'def f():\n    return 1\n'
+            'if __name__ == "__main__":\n    raise SystemExit(3)\n')
+    result = llmtop_bench.run_python_tests(code, [['f()', '1'], ['f()', '2']])
+    assert result['status'] == 'ok' and result['passed'] == 1 and result['total'] == 2
+    started = __import__('time').monotonic()
+    hang = llmtop_bench.run_python_tests('def f():\n    while True: pass\nf()', [['f()', '1']], timeout=3)
+    assert hang['passed'] == 0
+    assert __import__('time').monotonic() - started < 8
+
+
+def test_bench_aggregation_ignores_na():
+    results = [{'category': 'a', 'score': 1.0}, {'category': 'a', 'score': 0.0},
+               {'category': 'b', 'score': 0.5}, {'category': 'c', 'score': None}]
+    assert llmtop_bench.category_scores(results) == {'a': 0.5, 'b': 0.5}
+    assert llmtop_bench.quality_score(results) == 50.0
+    assert llmtop_bench.quality_score([{'category': 'a', 'score': None}]) is None
+    assert llmtop_bench.quality_score([]) is None
+
+
+class _MockOllama:
+    """Kleiner Ollama-Ersatz für Benchmark-Tests (nur lokal, nur Standardbibliothek)."""
+
+    def __init__(self, behaviors):
+        self.behaviors = behaviors      # Modell -> good | bad | broken | notools
+        self.loaded = set()
+        self.requests = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def _send(self, payload, status=200):
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.path == '/api/version':
+                    self._send({'version': '0.0-test'})
+                elif self.path == '/api/tags':
+                    self._send({'models': [
+                        {'name': name, 'digest': 'abc123def456', 'size': 1000,
+                         'details': {'parameter_size': '4B', 'quantization_level': 'Q4_K_M',
+                                     'family': 'test'}} for name in outer.behaviors]})
+                elif self.path == '/api/ps':
+                    self._send({'models': [
+                        {'name': n, 'size': 1000, 'size_vram': 900, 'context_length': 8192}
+                        for n in sorted(outer.loaded)]})
+                else:
+                    self._send({}, 404)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                outer.requests.append((self.path, body))
+                model = body.get('model')
+                behavior = outer.behaviors.get(model)
+                if self.path == '/api/show':
+                    caps = ['completion'] if behavior == 'notools' else ['completion', 'tools']
+                    self._send({'capabilities': caps, 'model_info': {'test.context_length': 32768}})
+                elif self.path == '/api/generate':
+                    outer.loaded.discard(model)
+                    self._send({'done': True})
+                elif self.path == '/api/chat':
+                    self._chat(body, behavior)
+                else:
+                    self._send({}, 404)
+
+            def _chat(self, body, behavior):
+                if behavior == 'broken':
+                    self._send({'error': 'kaputt'}, 500)
+                    return
+                outer.loaded.add(body['model'])
+                prompt = body['messages'][-1]['content']
+                task = next((t for t in llmtop_bench.SUITE if t['prompt'] == prompt), None)
+                text, calls = 'OK', None
+                if task is not None and behavior in ('good', 'notools'):
+                    if task['id'] in BENCH_TOOL_REFERENCES:
+                        text, calls = '', BENCH_TOOL_REFERENCES[task['id']]
+                    else:
+                        text = BENCH_REFERENCES[task['id']]
+                elif task is not None:
+                    text = 'keine Ahnung'
+                lines = [{'message': {'role': 'assistant', 'content': ''}, 'done': False}]
+                if calls:
+                    lines.append({'message': {'role': 'assistant', 'content': '', 'tool_calls': calls},
+                                  'done': False})
+                for index in range(0, len(text), 40):
+                    lines.append({'message': {'role': 'assistant', 'content': text[index:index + 40]},
+                                  'done': False})
+                lines.append({'message': {'role': 'assistant', 'content': ''}, 'done': True,
+                              'done_reason': 'stop', 'prompt_eval_count': 50, 'eval_count': 100,
+                              'load_duration': 200_000_000, 'prompt_eval_duration': 100_000_000,
+                              'eval_duration': 1_000_000_000, 'total_duration': 1_400_000_000})
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/x-ndjson')
+                self.end_headers()
+                try:
+                    for line in lines:
+                        self.wfile.write(json.dumps(line).encode() + b'\n')
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # Client hat (z. B. beim Abbruch) die Verbindung geschlossen
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f'http://127.0.0.1:{self.server.server_address[1]}'
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@contextlib.contextmanager
+def _bench_environment():
+    names = ('LLMTOP_HISTORY_FILE', 'LLMTOP_RUN_FILE', 'LLMTOP_RUN_HISTORY_FILE', 'LLMTOP_BENCH_FILE')
+    saved = {name: os.environ.get(name) for name in names}
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ['LLMTOP_HISTORY_FILE'] = os.path.join(tmp, 'history.jsonl')
+        for name in names[1:]:
+            os.environ.pop(name, None)
+        try:
+            yield Path(tmp)
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+
+def _bench_runner(url, models, **kwargs):
+    options = dict(use_nvidia=False, baseline_s=0, sampler_interval=0.2, execute=True)
+    options.update(kwargs)
+    return llmtop_bench.BenchRunner(url, models, llmtop_bench.select_tasks('quick'), **options)
+
+
+def test_bench_runner_full_session_with_mock_ollama():
+    with _bench_environment() as tmp, _MockOllama({'gut:1b': 'good', 'schlecht:1b': 'bad'}) as mock:
+        events = []
+        session = _bench_runner(mock.url, ['gut:1b', 'schlecht:1b'], on_event=events.append).run()
+        assert session['status'] == 'completed' and session['schema'] == 'bench-1'
+        assert session['suite']['id'] == llmtop_bench.suite_id(llmtop_bench.select_tasks('quick'))
+        assert session['hardware']['ollama_version'] == '0.0-test'
+        good, bad = session['models']
+        assert good['status'] == 'completed' and good['quant'] == 'Q4_K_M' and good['params'] == '4B'
+        assert good['scores']['quality'] == 100.0
+        assert bad['scores']['quality'] < 20.0
+        assert good['cold']['load_s'] == 0.2 and good['offload_gpu_pct'] == 90.0
+        summary = good['summary']
+        assert summary['decode_tps_med'] == 100.0 and summary['prefill_tps_med'] == 500.0
+        assert summary['ttft_med_s'] is not None and summary['tasks_scored'] == 9
+        first = good['tasks'][0]
+        assert first['metrics']['output_tokens'] == 100 and first['answer'].startswith('Fahrzeit')
+        assert [e['type'] for e in events][0] == 'start' and events[-1]['type'] == 'done'
+        assert sum(1 for e in events if e['type'] == 'task_done') == 18
+        # Modelle sequenziell: vor jedem Modell wurde entladen
+        assert mock.loaded == set()
+        # gespeichert, identische Anfragen für beide Modelle
+        stored = llmtop_bench.load_sessions()
+        assert len(stored) == 1 and stored[0]['bench_id'] == session['bench_id']
+        chats = [b for path, b in mock.requests if path == '/api/chat' and b['options']['num_predict'] != 16]
+        by_model = {}
+        for body in chats:
+            by_model.setdefault(body['model'], []).append(dict(body, model='x'))
+        assert by_model['gut:1b'] == by_model['schlecht:1b']
+        # Run-History: Bench-Runs gruppiert, ohne Antworttexte
+        runs = llmtop.load_run_history()
+        assert len(runs) == 18 and {r['source'] for r in runs} == {'bench'}
+        assert {r['session_id'] for r in runs} == {session['bench_id']}
+        raw = Path(llmtop.run_history_path()).read_text(encoding='utf-8')
+        assert 'Canberra' not in raw and 'Fahrzeit' not in raw
+
+
+def test_bench_runner_handles_tool_less_and_broken_models():
+    behaviors = {'ohne:1b': 'notools', 'kaputt:1b': 'broken', 'gut:1b': 'good'}
+    with _bench_environment(), _MockOllama(behaviors) as mock:
+        session = _bench_runner(mock.url, ['ohne:1b', 'kaputt:1b', 'gut:1b', 'fehlt:1b']).run()
+        ohne, kaputt, gut = session['models']
+        tool = next(t for t in ohne['tasks'] if t['task_id'] == 'werkzeug.1')
+        assert tool['score'] is None and 'Werkzeug' in tool['check']
+        assert 'werkzeug' not in ohne['scores']['categories'] and ohne['scores']['quality'] == 100.0
+        assert kaputt['status'] == 'failed' and len(kaputt['tasks']) == 3
+        assert all(t['score'] is None and t['error'] for t in kaputt['tasks'])
+        assert kaputt['scores']['quality'] is None
+        assert gut['status'] == 'completed' and gut['scores']['quality'] == 100.0
+        assert any('fehlt:1b' in w for w in session['warnings'])
+
+
+def test_bench_runner_cancel_saves_partial_state():
+    with _bench_environment(), _MockOllama({'a:1b': 'good', 'b:1b': 'good'}) as mock:
+        cancel = threading.Event()
+        count = []
+
+        def handler(event):
+            if event['type'] == 'task_done':
+                count.append(1)
+                if len(count) == 2:
+                    cancel.set()
+        session = _bench_runner(mock.url, ['a:1b', 'b:1b'], cancel_event=cancel, on_event=handler).run()
+        assert session['status'] == 'aborted'
+        assert len(session['models']) == 1 and session['models'][0]['status'] == 'aborted'
+        assert len(session['models'][0]['tasks']) == 2
+        stored = llmtop_bench.load_sessions()
+        assert stored[0]['status'] == 'aborted'
+
+
+def test_bench_runner_repeat_and_unreachable_host():
+    with _bench_environment(), _MockOllama({'a:1b': 'good'}) as mock:
+        session = _bench_runner(mock.url, ['a:1b']).__class__(
+            mock.url, ['a:1b'], llmtop_bench.select_tasks('quick', ['rechnen', 'logik']), repeat=3,
+            use_nvidia=False, baseline_s=0, sampler_interval=0.2).run()
+        tasks = session['models'][0]['tasks']
+        assert len(tasks) == 6 and sorted({t['rep'] for t in tasks}) == [1, 2, 3]
+    with _bench_environment():
+        session = _bench_runner('http://127.0.0.1:9', ['a:1b']).run()
+        assert session['status'] == 'completed' and session['models'] == []
+        assert session['warnings'] and session['hardware']['ollama_version'] is None
+
+
+def test_bench_storage_is_bounded_and_replaces_same_id():
+    with _bench_environment() as tmp:
+        path = str(tmp / 'bench.jsonl')
+
+        def session(number, answer='x'):
+            return {'schema': 'bench-1', 'bench_id': f'id-{number}',
+                    'models': [{'tasks': [{'answer': answer}]}]}
+        for number in range(5):
+            assert llmtop_bench.save_session(session(number), path, max_sessions=3)
+        assert [s['bench_id'] for s in llmtop_bench.load_sessions(path)] == ['id-2', 'id-3', 'id-4']
+        llmtop_bench.save_session(session(3, 'neu'), path, max_sessions=3)
+        stored = llmtop_bench.load_sessions(path)
+        assert [s['bench_id'] for s in stored] == ['id-2', 'id-4', 'id-3']
+        assert stored[-1]['models'][0]['tasks'][0]['answer'] == 'neu'
+        for number in range(6):
+            llmtop_bench.save_session(session(number, 'y' * 1000), path, max_bytes=3500)
+        assert os.path.getsize(path) <= 3500 and len(llmtop_bench.load_sessions(path)) >= 1
+        big = {'schema': 'bench-1', 'bench_id': 'big',
+               'models': [{'tasks': [{'answer': 'z' * 2000} for _ in range(1500)]}]}
+        llmtop_bench.save_session(big, path)
+        assert llmtop_bench.load_sessions(path)[-1]['models'][0]['tasks'][0]['answer'] == 'z' * 300
+        assert (os.stat(path).st_mode & 0o777) == 0o600
+        Path(path).write_text('kaputt\n{"schema":"bench-1","bench_id":"ok"}\n[1]\n', encoding='utf-8')
+        assert [s['bench_id'] for s in llmtop_bench.load_sessions(path)] == ['ok']
+
+
+def test_run_ollama_request_extensions_keep_cli_behavior():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock:
+        task = _bench_task('rechnen.1')
+        payload = llmtop_bench.build_payload('gut:1b', task)
+        # Standardverhalten: Rohstream auf stdout, Quelle ollama-cli
+        sink = io.TextIOWrapper(io.BytesIO(), encoding='utf-8')
+        original = sys.stdout
+        sys.stdout = sink
+        try:
+            run = llmtop.run_ollama_request(mock.url, '/api/chat', payload, use_nvidia=False)
+            sink.flush()
+            echoed = sink.buffer.getvalue().decode('utf-8')
+        finally:
+            sys.stdout = original
+        assert run['source'] == 'ollama-cli' and '"done": true' in echoed
+        # Erweiterungen: kein Echo, Sammler, Quelle, Zusatzfelder, ohne History
+        collector = {}
+        run = llmtop.run_ollama_request(
+            mock.url, '/api/chat', payload, use_nvidia=False, echo=False, source='bench',
+            extra={'session_id': 's1'}, collector=collector, record_history=False)
+        assert run['source'] == 'bench' and run['session_id'] == 's1'
+        assert collector['text'].endswith('ERGEBNIS: 200') and collector['done_reason'] == 'stop'
+        assert [r['source'] for r in llmtop.load_run_history()] == ['ollama-cli']
+        # Abbruch über cancel_event
+        cancel = threading.Event()
+        cancel.set()
+        try:
+            llmtop.run_ollama_request(mock.url, '/api/chat', payload, use_nvidia=False,
+                                      echo=False, cancel_event=cancel, record_history=False)
+        except llmtop.RunCancelled:
+            pass
+        else:
+            raise AssertionError('RunCancelled erwartet')
+
+
+def test_bench_task_metrics_and_summary():
+    run = {'prompt_tokens': 100, 'output_tokens': 50, 'prompt_eval_duration_s': 0.5,
+           'eval_duration_s': 2.0, 'first_token_duration_s': 0.3, 'load_duration_s': 1.0,
+           'total_duration_s': 3.0,
+           'energy': {'energy_j': 20.0, 'energy_scope': 'component-sum',
+                      'sources': [{'source': 'nvidia-smi', 'scope': 'gpu:1', 'energy_j': 20.0}]}}
+    metrics = llmtop_bench.task_metrics(run, {'vram_peak_mb': 4000}, 3.2)
+    assert metrics['decode_tps'] == 25.0 and metrics['prefill_tps'] == 200.0
+    assert metrics['j_per_1k_out'] == 400.0 and metrics['vram_peak_mb'] == 4000
+    assert metrics['energy_sources'][0]['source'] == 'nvidia-smi'
+    empty = llmtop_bench.task_metrics({}, None, None)
+    assert empty['decode_tps'] is None and empty['j_per_1k_out'] is None and empty['wall_s'] is None
+    overlap = llmtop_bench.task_metrics({'output_tokens': 10, 'eval_duration_s': 1.0,
+                                         'energy': {'energy_j': None}})
+    assert overlap['j_per_1k_out'] is None
+    entries = [{'category': 'a', 'score': 1.0, 'metrics': dict(metrics)},
+               {'category': 'b', 'score': None, 'metrics': dict(empty)}]
+    summary = llmtop_bench.summarize_model(entries)
+    assert summary['quality'] == 100.0 and summary['decode_tps_med'] == 25.0
+    assert summary['tasks_run'] == 2 and summary['tasks_scored'] == 1
+
+
+def test_bench_system_sampler_reports_window_stats():
+    sampler = llmtop_bench.SystemSampler(use_nvidia=False, interval=0.2).start()
+    try:
+        time.sleep(0.8)
+        stats = sampler.mark()
+        assert set(stats) == {'cpu_mean_pct', 'gpu_util_mean_pct', 'gpu_power_mean_w',
+                              'ram_peak_pct', 'vram_peak_mb', 'temp_max_c'}
+        assert stats['cpu_mean_pct'] is not None
+        assert sampler.mark()['cpu_mean_pct'] is None
+    finally:
+        sampler.stop()
 
 
 def run_all():

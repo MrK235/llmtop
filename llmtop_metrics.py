@@ -24,7 +24,7 @@ DEFAULT_RUN_HISTORY_LIMIT = 500
 DEFAULT_RUN_MAX_AGE = 90.0
 DEFAULT_FINAL_RUN_AGE = 10.0
 MAX_COLLECTOR_BODY = 32 * 1024
-ALLOWED_RUN_SOURCES = {"pi", "open-webui", "ollama-cli", "hermes", "legacy"}
+ALLOWED_RUN_SOURCES = {"pi", "open-webui", "ollama-cli", "hermes", "bench", "legacy"}
 HERMES_RUN_KINDS = {"main", "subagent", "auxiliary", "maintenance"}
 HERMES_EXECUTION_SCOPES = {"local", "remote", "unknown"}
 HERMES_PLATFORMS = {"cli", "tui", "gateway", "telegram", "cron", "acp", "webhook", "other"}
@@ -597,7 +597,7 @@ def format_duration(seconds):
 def source_label(source, provider=None):
     """Kurzlabel aus Clientquelle und optionalem Modellprovider."""
     label = {"pi": "Pi", "open-webui": "Open WebUI", "ollama-cli": "Ollama CLI",
-             "hermes": "Hermes", "legacy": "Legacy"}.get(source, source or "?")
+             "hermes": "Hermes", "bench": "Bench", "legacy": "Legacy"}.get(source, source or "?")
     return f"{label}/{provider}" if provider else label
 
 
@@ -1275,14 +1275,44 @@ def final_run(run, response=None, error=None, energy=None):
     return result
 
 
-def run_ollama_request(host, endpoint, payload, use_nvidia=True, rapl_reader=None):
-    """Direkter opt-in Ollama-Client mit optionaler Komponentenenergiemessung."""
+class RunCancelled(Exception):
+    """Ein direkter Ollama-Run wurde über `cancel_event` abgebrochen."""
+
+
+def _collect_stream_item(collector, item):
+    """Sammelt Antworttext, Thinking, Tool-Calls und Abbruchgrund eines Chunks."""
+    message = item.get("message") if isinstance(item.get("message"), dict) else {}
+    for key, source in (("text", message.get("content")), ("thinking", message.get("thinking")),
+                        ("text", item.get("response"))):
+        if isinstance(source, str) and source:
+            collector[key] = collector.get(key, "") + source
+    calls = message.get("tool_calls")
+    if isinstance(calls, list):
+        collector.setdefault("tool_calls", []).extend(c for c in calls if isinstance(c, dict))
+    if item.get("done"):
+        collector["done_reason"] = item.get("done_reason")
+
+
+def run_ollama_request(host, endpoint, payload, use_nvidia=True, rapl_reader=None, *,
+                       echo=True, source="ollama-cli", extra=None, collector=None,
+                       cancel_event=None, timeout=600, max_seconds=None,
+                       record_history=True, on_chunk=None):
+    """Direkter opt-in Ollama-Client mit optionaler Komponentenenergiemessung.
+
+    Die Schlüsselwortparameter erweitern den Client für den Benchmark, ohne das
+    Verhalten von `--chat`/`--generate` zu ändern: `echo` steuert die Ausgabe des
+    Rohstreams, `extra` ergänzt Run-Felder (z. B. `session_id`), `collector`
+    erhält Antworttext, Thinking, Tool-Calls und `done_reason` (nie in der
+    History), `cancel_event` und `max_seconds` begrenzen den Lauf.
+    """
     model = payload.get("model")
     if not isinstance(model, str) or not model:
         raise ValueError("--chat/--generate benötigt ein Modell im JSON-Payload")
-    run = {"schema": 2, "run_id": str(uuid.uuid4()), "source": "ollama-cli",
+    run = {"schema": 2, "run_id": str(uuid.uuid4()), "source": source,
            "status": "running", "model": model, "started_at": _utc_now(),
            "options": payload.get("options") if isinstance(payload.get("options"), dict) else {}}
+    if extra:
+        run.update(extra)
     write_live_run(run)
     payload = dict(payload)
     payload["stream"] = True
@@ -1294,14 +1324,25 @@ def run_ollama_request(host, endpoint, payload, use_nvidia=True, rapl_reader=Non
     energy_monitor = EnergyMonitor(use_nvidia=use_nvidia, rapl_reader=rapl_reader).start()
     try:
         request_started = time.monotonic()
-        with urllib.request.urlopen(request, timeout=600) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             for raw in response:
-                sys.stdout.buffer.write(raw)
-                sys.stdout.buffer.flush()
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RunCancelled("abgebrochen")
+                if max_seconds is not None and time.monotonic() - request_started > max_seconds:
+                    raise TimeoutError(f"Zeitlimit von {max_seconds:g} s überschritten")
+                if echo:
+                    sys.stdout.buffer.write(raw)
+                    sys.stdout.buffer.flush()
                 try:
                     item = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(item, dict):
+                    continue
+                if collector is not None:
+                    _collect_stream_item(collector, item)
+                if on_chunk is not None:
+                    on_chunk(item)
                 if not first_token_seen and _stream_has_first_token(item, endpoint):
                     first_token_seen = True
                     run["first_token_duration_s"] = max(0.0, time.monotonic() - request_started)
@@ -1314,13 +1355,17 @@ def run_ollama_request(host, endpoint, payload, use_nvidia=True, rapl_reader=Non
             raise ValueError("Ollama lieferte kein finales done-Objekt")
         energy = energy_monitor.stop()
         result = final_run(run, final, energy=energy)
-        append_run_history(result)
+        if record_history:
+            append_run_history(result)
         write_live_run(result)
         return result
     except Exception as exc:
         energy = energy_monitor.stop()
         result = final_run(run, error=exc, energy=energy)
-        append_run_history(result)
+        if isinstance(exc, RunCancelled):
+            result["status"] = "cancelled"
+        if record_history:
+            append_run_history(result)
         write_live_run(result)
         raise
 
