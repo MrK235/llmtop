@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.4.0** · Stand 29.11.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.4.1** · Stand 29.11.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -33,7 +33,9 @@ Konfiguration liegt unter `$XDG_STATE_HOME/llmtop/config.json`. Der lokale
 Collector wird bei Bedarf automatisch mit zufälligem Token gestartet und kann
 für ein ausgewähltes LAN-Ziel an eine lokale private Adresse gebunden werden.
 Pi- und Open-WebUI-Adapter bleiben voneinander und von Ollama unabhängig.
-Nicht-interaktive Modi starten kein Onboarding.
+Eine vorhandene `.env` mit `LLMTOP_COLLECTOR_TOKEN` (aktuelles Verzeichnis oder
+`~/.config/llmtop/.env`) wird beim Erststart ohne Rückfrage in `config.json`
+übernommen. Nicht-interaktive Modi starten kein Onboarding.
 
 `llmtop.py` ist der Programmeinstieg einer Python-Standardbibliotheks-Anwendung
 mit curses-TUI und `--once`-Ausgabe. Die Datenerfassung liegt in

@@ -5,7 +5,7 @@
 
 ![llmtop-Beispielansicht](assets/llmtop-screenshot.png)
 
-> **Version 2.4.0** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.4.1** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -271,6 +271,18 @@ lokalen Standardports, veröffentlichten Docker-Ports und – wenn lokal nichts
 gefunden wurde – begrenzt im privaten LAN. Gefundene URLs werden vorausgewählt.
 Für Open WebUI kann der Admin-API-Key verdeckt eingegeben werden; anschließend
 wird der Filter automatisch installiert und aktiviert.
+
+**Vorhandene `.env` wird automatisch übernommen:** Enthält die `.env` im
+aktuellen Verzeichnis (sonst `$XDG_CONFIG_HOME/llmtop/.env`, ersatzweise
+`~/.config/llmtop/.env`) einen `LLMTOP_COLLECTOR_TOKEN`, entfällt das
+interaktive Onboarding. `OLLAMA_HOST`, `OPEN_WEBUI_URL`, `OPEN_WEBUI_API_KEY`,
+`LLMTOP_COLLECTOR_TOKEN`, `LLMTOP_COLLECTOR_URL` und `LLMTOP_COLLECTOR_BIND`
+werden einmalig in die private `config.json` geschrieben. Dadurch läuft das
+installierte `llmtop` in jedem Verzeichnis mit demselben Token wie bisher, und
+bereits installierte Adapter bleiben gültig. Eine abgeschlossene Konfiguration
+wird nie überschrieben; `--reset-setup` löscht sie (liegt noch eine passende `.env` bereit, wird sie
+beim nächsten Start erneut übernommen), `o` in der TUI startet das
+Onboarding bewusst neu.
 
 ```bash
 python3 llmtop.py --setup

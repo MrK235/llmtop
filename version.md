@@ -12,6 +12,10 @@ gebracht.
 
 ## Changelog
 
+### 2.4.1 — 29.11.2026
+
+- Eine vorhandene `.env` (aktuelles Verzeichnis, sonst `~/.config/llmtop/.env`) mit `LLMTOP_COLLECTOR_TOKEN` wird beim Erststart automatisch in die Onboarding-Konfiguration übernommen; das interaktive Onboarding entfällt. Bereits gesetzte Konfigurationswerte bleiben unverändert. Damit läuft das per Debian-Paket installierte `llmtop` ohne `.env` im Arbeitsverzeichnis weiter mit demselben Collector-Token.
+
 ### 2.4.0 — 29.11.2026
 
 - Erstes Release mit Debian-Paket: `packaging/build_deb.sh` baut `llmtop_2.4.0_all.deb` (Architektur `all`, Abhängigkeit `python3 (>= 3.9)`, Installation nach `/usr/lib/llmtop`, Befehl `/usr/bin/llmtop`). Das Paket liegt dem GitHub-Release `v2.4.0` bei.

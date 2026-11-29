@@ -637,6 +637,64 @@ def test_open_webui_adapter_auto_install():
         llmtop_adapters.install_open_webui_adapter = original_install
 
 
+def test_dotenv_is_adopted_into_onboarding_config():
+    saved_env = {k: os.environ.get(k) for k in
+                 ("XDG_STATE_HOME", "XDG_CONFIG_HOME", "LLMTOP_HISTORY_FILE")}
+    saved_cwd = os.getcwd()
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory, "state")
+            config_home = Path(directory, "config")
+            workdir = Path(directory, "work")
+            workdir.mkdir()
+            os.environ["XDG_STATE_HOME"] = str(state)
+            os.environ["XDG_CONFIG_HOME"] = str(config_home)
+            os.environ.pop("LLMTOP_HISTORY_FILE", None)
+            os.chdir(workdir)
+            # Ohne .env passiert nichts.
+            assert llmtop.adopt_dotenv() is False
+            # Eine .env ohne Collector-Token wird nicht übernommen.
+            Path(".env").write_text("OPEN_WEBUI_URL=http://webui:3000\n")
+            assert llmtop.adopt_dotenv() is False
+            Path(".env").write_text(
+                "LLMTOP_COLLECTOR_TOKEN=secret-token\n"
+                "LLMTOP_COLLECTOR_URL='http://127.0.0.1:11435'\n"
+                "OPEN_WEBUI_URL=http://webui:3000\n"
+                "OPEN_WEBUI_API_KEY=key\n")
+            assert llmtop.onboarding_needed() is False
+            config = llmtop.load_onboarding_config()
+            assert config["collector_token"] == "secret-token"
+            assert config["collector_url"] == "http://127.0.0.1:11435"
+            assert config["open_webui_url"] == "http://webui:3000"
+            assert config["open_webui_api_key"] == "key"
+            assert config["completed_at"]
+            assert (os.stat(llmtop.onboarding_config_path()).st_mode & 0o777) == 0o600
+            # Ab jetzt reicht die Konfiguration, auch ohne .env im Arbeitsverzeichnis.
+            Path(".env").unlink()
+            assert llmtop.collector_config()[0] == "secret-token"
+            # Eine abgeschlossene Konfiguration wird nie überschrieben.
+            Path(".env").write_text("LLMTOP_COLLECTOR_TOKEN=other\n")
+            assert llmtop.adopt_dotenv() is False
+            assert llmtop.load_onboarding_config()["collector_token"] == "secret-token"
+            # Zweiter Ort: ~/.config/llmtop/.env.
+            llmtop.reset_onboarding_config()
+            Path(".env").unlink()
+            (config_home / "llmtop").mkdir(parents=True)
+            (config_home / "llmtop" / ".env").write_text(
+                "LLMTOP_COLLECTOR_TOKEN=from-config\nOLLAMA_HOST=http://ollama:11434\n")
+            assert llmtop.adopt_dotenv() is True
+            config = llmtop.load_onboarding_config()
+            assert config["collector_token"] == "from-config"
+            assert config["ollama_url"] == "http://ollama:11434"
+    finally:
+        os.chdir(saved_cwd)
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def test_tui_draws_loaded_model():
     class Screen:
         def __init__(self):

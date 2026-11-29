@@ -67,8 +67,9 @@ def run_history_path():
         "LLMTOP_RUN_HISTORY_FILE", os.path.join(os.path.dirname(history_path()), "runs.jsonl")))
 
 
-def load_dotenv(path=".env"):
-    """Liest einfache KEY=VALUE-Einträge, ohne bestehende Umgebung zu überschreiben."""
+def read_dotenv(path=".env"):
+    """Liest einfache KEY=VALUE-Einträge einer .env-Datei als Dict."""
+    values = {}
     try:
         with open(path, encoding="utf-8") as fh:
             for raw in fh:
@@ -79,10 +80,18 @@ def load_dotenv(path=".env"):
                 key, value = key.strip(), value.strip()
                 if value[:1] == value[-1:] and value[:1] in ("'", '"'):
                     value = value[1:-1]
-                if key and key not in os.environ:
-                    os.environ[key] = value
-    except FileNotFoundError:
+                if key:
+                    values[key] = value
+    except (OSError, UnicodeError):
         pass
+    return values
+
+
+def load_dotenv(path=".env"):
+    """Liest einfache KEY=VALUE-Einträge, ohne bestehende Umgebung zu überschreiben."""
+    for key, value in read_dotenv(path).items():
+        if key not in os.environ:
+            os.environ[key] = value
 
 
 def onboarding_config_path():
@@ -120,9 +129,58 @@ def write_onboarding_config(config):
         raise
 
 
-def onboarding_needed():
+# Zuordnung von .env-Schlüsseln zu Feldern der Onboarding-Konfiguration.
+DOTENV_ONBOARDING_FIELDS = (
+    ("OLLAMA_HOST", "ollama_url"),
+    ("OPEN_WEBUI_URL", "open_webui_url"),
+    ("OPEN_WEBUI_API_KEY", "open_webui_api_key"),
+    ("LLMTOP_COLLECTOR_TOKEN", "collector_token"),
+    ("LLMTOP_COLLECTOR_URL", "collector_url"),
+    ("LLMTOP_COLLECTOR_BIND", "collector_bind"),
+)
+
+
+def dotenv_candidates():
+    """Orte, an denen eine vorhandene .env automatisch übernommen wird."""
+    config_home = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+    return [".env", os.path.join(config_home, "llmtop", ".env")]
+
+
+def adopt_dotenv():
+    """Übernimmt eine vorhandene .env beim Erststart in die Onboarding-Konfiguration.
+
+    Voraussetzung ist ein `LLMTOP_COLLECTOR_TOKEN`; bereits gesetzte Felder der
+    Konfiguration bleiben unverändert. Danach arbeitet llmtop in jedem
+    Verzeichnis mit denselben Werten (und demselben Collector-Token).
+    """
     config = load_onboarding_config()
     if config.get("completed_at"):
+        return False
+    for path in dotenv_candidates():
+        values = read_dotenv(path)
+        if values.get("LLMTOP_COLLECTOR_TOKEN"):
+            break
+    else:
+        return False
+    for env_key, field in DOTENV_ONBOARDING_FIELDS:
+        if values.get(env_key) and field not in config:
+            config[field] = values[env_key]
+    config["completed_at"] = _utc_now()
+    try:
+        write_onboarding_config(config)
+    except OSError:
+        log.warning("Onboarding-Konfiguration aus .env konnte nicht gespeichert werden", exc_info=True)
+        return False
+    log.debug("Onboarding aus %s übernommen", path)
+    return True
+
+
+def onboarding_needed():
+    """Prüft, ob das Onboarding laufen muss; übernimmt vorher eine vorhandene .env."""
+    config = load_onboarding_config()
+    if config.get("completed_at"):
+        return False
+    if adopt_dotenv():
         return False
     load_dotenv()
     return not all(os.environ.get(key) for key in (
