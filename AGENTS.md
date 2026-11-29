@@ -43,7 +43,7 @@
 6. `python3 test_llmtop.py` → alle Tests bestanden (Exit 0); kein pytest nötig. Tests, die durch eine Änderung veralten, im selben Schritt anpassen.
 
 ### Dokumentation
-- Bei jeder funktionalen Änderung: `VERSION` (in `llmtop.py`), `README.md`, `status.md` und `version.md` synchronisieren.
+- Bei jeder funktionalen Änderung: `VERSION` (in `llmtop.py`), `README.md`, `status.md` und `version.md` synchronisieren. Den Änderungsverlauf nur in `version.md` führen; `status.md` nur anpassen, wenn sich aktueller Stand oder bekannte Grenzen ändern.
 - Neue Sensoren in `README.md → Angezeigte Werte` dokumentieren.
 - Bekannte Grenzen in `status.md` dokumentieren, nicht Code als Workaround verbergen.
 

@@ -12,17 +12,21 @@ gebracht.
 
 ## Changelog
 
+### 2.3.97 — 29.11.2026
+
+- `status.md` enthält nur noch den aktuellen Stand und die bekannten Grenzen; die rund 180 Abschnitte „Neu in/Korrektur in“ und das Prüfprotokoll vom 31.10.2026 sind entfernt. Die ausführlichen Einzeltexte stehen in der Git-Historie von `status.md` (zuletzt vollständig in Commit `46268c8`, Version 2.3.96).
+
 ### 2.3.96 — 29.11.2026
 
 - Die Tok/s-Anzeige einer History-Gruppe verwendet die Dauer des repräsentativen Runs statt der summierten Gruppendauer. Zuvor wurde die Rate bei Runs ohne eigene Generierungsdauer um ein Vielfaches zu niedrig angezeigt.
 
 ### 2.3.95 — 29.11.2026
 
-- Adapter-Installation, Diensterkennung und Onboarding wurden aus `llmtop_metrics.py` in das neue Modul `llmtop_adapters.py` ausgelagert. Verhalten, CLI-Optionen und Dateiformate bleiben unverändert.
+- Adapter-Installation, Diensterkennung und Onboarding wurden aus `llmtop_metrics.py` in das neue Modul `llmtop_adapters.py` ausgelagert. Verhalten, CLI-Optionen und Dateiformate bleiben unverändert. `llmtop_adapters` importiert `llmtop_metrics`, nicht umgekehrt.
 
 ### 2.3.94 — 29.11.2026
 
-- Die Ollama-Abfrage läuft in einem eigenen Thread. Ein langsamer oder nicht erreichbarer Ollama-Server verzögert CPU-, RAM-, GPU- und History-Aktualisierung nicht mehr.
+- Die Ollama-Abfrage läuft in einem eigenen Thread. Ein langsamer oder nicht erreichbarer Ollama-Server verzögert CPU-, RAM-, GPU- und History-Aktualisierung nicht mehr. Gemessen mit einem auf 1,8 s verzögerten Ollama: erster History-Snapshot nach etwa 1,1 s statt 3,8 s.
 
 ### 2.3.93 — 08.11.2026
 
