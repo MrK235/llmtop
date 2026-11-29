@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.3.93** · Stand 08.11.2026 · Status: Dienstestatuspunkte für Ollama, WebUI, Pi und Hermes in der Kopfzeile.
+**Version 2.3.94** · Stand 29.11.2026 · Status: Ollama-Abfrage in eigenem Thread, Sensoren bleiben bei langsamem Ollama aktuell.
 
 ## Aktueller Stand
 
@@ -70,6 +70,11 @@ Ollama-Tokenmetriken verfügbar; sie werden erst aus dem finalen `done`-Objekt
 gespeichert. Für dieses Layout gilt eine Mindestgröße von
 40×18. Bei dieser Größe verwendet die TUI eine kompakte, überlappungsfreie
 Darstellung mit System- und GPU-Kernwerten, Modellanzahl, Ollama-Status und History-Status.
+
+## Neu in 2.3.94
+
+- `collect_ollama` läuft im Thread `llmtop-ollama`, die übrigen Sensoren im Sampler-Thread. Beide nutzen dasselbe Intervall und werden gemeinsam durch `r`, `+`/`-` und `x` aufgeweckt. Der erste History-Snapshot wartet höchstens 0,5 s auf die erste Ollama-Antwort.
+- Gemessen mit einem künstlich auf 1,8 s verzögerten Ollama: erster History-Snapshot nach etwa 1,1 s statt 3,8 s.
 
 ## Neu in 2.3.93
 
@@ -972,8 +977,8 @@ Ollama-Endpunkte beziehungsweise vorhandene Dateien.
   die Run-History ist unabhängig davon scrollbar.
 - Power-Limits sind nur verfügbar, wenn die jeweilige Quelle sie meldet.
 - Die TUI zeigt während einer langsamen Quelle den letzten vollständigen
-  Snapshot. Der Hintergrund-Sampler selbst wartet weiterhin auf den jeweiligen
-  HTTP- oder `nvidia-smi`-Timeout; es gibt bewusst noch keine Parallelabfragen.
+  Snapshot. Die Ollama-Abfrage läuft seit 2.3.94 in einem eigenen Thread; der
+  Sensor-Sampler wartet weiterhin auf den jeweiligen `nvidia-smi`-Timeout.
 - Git ist im Projektverzeichnis initialisiert; Entwicklungsbranch ist `master`.
 - Der direkte Client-Modus instrumentiert nur Aufrufe, die über `llmtop` selbst
   erfolgen; fremde Ollama-Clients bleiben ohne Adapter unsichtbar.

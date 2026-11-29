@@ -63,7 +63,7 @@ Die vorhandene Suite läuft mit `python3 test_llmtop.py` (nur Standardbibliothek
 
 ### Bekannte Randfälle — nicht ändern, nur kennen
 - CPU-Balken zeigt beim ersten Frame „Messung".
-- Der Ollama-Aufruf läuft im Sampler-Thread zusammen mit allen Sensoren: Ist Ollama langsam (Timeout bis ca. 4 s), veralten auch CPU-, RAM- und GPU-Werte; die TUI bleibt bedienbar (bekannt).
+- Der Ollama-Aufruf läuft im eigenen Thread `llmtop-ollama`; ein langsames Ollama verzögert nur den Modellstatus. Ein langsames `nvidia-smi` verzögert weiterhin den Sensor-Sampler (bekannt).
 - Viele geladene Modelle schieben Teile der TUI aus dem Terminalfenster.
 - `--once` ohne funktionierende Ollama-Verbindung zeigt Sensorwerte, aber keinen Modellstatus.
 

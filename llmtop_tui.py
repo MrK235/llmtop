@@ -1227,14 +1227,37 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
     lock = threading.Lock()
     stop = threading.Event()
     refresh = threading.Event()
+    ollama_refresh = threading.Event()
+    ollama_ready = threading.Event()
     last_history_write = None
+
+    def request_refresh():
+        refresh.set()
+        ollama_refresh.set()
+
+    def sample_ollama():
+        # Eigener Thread: ein langsamer Ollama-Server darf CPU-, RAM- und
+        # GPU-Werte nicht verzögern.
+        while not stop.is_set():
+            result = collect_ollama(host)
+            with lock:
+                state["ollama"] = result
+                delay = interval
+            ollama_ready.set()
+            ollama_refresh.wait(max(0.2, delay))
+            ollama_refresh.clear()
 
     def sample():
         nonlocal interval, last_history_write
         while not stop.is_set():
             with lock:
                 history_generation = state["history_generation"]
-            ollama = collect_ollama(host)
+            if last_history_write is None:
+                # Erster Durchlauf: kurz auf die erste Ollama-Antwort warten,
+                # damit der erste History-Snapshot Modelldaten enthält.
+                ollama_ready.wait(0.5)
+            with lock:
+                ollama = state["ollama"]
             runs = load_run_events()
             run_history = load_run_history()
             backfill_context_limits(run_history, ollama.get("models", []))
@@ -1259,7 +1282,7 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                 with lock:
                     history_ok = state["history_ok"]
             with lock:
-                state.update({"ollama": ollama, "runs": runs,
+                state.update({"runs": runs,
                               "gpus": gpus, "gpu_err": gpu_err, "prev_cpu": cur,
                               "cpu": cpu, "ram": ram,
                               "cpu_power_watt": cpu_power.get("watt"),
@@ -1275,7 +1298,9 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
             refresh.clear()
 
     worker = threading.Thread(target=sample, name="llmtop-sampler", daemon=True)
+    ollama_worker = threading.Thread(target=sample_ollama, name="llmtop-ollama", daemon=True)
     worker.start()
+    ollama_worker.start()
 
     def activate_rapl(scr):
         """Authentifiziert sudo sichtbar und startet den begrenzten Helper."""
@@ -1372,7 +1397,7 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                 continue
             if key in (ord("x"), ord("X")):
                 activate_rapl(scr)
-                refresh.set()
+                request_refresh()
                 continue
             if key in (ord("c"), ord("C")):
                 if confirm_clear_history(scr) and clear_run_history():
@@ -1382,7 +1407,7 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                         state["history_cursor"] = None
                         state["history_expanded"].clear()
                         state["history_generation"] += 1
-                    refresh.set()
+                    request_refresh()
                 continue
             with lock:
                 normalize_history_state(state)
@@ -1401,10 +1426,10 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                     state["help"] = not state["help"]
                 elif key in (ord("+"), ord("=")):
                     interval = min(60.0, interval * 2)
-                    refresh.set()
+                    request_refresh()
                 elif key == ord("-"):
                     interval = max(0.2, interval / 2)
-                    refresh.set()
+                    request_refresh()
                 elif key in (ord("a"), ord("A")):
                     state["run_focus"] = not state["run_focus"]
                 elif key == 9:
@@ -1490,8 +1515,9 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
         result = curses.wrapper(session)
     finally:
         stop.set()
-        refresh.set()
+        request_refresh()
         worker.join(timeout=0.2)
+        ollama_worker.join(timeout=0.2)
         with lock:
             rapl_reader = state.get("rapl_reader")
         if rapl_reader is not None:

@@ -5,7 +5,7 @@
 
 ![llmtop-Beispielansicht](assets/llmtop-screenshot.png)
 
-> **Version 2.3.93** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.3.94** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -369,7 +369,7 @@ die dauerhafte Run-History bleibt erhalten.
 | `llmtop.py` | CLI, TUI-Start und `--once` |
 | `llmtop_sources.py` | Ollama-, CPU-, RAM- und GPU-Quellen |
 | `llmtop_metrics.py` | Run-Schema, Collector, History und Adapterintegration |
-| `llmtop_tui.py` | curses-Rendering und Sampler |
+| `llmtop_tui.py` | curses-Rendering und Sampler (Sensor- und Ollama-Thread) |
 | `open_webui/llmtop_run_metrics.py` | Open-WebUI-Filter |
 | `pi/llmtop_run_metrics.ts` | Pi-Adapter |
 | `status.md` | aktueller Projektstand und Grenzen |

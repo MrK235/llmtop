@@ -12,6 +12,10 @@ gebracht.
 
 ## Changelog
 
+### 2.3.94 — 29.11.2026
+
+- Die Ollama-Abfrage läuft in einem eigenen Thread. Ein langsamer oder nicht erreichbarer Ollama-Server verzögert CPU-, RAM-, GPU- und History-Aktualisierung nicht mehr.
+
 ### 2.3.93 — 08.11.2026
 
 - Statuspunkte stehen in der Kopfzeile jetzt unterhalb der Ollama-Versionszeile.
