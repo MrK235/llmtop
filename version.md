@@ -17,6 +17,12 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.6 — 30.11.2026
+
+- Weboberfläche, Monitor: Hardware-Metriken getrennt in **Status** (nur Balken und aktuelle Werte; System- und GPU-Abschnitt in einem Panel) und **Verlauf** (nur Liniendiagramme). Balken und Linien werden nicht mehr gemischt; auch die Sensorspalte des laufenden Benchmarks zeigt nur noch Balken.
+- Verlauf: eigene Diagramme für CPU-Last, RAM, GPU-Last, VRAM, CPU-/GPU-Power und neu CPU-/GPU-Temperatur, jeweils mit fester Zeitachse (−2 min bis jetzt, rechts bündig), fester Y-Skala (0–100 % bzw. °C, Power bis zur Grenze gerundet), Rasterlinien und Achsenbeschriftung; Messlücken unterbrechen die Linie. Diagramme ohne Quelle entfallen; bei mehreren GPUs Maximum bzw. Summe (beschriftet). Mobil zweispaltig.
+- Fehlerkorrektur: Die Kategorie-Zähler im Benchmark-Formular erhielten durch eine Klassenkollision fälschlich einen Rahmen; „Letzte Runs“ im Monitor wurde rechts abgeschnitten (TTFT- und Details-Spalte dort entfallen, Gruppendetails bleiben im Bereich Runs).
+
 ### 2.5.5 — 30.11.2026
 
 - Weboberfläche: Die Run-History (Bereich Runs und „Letzte Runs“ im Monitor) gruppiert jetzt wie die TUI – Open WebUI nach Chat-ID, Pi nach Session, Hermes nach Lineage/Session, Benchmark-Runs nach Sitzung. Der Server nutzt dafür `build_history_groups` der TUI, sodass beide Ansichten identisch gruppieren. Gruppenzeilen (`▸`, `Modell ×N`) zeigen die Werte des neuesten Runs sowie Summen für Dauer und Energie; Klick klappt auf, „alle aufklappen“/„alle zuklappen“ schaltet alle Gruppen; „Details“ zeigt Gruppensummen und ein Balkendiagramm der Tokens je Run. Filter und Sortierung wirken auf Gruppen, Kennzahlen weiter auf Einzelruns.

@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.5** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.6** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.5_all.deb
+sudo apt install ./llmtop_2.5.6_all.deb
 llmtop --version
 ```
 
@@ -361,7 +361,7 @@ Grün/Gelb/Rot für Temperatur und Status) in einem hellen und dunklen Modus.
 
 | Bereich | Inhalt |
 |---|---|
-| Monitor (`1`) | CPU, CPU-Power, Temperatur, RAM und jede GPU mit Verlaufslinien der letzten zwei Minuten; geladene Ollama-Modelle mit VRAM-/RAM-Aufteilung und Entladezeit; aktuelle und letzte Runs |
+| Monitor (`1`) | Panel **Status** mit den aktuellen Werten als Balken (CPU, CPU-Power, Temperatur, RAM, jede GPU mit Last, VRAM, Temperatur und Power); getrenntes Panel **Verlauf** mit Liniendiagrammen der letzten zwei Minuten (CPU-Last, RAM, GPU-Last, VRAM, CPU-/GPU-Power, CPU-/GPU-Temperatur; nur vorhandene Quellen, feste Skalen 0–100 % bzw. 0–100 °C, Power bis zur Grenze); geladene Ollama-Modelle mit VRAM-/RAM-Aufteilung und Entladezeit; aktuelle und letzte Runs |
 | Runs (`2`) | sortier- und filterbare Run-History (bis 500 Runs) mit Kennzahlen zu Tokens, Kontext, Tok/s, Prefill, TTFT, Dauer und Energie, gruppiert wie in der TUI; Klick auf einen Run öffnet alle Details |
 | Benchmark (`3`, `b`) | Modell-, Profil-, Kategorie-, Wiederholungs-, Pausen- und Judge-Auswahl mit Laufzeitschätzung; Live-Fortschritt mit Aufgabenprotokoll und Sensoren, Abbrechen; gespeicherte Sitzungen mit sortierbarer Rangliste, Vergleich zur vorherigen Sitzung gleicher Suite, Kategorie-Matrix und Aufgabendetails samt gespeicherter Antwort |
 

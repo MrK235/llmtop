@@ -59,7 +59,7 @@ class LiveSampler:
         self._stop = threading.Event()
         self._threads = []
         self.series = {key: deque(maxlen=SPARK_POINTS) for key in
-                       ("t", "cpu", "ram", "cpu_w", "gpu", "vram", "gpu_w")}
+                       ("t", "cpu", "ram", "cpu_w", "cpu_t", "gpu", "vram", "gpu_w", "gpu_t")}
         self.state = {"sensors": None, "ollama": {"ok": False, "version": None, "models": [],
                                                    "error": "Messung"},
                       "runs": [], "updated": None}
@@ -117,12 +117,14 @@ class LiveSampler:
         vram = [g["vram_pct"] for g in gpus if isinstance(g.get("vram_pct"), (int, float))]
         watts = [g["power_watt"] for g in gpus if isinstance(g.get("power_watt"), (int, float))
                  and g.get("power_scope") != "cpu"]
+        temps = [g["temp_c"] for g in gpus if isinstance(g.get("temp_c"), (int, float))]
         with self._lock:
             self.state.update(sensors=sensors, runs=runs, updated=time.time())
             point = {"t": round(time.time(), 1), "cpu": sensors["cpu"]["pct"],
                      "ram": sensors["ram"]["pct"], "cpu_w": sensors["cpu"]["power_w"],
                      "gpu": max(utils) if utils else None, "vram": max(vram) if vram else None,
-                     "gpu_w": sum(watts) if watts else None}
+                     "gpu_w": sum(watts) if watts else None,
+                     "cpu_t": sensors["cpu"]["temp_c"], "gpu_t": max(temps) if temps else None}
             for key, value in point.items():
                 self.series[key].append(None if value is None else round(float(value), 2))
 
@@ -686,7 +688,20 @@ main{max-width:1440px;margin:0 auto;padding:20px}
   background-image:linear-gradient(90deg,transparent calc(25% - 1px),var(--line) calc(25% - 1px),var(--line) 25%,transparent 25%,transparent calc(50% - 1px),var(--line) calc(50% - 1px),var(--line) 50%,transparent 50%,transparent calc(75% - 1px),var(--line) calc(75% - 1px),var(--line) 75%,transparent 75%)}
 .track .fill{position:absolute;inset:0 auto 0 0;width:0;transition:width .35s ease}
 .meta{color:var(--faint);font-size:12px;font-family:var(--mono);padding:0 0 4px 72px}
-.spark{display:block;width:100%;height:34px}
+.sec+.sec{border-top:1px solid var(--line)}
+.sh{display:flex;gap:10px;align-items:baseline;padding:10px 14px 0;font-size:11.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
+.sh .sub{font-family:var(--mono);font-weight:400;letter-spacing:0;text-transform:none;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sec .pb{padding-top:6px}
+.charts{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
+.chart{padding:12px 14px 10px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);margin:0 -1px -1px 0}
+.chart .ch{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+.chart .ch .t{font-size:12.5px;color:var(--dim)}
+.chart .ch .v{margin-left:auto;font-family:var(--mono);font-size:15px}
+.chart .plot{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px}
+.chart svg{display:block;width:100%;height:64px}
+.chart .ya{display:flex;flex-direction:column;justify-content:space-between;font-family:var(--mono);font-size:10.5px;color:var(--faint);text-align:right;height:64px;line-height:1}
+.chart .xa{display:flex;justify-content:space-between;font-family:var(--mono);font-size:10.5px;color:var(--faint);margin-top:4px;padding-right:30px}
+.chart.na svg{opacity:.4}
 .block+.block{border-top:1px solid var(--line);margin-top:10px;padding-top:10px}
 .bhead{display:flex;gap:8px;align-items:baseline;margin-bottom:4px}
 .bhead b{font-weight:600}
@@ -795,13 +810,13 @@ tr.grp.open td{background:var(--panel2)}
 tr.child td{background:color-mix(in srgb, var(--panel2) 55%, transparent);font-size:12.5px}
 tr.child td:first-child{box-shadow:inset 2px 0 0 color-mix(in srgb, var(--cyan) 45%, transparent);padding-left:30px}
 .caret{display:inline-block;width:14px;color:var(--cyan);font-family:var(--mono)}
-.cnt{font-family:var(--mono);font-size:11.5px;color:var(--cyan);border:1px solid color-mix(in srgb, var(--cyan) 40%, transparent);border-radius:3px;padding:0 4px}
+.gcnt{font-family:var(--mono);font-size:11.5px;color:var(--cyan);border:1px solid color-mix(in srgb, var(--cyan) 40%, transparent);border-radius:3px;padding:0 4px}
 tr .gd{font-size:11.5px;padding:1px 6px;opacity:.75}
 tr:hover .gd{opacity:1}
 .dh{color:var(--cyan);font-size:12px;letter-spacing:.08em;text-transform:uppercase;margin:16px 0 6px}
 .sym{font-family:var(--mono);width:14px;display:inline-block;text-align:center}
 footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);font-size:12px;font-family:var(--mono)}
-@media (max-width:640px){main{padding:12px}.bar{padding:8px 12px;gap:10px}.status{margin-left:0}.meta{padding-left:0}}
+@media (max-width:640px){.charts{grid-template-columns:repeat(2,minmax(0,1fr))}.chart{padding:10px}.chart .xa span:nth-child(2){display:none}main{padding:12px}.bar{padding:8px 12px;gap:10px}.status{margin-left:0}.meta{padding-left:0}}
 </style>
 </head>
 <body>
@@ -829,12 +844,13 @@ footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);f
  <div class="grid g-mon">
   <div class="grid" style="align-content:start">
    <div class="panel">
-    <div class="ph"><h2>System</h2><span class="sub" id="cpu-name"></span></div>
-    <div class="pb" id="sys"></div>
+    <div class="ph"><h2>Status</h2><span class="sub">aktuelle Werte</span></div>
+    <div class="sec"><div class="sh"><span>System</span><span class="sub" id="cpu-name"></span></div><div class="pb" id="sys"></div></div>
+    <div class="sec"><div class="sh"><span>GPU</span><span class="sub" id="gpu-count"></span></div><div class="pb" id="gpus"></div></div>
    </div>
    <div class="panel">
-    <div class="ph"><h2>GPU</h2><span class="sub" id="gpu-count"></span></div>
-    <div class="pb" id="gpus"></div>
+    <div class="ph"><h2>Verlauf</h2><span class="sub">letzte 2 Minuten · 1 s</span></div>
+    <div class="charts" id="charts"></div>
    </div>
   </div>
   <div class="grid" style="align-content:start">
@@ -968,16 +984,45 @@ function meter(label, pct, valText, cls, title) {
     <span class="track">[<span class="in"><span class="fill bg-${cls}" style="width:${w}%"></span></span>]</span>
     <span class="val c-${isNum(pct) ? cls : "dim"}">${esc(valText)}</span></div>`;
 }
-function spark(values, max, cls) {
-  const pts = values.map((v, i) => [i, v]).filter(p => isNum(p[1]));
-  if (pts.length < 2) return `<svg class="spark" viewBox="0 0 120 34" preserveAspectRatio="none"></svg>`;
-  const n = Math.max(values.length - 1, 1), top = max || Math.max(...pts.map(p => p[1]), 1);
-  const xy = pts.map(([i, v]) => [(i / n * 120).toFixed(2), (32 - Math.min(v / top, 1) * 30).toFixed(2)]);
-  const line = xy.map(p => p.join(",")).join(" ");
-  const area = `0,34 ${xy[0][0]},34 ${line} ${xy[xy.length - 1][0]},34`;
-  return `<svg class="spark" viewBox="0 0 120 34" preserveAspectRatio="none" aria-hidden="true">
-    <polygon points="${area}" fill="var(--${cls})" opacity=".12"/>
-    <polyline points="${line}" fill="none" stroke="var(--${cls})" stroke-width="1.3" vector-effect="non-scaling-stroke"/></svg>`;
+// Verlaufsdiagramm: feste Zeitachse (rechts = jetzt), feste Y-Skala, nur Linie.
+const SERIES_LEN = 120;
+function chart(title, values, opts) {
+  const unit = opts.unit, max = opts.max, vals = values || [];
+  const last = [...vals].reverse().find(isNum);
+  const valid = vals.filter(isNum).length;
+  const n = vals.length, off = SERIES_LEN - n;
+  const W = 240, H = 64;
+  const X = i => ((off + i) / (SERIES_LEN - 1) * W).toFixed(1), Y = v => (H - 1 - Math.max(0, Math.min(v / max, 1)) * (H - 2)).toFixed(1);
+  // Lücken (null) unterbrechen die Linie statt sie zu verbinden.
+  const segs = []; let cur = [];
+  vals.forEach((v, i) => { if (isNum(v)) cur.push(X(i) + "," + Y(v)); else if (cur.length) { segs.push(cur); cur = []; } });
+  if (cur.length) segs.push(cur);
+  const grid = [0.25, 0.5, 0.75].map(f => `<line x1="0" x2="${W}" y1="${(H - 1 - f * (H - 2)).toFixed(1)}" y2="${(H - 1 - f * (H - 2)).toFixed(1)}" stroke="var(--line)" stroke-width="1" vector-effect="non-scaling-stroke"${f === 0.5 ? "" : ' stroke-dasharray="2 3"'}/>`).join("");
+  const lines = segs.map(sg => sg.length === 1 ? `<circle cx="${sg[0].split(",")[0]}" cy="${sg[0].split(",")[1]}" r="1.2" fill="var(--cyan)"/>`
+    : `<polyline points="${sg.join(" ")}" fill="none" stroke="var(--cyan)" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`).join("");
+  const fmt = v => unit === "%" ? v.toFixed(0) + " %" : v.toFixed(unit === "°C" ? 0 : 0) + " " + unit;
+  const cls = isNum(last) ? (opts.cls ? opts.cls(last) : "cyan") : "dim";
+  return `<div class="chart${valid ? "" : " na"}"><div class="ch"><span class="t">${esc(title)}</span><span class="v c-${cls}">${isNum(last) ? fmt(last) : "n/a"}</span></div>
+    <div class="plot"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(title)} Verlauf">
+      ${grid}<line x1="0" x2="${W}" y1="${H - 0.5}" y2="${H - 0.5}" stroke="var(--line2)" vector-effect="non-scaling-stroke"/>${lines}</svg>
+      <div class="ya"><span>${max}</span><span>${max / 2}</span><span>0</span></div></div>
+    <div class="xa"><span>−2 min</span><span>−1 min</span><span>jetzt</span></div></div>`;
+}
+const niceMax = v => { const steps = [10, 20, 50, 100, 150, 200, 300, 400, 500, 750, 1000]; return steps.find(s => s >= v) || Math.ceil(v / 500) * 500; };
+function renderCharts(st) {
+  const s = st.sensors, ser = st.series || {};
+  if (!s) { $("#charts").innerHTML = `<div class="empty">Erste Messung läuft …</div>`; return; }
+  const has = k => (ser[k] || []).some(isNum);
+  const gpus = s.gpus || [], multi = gpus.length > 1;
+  const out = [chart("CPU-Last", ser.cpu, {unit: "%", max: 100, cls: utilCls}), chart("RAM", ser.ram, {unit: "%", max: 100, cls: utilCls})];
+  if (has("gpu")) out.push(chart(multi ? "GPU-Last (max)" : "GPU-Last", ser.gpu, {unit: "%", max: 100, cls: utilCls}));
+  if (has("vram")) out.push(chart(multi ? "VRAM (max)" : "VRAM", ser.vram, {unit: "%", max: 100, cls: utilCls}));
+  if (has("cpu_w")) out.push(chart("CPU-Power", ser.cpu_w, {unit: "W", max: niceMax(Math.max(s.cpu.power_limit_w || 0, ...ser.cpu_w.filter(isNum)))}));
+  if (has("gpu_w")) { const lim = gpus.reduce((a, g) => a + (g.power_scope !== "cpu" && g.power_limit > 0 ? g.power_limit : 0), 0);
+    out.push(chart(multi ? "GPU-Power (Summe)" : "GPU-Power", ser.gpu_w, {unit: "W", max: niceMax(Math.max(lim, ...ser.gpu_w.filter(isNum)))})); }
+  if (has("cpu_t")) out.push(chart("CPU-Temperatur", ser.cpu_t, {unit: "°C", max: 100, cls: tempCls}));
+  if (has("gpu_t")) out.push(chart(multi ? "GPU-Temperatur (max)" : "GPU-Temperatur", ser.gpu_t, {unit: "°C", max: 100, cls: tempCls}));
+  $("#charts").innerHTML = out.join("");
 }
 
 /* ---------------- Zustand ---------------- */
@@ -1029,18 +1074,18 @@ function renderHeader(st) {
   $("#foot").textContent = `llmtop ${st.version} · ${st.host} · Sensoren 1 s · Ollama 2 s`;
 }
 function renderSystem(st) {
-  const s = st.sensors, ser = st.series || {};
+  const s = st.sensors;
   if (!s) { $("#sys").innerHTML = `<div class="empty">Erste Messung läuft …</div>`; return; }
   const cpu = s.cpu, ram = s.ram;
   $("#cpu-name").textContent = `${cpu.name || "CPU"} · ${cpu.cores || "?"} Kerne`;
-  let h = `<div class="block">` + meter("CPU", cpu.pct, isNum(cpu.pct) ? cpu.pct.toFixed(1) + "%" : "n/a", utilCls(cpu.pct)) + spark(ser.cpu || [], 100, "cyan");
+  let h = `<div class="block">` + meter("CPU", cpu.pct, isNum(cpu.pct) ? cpu.pct.toFixed(1) + "%" : "n/a", utilCls(cpu.pct));
   let pw = null, ptxt = "n/a";
   if (isNum(cpu.power_w)) { pw = cpu.power_limit_w > 0 ? 100 * cpu.power_w / cpu.power_limit_w : 100 * cpu.power_w / 65; ptxt = cpu.power_w.toFixed(1) + " W"; }
   h += meter("Power", pw, ptxt, utilCls(pw), cpu.power_source);
   h += `<div class="meta">${esc(cpu.power_source || "")}${isNum(cpu.power_limit_w) ? " · Grenze " + cpu.power_limit_w.toFixed(0) + " W" : " · keine Grenze"}</div>`;
   h += `<div class="meter"><span class="lbl">Temp</span><span></span><span class="val c-${tempCls(cpu.temp_c)}">${isNum(cpu.temp_c) ? cpu.temp_c.toFixed(1) + " °C" : "n/a"}</span></div>`;
   if (cpu.temp_source) h += `<div class="meta">${esc(cpu.temp_source)}</div>`;
-  h += `</div><div class="block">` + meter("RAM", ram.pct, isNum(ram.pct) ? ram.pct.toFixed(1) + "%" : "n/a", utilCls(ram.pct)) + spark(ser.ram || [], 100, "cyan");
+  h += `</div><div class="block">` + meter("RAM", ram.pct, isNum(ram.pct) ? ram.pct.toFixed(1) + "%" : "n/a", utilCls(ram.pct));
   if (isNum(ram.total_gib)) h += `<div class="meta">${(ram.total_gib - ram.avail_gib).toFixed(1)} / ${ram.total_gib.toFixed(1)} GiB belegt · ${ram.avail_gib.toFixed(1)} GiB frei</div>`;
   h += `</div>`;
   $("#sys").innerHTML = h;
@@ -1050,7 +1095,6 @@ function renderSystem(st) {
   $("#gpus").innerHTML = gpus.map((g, i) => {
     let b = `<div class="block"><div class="bhead"><span class="c-dim mono">GPU${i}</span><b>${esc(g.name)}</b><span class="src">${esc(g.source || "")}</span></div>`;
     b += meter("Last", g.util, isNum(g.util) ? g.util + "%" : "n/a", utilCls(g.util));
-    if (i === 0) b += spark(ser.gpu || [], 100, "cyan");
     if (isNum(g.mem_total)) b += meter("VRAM", g.vram_pct, isNum(g.vram_pct) ? g.vram_pct.toFixed(1) + "%" : "n/a", utilCls(g.vram_pct)) +
       `<div class="meta">${fx(g.mem_used, 0)} / ${fx(g.mem_total, 0)} MiB</div>`;
     if (isNum(g.temp_c)) b += `<div class="meter"><span class="lbl">Temp</span><span></span><span class="val c-${tempCls(g.temp_c)}">${g.temp_c.toFixed(1)} °C</span></div>`;
@@ -1112,7 +1156,7 @@ function renderLive(st) {
 }
 function renderRecent() {
   const groups = S.groups.slice(0, 8);
-  renderGroupTable("#recent-runs", groups, RECENT_COLS, null);
+  renderGroupTable("#recent-runs", groups, RECENT_COLS, null, false);
   if (!groups.length) $("#recent-runs").innerHTML = `<div class="empty">Noch keine Runs in der History.</div>`;
 }
 function bindRunRows(sel, runs) { $$(sel + " tr.click").forEach(tr => tr.onclick = () => showRun(runs[+tr.dataset.i])); }
@@ -1143,7 +1187,7 @@ const energyCell = r => isNum(r.energy_j) ? (r.energy_j / 3600).toFixed(3) + " W
 const C = {
   time: ["finished_at", "Zeit", 0, (r, k) => `${k === "group" ? `<span class="caret">${S.expanded.has(r._gid) ? "▾" : "▸"}</span>` : ""}<span class="mono c-dim">${esc(when(r.finished_at))}</span>`],
   source: ["source_label", "Quelle", 0, r => esc(r.source_label)],
-  model: ["model", "Modell", 0, (r, k) => `<span class="mono">${esc(k === "group" ? baseModel(r.model) : r.model)}</span>${k === "group" ? ` <span class="cnt">×${r._count}</span>` : ""}`],
+  model: ["model", "Modell", 0, (r, k) => `<span class="mono">${esc(k === "group" ? baseModel(r.model) : r.model)}</span>${k === "group" ? ` <span class="gcnt">×${r._count}</span>` : ""}`],
   status: ["status", "Status", 0, r => `<span class="c-${STATUS_CLS[r.status] || "dim"}">${esc(STATUS[r.status] || r.status)}</span>`],
   total: ["total_tokens", "Tokens", 1, r => tok(r.total_tokens)],
   prompt: ["prompt_tokens", "Prompt", 1, r => tok(r.prompt_tokens)],
@@ -1155,14 +1199,14 @@ const C = {
   dur: ["total_duration_s", "Dauer", 1, r => dur(r.total_duration_s)],
   energy: ["energy_j", "Energie", 1, r => energyCell(r)],
 };
-const RECENT_COLS = [C.time, C.source, C.model, C.status, C.total, C.ctx, C.rate, C.ttft, C.dur];
+const RECENT_COLS = [C.time, C.source, C.model, C.status, C.total, C.ctx, C.rate, C.dur];
 const RCOLS = [C.time, C.source, C.model, C.status, C.prompt, C.output, C.ctx, C.rate, C.prefill, C.ttft, C.dur, C.energy];
 
-function renderGroupTable(sel, groups, cols, sort) {
+function renderGroupTable(sel, groups, cols, sort, details = true) {
   const el = $(sel); if (!el) return;
   const head = cols.map(([k, l, n]) => sort
     ? `<th class="sort${n ? " n" : ""}${k === sort.col ? " active" : ""}" data-k="${k}">${l}${k === sort.col ? (sort.desc ? " ▾" : " ▴") : ""}</th>`
-    : `<th class="${n ? "n" : ""}">${l}</th>`).join("") + `<th></th>`;
+    : `<th class="${n ? "n" : ""}">${l}</th>`).join("") + (details ? `<th></th>` : "");
   const rows = [], refs = [];
   for (const g of groups) {
     const open = S.expanded.has(g.id);
@@ -1170,12 +1214,12 @@ function renderGroupTable(sel, groups, cols, sort) {
       const a = Object.assign({}, g.aggregate, {_gid: g.id, _count: g.count});
       refs.push({g}); rows.push(`<tr class="click grp${open ? " open" : ""}" data-r="${refs.length - 1}" aria-expanded="${open}">` +
         cols.map(([, , n, f]) => `<td class="${n ? "n" : ""}">${f(a, "group")}</td>`).join("") +
-        `<td class="n"><button class="iconbtn gd" title="Gruppendetails">Details</button></td></tr>`);
+        (details ? `<td class="n"><button class="iconbtn gd" title="Gruppendetails">Details</button></td>` : "") + `</tr>`);
       if (!open) continue;
     }
     for (const r of g.runs) {
       refs.push({r}); rows.push(`<tr class="click${g.grouped ? " child" : ""}" data-r="${refs.length - 1}">` +
-        cols.map(([, , n, f]) => `<td class="${n ? "n" : ""}">${f(r, "run")}</td>`).join("") + `<td></td></tr>`);
+        cols.map(([, , n, f]) => `<td class="${n ? "n" : ""}">${f(r, "run")}</td>`).join("") + (details ? `<td></td>` : "") + `</tr>`);
     }
   }
   el.innerHTML = `<table><thead><tr>${head}</tr></thead><tbody>${rows.join("")}</tbody></table>`;
@@ -1455,8 +1499,7 @@ function renderRun(b, st) {
     $("#run-sensors").innerHTML = meter("CPU", s.cpu.pct, fx(s.cpu.pct, 0, "%"), utilCls(s.cpu.pct)) + meter("RAM", s.ram.pct, fx(s.ram.pct, 0, "%"), utilCls(s.ram.pct)) +
       (g ? meter("GPU", g.util, isNum(g.util) ? g.util + "%" : "n/a", utilCls(g.util)) + meter("VRAM", g.vram_pct, fx(g.vram_pct, 0, "%"), utilCls(g.vram_pct)) +
         (isNum(g.power_watt) ? `<div class="meter"><span class="lbl">Power</span><span></span><span class="val">${g.power_watt.toFixed(0)} W</span></div>` : "") +
-        (isNum(g.temp_c) ? `<div class="meter"><span class="lbl">Temp</span><span></span><span class="val c-${tempCls(g.temp_c)}">${g.temp_c.toFixed(0)} °C</span></div>` : "") : "") +
-      spark((st.series || {}).gpu || [], 100, "cyan");
+        (isNum(g.temp_c) ? `<div class="meter"><span class="lbl">Temp</span><span></span><span class="val c-${tempCls(g.temp_c)}">${g.temp_c.toFixed(0)} °C</span></div>` : "") : "");
   }
 }
 async function pollBench() {
@@ -1477,7 +1520,7 @@ async function tick() {
   try { S.status = await api("/api/status"); } catch (e) { $("#st-ollama").innerHTML = `<span class="dot err"></span>llmtop-Server nicht erreichbar`; return; }
   const st = S.status;
   renderHeader(st);
-  if (S.tab === "monitor") { renderSystem(st); renderModels(st); renderLive(st); }
+  if (S.tab === "monitor") { renderSystem(st); renderCharts(st); renderModels(st); renderLive(st); }
   if (S.tab === "bench" || st.bench_running || S.bench.lastRunning) pollBench();
 }
 setInterval(tick, 1000);
