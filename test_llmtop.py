@@ -1885,6 +1885,107 @@ def test_bench_select_key_cycles_judge():
     assert 'Judge a:1b' in screen.text() and screen.oob == []
 
 
+class _SizedScreen:
+    """Minimaler curses-Ersatz mit fester Größe für Layout-Tests."""
+    def __init__(self, height, width):
+        self.height, self.width, self.text = height, width, []
+
+    def getmaxyx(self):
+        return self.height, self.width
+
+    def erase(self):
+        pass
+
+    def addstr(self, _y, _x, text, _attr=0):
+        self.text.append(text)
+
+    def refresh(self):
+        pass
+
+
+def _layout_state(**extra):
+    colors = {name: 0 for name in ("structure", "secondary", "group", "cursor",
+                                    "model_name", "context_label", "status_green", "status_yellow",
+                                    "rate_green", "rate_yellow", "rate_error", "error",
+                                    "offload_good", "offload_mixed", "offload_cpu", "bar_bracket")}
+    state = {"colors": colors, "help": False, "cpu": 1.0, "cpu_temp": None,
+             "cpu_temp_source": None, "ram": (3.0, 16.0, 15.0), "gpus": [], "gpu_err": None,
+             "collector_status": "nicht aktiv", "runs": [], "run_history": [{
+                 "schema": 2, "run_id": "single-run", "source": "ollama-cli", "model": "m",
+                 "status": "completed", "finished_at": "2030-01-01T00:00:00Z",
+                 "prompt_tokens": 2, "output_tokens": 3}],
+             "history_sort": "zeit", "history_desc": True, "history_offset": 0,
+             "ollama": {"ok": True, "version": "t", "error": None, "models": []}}
+    state.update(extra)
+    return state
+
+
+def test_unload_text_handles_long_keep_alive():
+    assert llmtop_tui.unload_text(-1) == "unload jetzt"
+    assert llmtop_tui.unload_text(125) == "unload in 2:05"
+    assert llmtop_tui.unload_text(3 * 3600 + 7 * 60) == "unload in 3:07 h"
+    assert llmtop_tui.unload_text(2 * 86400 + 5 * 3600) == "unload in 2 d 5 h"
+    assert llmtop_tui.unload_text(10 ** 10) == "dauerhaft geladen"
+
+
+def test_history_group_label_has_no_internal_key():
+    state = _layout_state()
+    groups = llmtop_tui.build_history_groups(state["run_history"])
+    label = groups[0]["aggregate"]["_source_label"]
+    assert "group:" not in label and "(" not in label
+    assert label.endswith("Run single-r")
+
+
+def test_compact_layout_draws_help_and_overlay():
+    for height, width in ((18, 40), (20, 60), (25, 100)):
+        screen = _SizedScreen(height, width)
+        llmtop_tui._draw(screen, _layout_state(help=True), "http://localhost:11434", 0.5)
+        assert any(text.startswith("╭ Hilfe") for text in screen.text), (height, width)
+    state = _layout_state()
+    group = llmtop_tui.build_history_groups(state["run_history"])[0]
+    state["history_overlay"] = {"group": group}
+    screen = _SizedScreen(20, 60)
+    llmtop_tui._draw(screen, state, "http://localhost:11434", 0.5)
+    assert any(text.startswith("╭ Session-Metadaten") for text in screen.text)
+
+
+def test_draw_clamps_scroll_offsets_in_state():
+    state = _layout_state()
+    group = llmtop_tui.build_history_groups(state["run_history"])[0]
+    state.update({"history_overlay": {"group": group}, "history_overlay_offset": 999,
+                  "run_offset": 999})
+    llmtop_tui._draw(_SizedScreen(40, 120), state, "http://localhost:11434", 0.5)
+    lines = llmtop_tui.history_overlay_lines({"group": group}, 96)
+    assert state["history_overlay_offset"] <= max(0, len(lines) - 1)
+    assert state["run_offset"] == 0
+
+
+def test_interval_rejects_non_finite_values():
+    for value in ("inf", "nan"):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            try:
+                llmtop_cli.main(["--once", "--interval", value])
+            except SystemExit as exc:
+                assert exc.code == 2
+            else:
+                raise AssertionError(value)
+        assert "--interval" in stderr.getvalue()
+
+
+def test_bench_harness_rejects_forged_results():
+    forged = ("import sys, os, json\n"
+              "nonce = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+              "os.write(1, ('\\n' + nonce + json.dumps({'passed': 99, 'errors': []}) + '\\n').encode())\n"
+              "os._exit(0)\n")
+    result = llmtop_bench.run_python_tests(forged, [["1", "1"], ["2", "2"]])
+    assert result["passed"] <= result["total"] == 2
+    assert result["status"] != "ok"
+    honest = llmtop_bench.run_python_tests("def f(x):\n    return x + 1\n",
+                                           [["f(1)", "2"], ["f(2)", "4"]])
+    assert honest == {"passed": 1, "total": 2, "errors": ["falsch: f(2)"], "status": "ok"}
+
+
 def run_all():
     """Führt alle test_*-Funktionen ohne pytest aus (nur Standardbibliothek)."""
     failed = 0

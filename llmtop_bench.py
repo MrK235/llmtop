@@ -617,8 +617,14 @@ try:
             pass
 except ImportError:
     pass
-nonce, limit = sys.argv[1], int(sys.argv[2])
+limit = int(sys.argv[1])
 tests = json.load(open("tests.json", encoding="utf-8"))
+def _emitter(_nonce=sys.stdin.readline().strip()):
+    def emit(payload):
+        os.write(1, ("\n" + _nonce + json.dumps(payload) + "\n").encode())
+    return emit
+emit = _emitter()
+del _emitter
 namespace = {"__name__": "solution"}
 def norm(v):
     if isinstance(v, (list, tuple)):
@@ -651,7 +657,7 @@ for call, want in tests:
         errors.append(type(exc).__name__ + ": " + call[:60])
         if isinstance(exc, TimeoutError):
             break
-os.write(1, ("\n" + nonce + json.dumps({"passed": passed, "errors": errors[:5]}) + "\n").encode())
+emit({"passed": passed, "errors": errors[:5]})
 '''
 
 
@@ -673,9 +679,16 @@ def run_python_tests(code, tests, timeout=CODE_TIMEOUT):
         try:
             with open(out_path, "wb") as out:
                 proc = subprocess.Popen(
-                    [sys.executable, "-I", "-S", "harness.py", nonce, str(CODE_TEST_TIMEOUT)],
-                    cwd=tmp, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                    [sys.executable, "-I", "-S", "harness.py", str(CODE_TEST_TIMEOUT)],
+                    cwd=tmp, env=env, stdin=subprocess.PIPE, stdout=out,
                     stderr=subprocess.DEVNULL, start_new_session=True)
+                # Die Kennung geht über stdin statt argv, damit Modellcode sie
+                # nicht einfach aus sys.argv lesen und ein Ergebnis fälschen kann.
+                try:
+                    proc.stdin.write((nonce + "\n").encode())
+                    proc.stdin.close()
+                except OSError:
+                    pass
                 try:
                     proc.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
@@ -700,7 +713,11 @@ def run_python_tests(code, tests, timeout=CODE_TIMEOUT):
                 data = json.loads(line[len(nonce):])
             except ValueError:
                 break
-            return {"passed": int(data.get("passed", 0)), "total": total,
+            try:
+                passed = int(data.get("passed", 0))
+            except (TypeError, ValueError):
+                passed = 0
+            return {"passed": max(0, min(total, passed)), "total": total,
                     "errors": list(data.get("errors", [])), "status": "ok"}
     if proc.returncode is not None and proc.returncode < 0:
         # vom Betriebssystem beendet (CPU-/Speicherlimit): Fehlverhalten des Modellcodes

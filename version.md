@@ -12,6 +12,17 @@ gebracht.
 
 ## Changelog
 
+### 2.5.1 — 30.11.2026
+
+- Fehlerkorrektur: `--interval` wird auf 0,2–60 s begrenzt; `inf` und `nan` werden mit Exit 2 abgelehnt (vorher Absturz des Sampler-Threads mit `OverflowError`).
+- Fehlerkorrektur: In der Kompaktansicht (unter 26 Zeilen) erscheinen Hilfe und Detail-Overlay wieder; vorher schalteten `h` und Enter den Zustand unsichtbar um. Passt die Hilfe nicht, entfallen Sensorquellen, danach werden Tastenzeilen gekürzt. Die Kompaktansicht zeigt jetzt auch aktuelle Runs von Ollama CLI und Bench.
+- Fehlerkorrektur: Die beim Zeichnen begrenzten Scrollstände von aktuellen Runs und Detail-Overlay werden in den Zustand übernommen; nach Überscrollen bleiben keine Tastendrücke mehr wirkungslos.
+- Fehlerkorrektur: Die Gruppenkennung im Overlay zeigt bei Einzelruns `Run <id>` statt der internen Darstellung `Run group:('`.
+- Fehlerkorrektur: Die Entladezeit geladener Modelle wird ab einer Stunde als `h:mm h`, ab einem Tag in Tagen und ab einem Jahr (z. B. `keep_alive -1`) als „dauerhaft geladen“ angezeigt statt in ungebremsten Minuten.
+- Fehlerkorrektur: Benchmark-Code-Aufgaben übergeben die Ergebniskennung über stdin statt über `sys.argv`; die gemeldete Zahl bestandener Tests wird auf `0..Testanzahl` begrenzt, sodass die Qualität nicht über 1,0 steigen kann.
+- `--once` kennzeichnet den RAM-Wert als freien Speicher („… GiB frei“), wie in der TUI.
+- Tests: 73 Tests, neu für Intervallgrenzen, Kompaktansicht mit Hilfe und Overlay, Scrollbegrenzung, Gruppenkennung, Entladezeit und gefälschte Benchmark-Ergebnisse.
+
 ### 2.5.0 — 29.11.2026
 
 - Neu: Benchmark für lokale Ollama-Modelle (`--bench`). Neues Modul `llmtop_bench.py` mit versioniertem Aufgabenkatalog (10 Kategorien, Profile `quick` und `full`), deterministischen Prüfern (Zahl, Zuordnung, Reihenfolge, Faktenliste, JSON, Formregeln, Zusammenfassung, E-Mail, Werkzeugaufruf, Code mit begrenzter Ausführung), Runner mit Kaltstart, Entladen, Systemsampler und Energiemessung sowie optionalem Judge-Modell (`--bench-judge`, `--bench-rejudge`), getrennt von der Qualität.

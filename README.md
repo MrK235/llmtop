@@ -5,7 +5,7 @@
 
 ![llmtop-Beispielansicht](assets/llmtop-screenshot.png)
 
-> **Version 2.5.0** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.1** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -56,7 +56,7 @@ nur die Python-Dateien, installiert sie nach `/usr/lib/llmtop` und legt den
 Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.0_all.deb
+sudo apt install ./llmtop_2.5.1_all.deb
 llmtop --version
 ```
 
@@ -70,7 +70,7 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | Option | Funktion |
 |---|---|
 | `--host URL` | Ollama-Adresse; Standard `$OLLAMA_HOST` oder `http://localhost:11434` |
-| `--interval SEKUNDEN` | TUI-Aktualisierung; Standard `0.5`, mindestens `0.2` |
+| `--interval SEKUNDEN` | TUI-Aktualisierung; Standard `0.5`, begrenzt auf `0.2`–`60`; `inf`/`nan` werden abgelehnt |
 | `--once` | einen Snapshot ausgeben und ohne Vollbild beenden; CPU-Messung 1 s |
 | `--no-nvidia` | `nvidia-smi` überspringen und sysfs verwenden |
 | `--chat JSON` | direkten Streaming-Request an `/api/chat` instrumentieren |
@@ -137,7 +137,9 @@ verwende dann `--once`.
 | `c` / `C` | Run-History nach Bestätigung leeren |
 
 Die Mindestgröße beträgt `40×18`. Kleine Terminals verwenden eine kompakte
-Ansicht, damit Bereiche nicht überzeichnet werden.
+Ansicht, damit Bereiche nicht überzeichnet werden. Hilfe (`h`) und Detail-Overlay
+(Enter) sind auch dort verfügbar; passt die Hilfe nicht, entfallen zuerst die
+Sensorquellen.
 
 ## Angezeigte Werte
 
@@ -317,7 +319,9 @@ nach Sitzung.
 
 Code-Aufgaben laufen in einem eigenen Python-Prozess (`-I -S`, leere Umgebung,
 temporäres Verzeichnis, Limits für CPU-Zeit, Speicher und Dateigröße, Zeitlimit).
-Das ist keine vollständige Isolation; `--bench-no-exec` prüft Code nur auf Syntax.
+Die Ergebniskennung erhält der Prüfprozess über stdin, und die gemeldete Zahl
+bestandener Tests wird auf die Testanzahl begrenzt. Das ist keine vollständige
+Isolation; `--bench-no-exec` prüft Code nur auf Syntax.
 
 ## Collector und Adapter
 

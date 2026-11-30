@@ -81,6 +81,19 @@ def _offload_color(colors, gpu_pct):
     return colors["offload_cpu"]
 
 
+def unload_text(secs):
+    """Formatiert die Restzeit bis zum Entladen; sehr lange keep_alive gilt als dauerhaft."""
+    if secs < 0:
+        return "unload jetzt"
+    if secs >= 365 * 24 * 3600:
+        return "dauerhaft geladen"
+    if secs >= 24 * 3600:
+        return f"unload in {secs // 86400} d {secs % 86400 // 3600} h"
+    if secs >= 3600:
+        return f"unload in {secs // 3600}:{secs % 3600 // 60:02d} h"
+    return f"unload in {secs // 60}:{secs % 60:02d}"
+
+
 def _rate_color(colors, rate):
     """Hebt langsame und sehr schnelle Ausgaberaten eindeutig hervor."""
     if rate is None or rate <= 0:
@@ -205,7 +218,9 @@ def aggregate_history_group(group):
     source = run_source_label(aggregate)
     if aggregate.get("source") == "open-webui":
         source = source.replace("Open WebUI", "WebUI", 1)
-    identity = run_identity_label(aggregate)
+    # Die Kennung stammt aus dem repräsentativen Run; die synthetische
+    # Gruppen-run_id darf nie als Python-Tupel in der Anzeige landen.
+    identity = run_identity_label(latest)
     aggregate["_source_label"] = f"{source} · {identity}"
     return aggregate
 
@@ -795,6 +810,89 @@ def _draw(scr, st, host, interval):
             row += 1
         return row
 
+    def draw_overlays():
+        """Zeichnet Detailfenster oder Hilfe über beiden Layouts."""
+        if st.get("history_overlay"):
+            st["history_overlay_offset"] = draw_history_overlay(
+                scr, st["history_overlay"], colors, st.get("history_overlay_offset", 0))
+        if st["help"] and not st.get("history_overlay"):
+            def short_source(value, limit=28):
+                value = str(value or "n/a")
+                return value if len(value) <= limit else value[:limit - 1] + "…"
+
+            gpu_sources = ", ".join(
+                f"GPU{i} {g.get('source') or 'n/a'}" for i, g in enumerate(st["gpus"])) or "keine"
+            power_source = str(st.get("cpu_power_source") or "n/a")
+            power_source = (power_source.replace("RAPL (sudo)", "RAPL sudo")
+                            .replace("package-", "pkg-"))
+            if power_source == "keine CPU-Powerquelle":
+                power_source = "n/a"
+            temp_source = short_source(st.get("cpu_temp_source"), 18)
+            host_source = short_source(host.replace("http://", "").replace("https://", ""), 20)
+            power_status = st.get("rapl_status")
+            if power_status and power_status != "nicht aktiviert":
+                power_source = f"{power_source} · {short_source(power_status, 20)}"
+            bw = min(w - 2, 50)
+            body_width = max(0, bw - 4)
+            key_width = 13
+            source_limit = max(8, body_width - key_width - 3)
+            control_rows = (
+                ("q/Q", "Beenden"),
+                ("h/H", "Hilfe ein/aus"),
+                ("r/R", "Neu laden"),
+                ("o/O", "Onboarding neu starten"),
+                ("x/X", "CPU-Power mit sudo"),
+                ("c/C", "History löschen"),
+                ("+/-", "Intervall ändern"),
+                ("a/A", "Fokus Runs/History"),
+                ("↑/↓", "Cursor bewegen"),
+                ("Bild↑/Bild↓", "Seiten scrollen"),
+                ("Pos1", "Erster Eintrag"),
+                ("Ende", "Letzter Eintrag"),
+                ("←/→", "Gruppe auf/zu"),
+                ("Tab/Shift-Tab", "Sortierspalte"),
+                ("s/S", "Sortierrichtung"),
+            )
+            collector_source = short_source(st.get("collector_status", "nicht aktiv"), source_limit)
+            pi_source = "aktiv" if st.get("pi_adapter_active") else "nicht aktiv"
+            source_rows = (
+                ("CPU Power", power_source),
+                ("CPU Temp", temp_source),
+                ("CPU/RAM", "/proc/stat + meminfo"),
+                ("GPU", short_source(gpu_sources, source_limit)),
+                ("Ollama", host_source),
+                ("WebUI", collector_source),
+                ("Pi Adapter", pi_source),
+                ("Hermes Adapter", "installiert" if hermes_adapter_status() else "nicht installiert"),
+            )
+            box = [("Bedienung", colors["structure"])]
+            box.extend((f"  {key:<{key_width}} {action}", colors["secondary"])
+                       for key, action in control_rows)
+            box.append(("Sensorquellen", colors["structure"]))
+            box.extend((f"  {label:<{key_width}} {short_source(source, source_limit)}",
+                        colors["secondary"]) for label, source in source_rows)
+            # Passt die Hilfe nicht (Kompaktansicht), entfallen zuerst die
+            # Sensorquellen, danach werden die Tastenzeilen gekürzt.
+            if len(box) + 2 > h - 2:
+                box = box[:1 + len(control_rows)]
+            if len(box) + 2 > h - 2:
+                box = box[:max(1, h - 5)] + [("  … Fenster vergrößern", colors["secondary"])]
+            bh = len(box) + 2
+            y0 = max(1, (h - bh) // 2)
+            x0 = max(0, (w - bw) // 2)
+            if bw >= 8 and y0 + bh <= h - 1:
+                inner_width = bw - 2
+                title = " Hilfe "
+                top = "╭" + title + "─" * max(0, inner_width - len(title)) + "╮"
+                bottom = "╰" + "─" * inner_width + "╯"
+                _add(scr, y0, x0, top[:bw], colors["structure"], indent=False)
+                for j, (text, attr) in enumerate(box, 1):
+                    body = text[:max(0, inner_width - 2)].ljust(max(0, inner_width - 2))
+                    _add(scr, y0 + j, x0, "│ " + body + " │", attr, indent=False)
+                    _add(scr, y0 + j, x0, "│", colors["structure"], indent=False)
+                    _add(scr, y0 + j, x0 + bw - 1, "│", colors["structure"], indent=False)
+                _add(scr, y0 + bh - 1, x0, bottom[:bw], colors["structure"], indent=False)
+
     if h < 26:
         oll = st["ollama"]
         draw_header(oll)
@@ -843,7 +941,7 @@ def _draw(scr, st, host, interval):
         _add(scr, row, 0, f"Geladene Modelle: {model_count}", colors["secondary"])
         row += 1
         active_runs = displayed_runs
-        source_order = ("pi", "open-webui", "hermes")
+        source_order = ("pi", "open-webui", "hermes", "ollama-cli", "bench")
         compact_groups = [(source, [item for item in active_runs if item.get("source") == source])
                           for source in source_order]
         compact_groups = [(source, items) for source, items in compact_groups if items]
@@ -865,6 +963,7 @@ def _draw(scr, st, host, interval):
         if row < h - 2:
             draw_history_table(row, h - row - 2)
         draw_footer("q quit   r reload   o setup   x sudo   c clear   ▴▾ return   ↑↓ cursor   h help")
+        draw_overlays()
         scr.refresh()
         return
 
@@ -889,7 +988,7 @@ def _draw(scr, st, host, interval):
             try:
                 dt = datetime.fromisoformat(exp.replace("Z", "+00:00"))
                 secs = int((dt - datetime.now(dt.tzinfo)).total_seconds())
-                unload = "unload jetzt" if secs < 0 else f"unload in {secs // 60}:{secs % 60:02d}"
+                unload = unload_text(secs)
                 attr = colors["error"] if secs < 0 else colors["status_yellow"] if secs < 300 else colors["secondary"]
                 _add(scr, row, max(2, w - len(unload) - 2), unload, attr)
             except (AttributeError, TypeError, ValueError):
@@ -1128,80 +1227,7 @@ def _draw(scr, st, host, interval):
     draw_history_table(row, h - row - 2, columns)
 
     draw_footer("q quit   r reload   o setup   x sudo   c clear   ▴▾ return   ↑↓ cursor   h help")
-    if st.get("history_overlay"):
-        draw_history_overlay(scr, st["history_overlay"], colors,
-                             st.get("history_overlay_offset", 0))
-    if st["help"] and not st.get("history_overlay"):
-        def short_source(value, limit=28):
-            value = str(value or "n/a")
-            return value if len(value) <= limit else value[:limit - 1] + "…"
-
-        gpu_sources = ", ".join(
-            f"GPU{i} {g.get('source') or 'n/a'}" for i, g in enumerate(st["gpus"])) or "keine"
-        power_source = str(st.get("cpu_power_source") or "n/a")
-        power_source = (power_source.replace("RAPL (sudo)", "RAPL sudo")
-                        .replace("package-", "pkg-"))
-        if power_source == "keine CPU-Powerquelle":
-            power_source = "n/a"
-        temp_source = short_source(st.get("cpu_temp_source"), 18)
-        host_source = short_source(host.replace("http://", "").replace("https://", ""), 20)
-        power_status = st.get("rapl_status")
-        if power_status and power_status != "nicht aktiviert":
-            power_source = f"{power_source} · {short_source(power_status, 20)}"
-        bw = min(w - 2, 50)
-        body_width = max(0, bw - 4)
-        key_width = 13
-        source_limit = max(8, body_width - key_width - 3)
-        control_rows = (
-            ("q/Q", "Beenden"),
-            ("h/H", "Hilfe ein/aus"),
-            ("r/R", "Neu laden"),
-            ("o/O", "Onboarding neu starten"),
-            ("x/X", "CPU-Power mit sudo"),
-            ("c/C", "History löschen"),
-            ("+/-", "Intervall ändern"),
-            ("a/A", "Fokus Runs/History"),
-            ("↑/↓", "Cursor bewegen"),
-            ("Bild↑/Bild↓", "Seiten scrollen"),
-            ("Pos1", "Erster Eintrag"),
-            ("Ende", "Letzter Eintrag"),
-            ("←/→", "Gruppe auf/zu"),
-            ("Tab/Shift-Tab", "Sortierspalte"),
-            ("s/S", "Sortierrichtung"),
-        )
-        collector_source = short_source(st.get("collector_status", "nicht aktiv"), source_limit)
-        pi_source = "aktiv" if st.get("pi_adapter_active") else "nicht aktiv"
-        source_rows = (
-            ("CPU Power", power_source),
-            ("CPU Temp", temp_source),
-            ("CPU/RAM", "/proc/stat + meminfo"),
-            ("GPU", short_source(gpu_sources, source_limit)),
-            ("Ollama", host_source),
-            ("WebUI", collector_source),
-            ("Pi Adapter", pi_source),
-            ("Hermes Adapter", "installiert" if hermes_adapter_status() else "nicht installiert"),
-        )
-        box = [("Bedienung", colors["structure"])]
-        box.extend((f"  {key:<{key_width}} {action}", colors["secondary"])
-                   for key, action in control_rows)
-        box.append(("Sensorquellen", colors["structure"]))
-        box.extend((f"  {label:<{key_width}} {short_source(source, source_limit)}",
-                    colors["secondary"]) for label, source in source_rows)
-        bh = len(box) + 2
-        y0 = max(1, (h - bh) // 2)
-        x0 = max(0, (w - bw) // 2)
-        if bw >= 8 and y0 + bh <= h - 1:
-            inner_width = bw - 2
-            title = " Hilfe "
-            top = "╭" + title + "─" * max(0, inner_width - len(title)) + "╮"
-            bottom = "╰" + "─" * inner_width + "╯"
-            _add(scr, y0, x0, top[:bw], colors["structure"], indent=False)
-            for j, (text, attr) in enumerate(box, 1):
-                body = text[:max(0, inner_width - 2)].ljust(max(0, inner_width - 2))
-                _add(scr, y0 + j, x0, "│ " + body + " │", attr, indent=False)
-                _add(scr, y0 + j, x0, "│", colors["structure"], indent=False)
-                _add(scr, y0 + j, x0 + bw - 1, "│", colors["structure"], indent=False)
-            _add(scr, y0 + bh - 1, x0, bottom[:bw], colors["structure"], indent=False)
+    draw_overlays()
     scr.refresh()
 
 
@@ -1389,6 +1415,10 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                 state["history_offset"] = view.get("history_offset", 0)
                 state["history_cursor"] = view.get("history_cursor")
                 state["history_expanded"] = view.get("history_expanded", set())
+                # Beim Zeichnen begrenzte Scrollstände zurückschreiben, damit
+                # nach Überscrollen keine Tastendrücke wirkungslos bleiben.
+                state["run_offset"] = view.get("run_offset", 0)
+                state["history_overlay_offset"] = view.get("history_overlay_offset", 0)
             scr.timeout(250)
             key = scr.getch()
             if key == -1:

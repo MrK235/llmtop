@@ -3,13 +3,14 @@
 import argparse
 import json
 import logging
+import math
 from logging.handlers import RotatingFileHandler
 import os
 import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.5.0"  # Single Source of Truth; History in version.md
+VERSION = "2.5.1"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -108,7 +109,7 @@ def snapshot_lines(host, use_nvidia, cpu_measure=1.0):
     ram_data = get_ram_pct()
     if ram_data and ram_data[0] is not None:
         ram_pct, ram_total_gib, ram_avail_gib = ram_data
-        lines.append(f"RAM  {bar(ram_pct, 24)} {ram_pct:.1f}%  {ram_avail_gib:.1f} GiB / {ram_total_gib:.1f} GiB")
+        lines.append(f"RAM  {bar(ram_pct, 24)} {ram_pct:.1f}%  {ram_avail_gib:.1f} / {ram_total_gib:.1f} GiB frei")
     if gerr:
         lines.append(f"GPU {gerr}")
     for i, g in enumerate(gpus):
@@ -168,7 +169,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="llmtop", description="LLM Terminal Monitor für Ollama")
     ap.add_argument("--version", action="version", version=f"llmtop {VERSION}")
     ap.add_argument("--host", default=None)
-    ap.add_argument("--interval", type=float, default=0.5, help="Refresh-Sekunden (TUI)")
+    ap.add_argument("--interval", type=float, default=0.5, help="Refresh-Sekunden (TUI, 0.2-60)")
     request_group = ap.add_mutually_exclusive_group()
     request_group.add_argument("--chat", metavar="JSON", help="direkter /api/chat-Request mit Run-Metriken")
     request_group.add_argument("--generate", metavar="JSON", help="direkter /api/generate-Request mit Run-Metriken")
@@ -212,6 +213,8 @@ def main(argv=None):
                  "--bench-no-exec und --bench-cooldown sind nur mit --bench möglich")
     if args.bench_repeat is not None and not 1 <= args.bench_repeat <= 10:
         ap.error("--bench-repeat muss zwischen 1 und 10 liegen")
+    if not math.isfinite(args.interval):
+        ap.error("--interval muss eine endliche Zahl sein")
     if args.bench_cooldown is not None and not 0 <= args.bench_cooldown <= 3600:
         ap.error("--bench-cooldown muss zwischen 0 und 3600 Sekunden liegen")
     is_tui = not (args.install_open_webui_adapter or args.install_hermes_adapter or args.collector or args.emit
@@ -364,7 +367,7 @@ def main(argv=None):
         local_collector = ensure_local_collector()
         pi_adapter_active = ensure_pi_adapter()
         Thread(target=ensure_open_webui_adapter, name="llmtop-open-webui", daemon=True).start()
-        result = _run_tui(host, max(0.2, args.interval), not args.no_nvidia, VERSION,
+        result = _run_tui(host, min(60.0, max(0.2, args.interval)), not args.no_nvidia, VERSION,
                           PIXEL_ICON, pi_adapter_active, collector=local_collector)
         if result != "onboarding":
             return result

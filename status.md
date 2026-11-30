@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.0** · Stand 29.11.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.1** · Stand 30.11.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -96,7 +96,8 @@ Darstellung mit System- und GPU-Kernwerten, Modellanzahl, Ollama-Status und Hist
   aufbrauchen und erhalten 0 Punkte (Hinweis „Tokenlimit erreicht“). Der Judge
   ist selbst ein Modell, fließt nicht in die Qualität ein und kann irren.
   Die Code-Sandbox (`-I -S`, Ressourcenlimits) isoliert weder Netzwerk noch
-  Dateisystem; `--bench-no-exec` schaltet die Ausführung ab. Die Energiemessung
+  Dateisystem; gezielt manipulierender Modellcode kann sein Testergebnis im selben
+  Prozess weiterhin beeinflussen (höchstens bis zur vollen Punktzahl der Aufgabe); `--bench-no-exec` schaltet die Ausführung ab. Die Energiemessung
   startet je Anfrage einen eigenen Sampler und ist bei sehr kurzen Antworten
   ungenau; Wiederholungen mit `--bench-repeat` mitteln das. Jede Aufgabe belegt
   einen der 500 Plätze der Run-History.
