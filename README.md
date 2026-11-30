@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.3** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.4** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -61,7 +61,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.3_all.deb
+sudo apt install ./llmtop_2.5.4_all.deb
 llmtop --version
 ```
 
@@ -186,6 +186,11 @@ verfügbaren Powerwerte weiterhin an.
   bereits die CPU-Power liefert
 - geladene Ollama-Modelle aus `/api/ps` mit Name, Größe, VRAM-Anteil,
   Quantisierung, Kontextlimit, Runner und Ablaufzeit
+- in Pi verwendete Cloud-Modelle (z. B. Claude über `anthropic`, ChatGPT über
+  `openai`/`openai-codex`) als einzeilige Karte unter den Ollama-Modellen mit
+  Familie, Provider, Kontextlimit und Zustand `Pi · aktiv` beziehungsweise
+  `Pi · bereit`; `--once` zeigt sie als `Pi-Cloud-Modell …`, die Kompaktansicht
+  als `Geladene Modelle: N + K Pi-Cloud`
 
 Die Modellkarte zeigt die Aufteilung von VRAM und CPU/RAM (`… MiB VRAM · … MiB RAM`).
 Die Ablaufzeit erscheint als `m:ss`, ab einer Stunde als `h:mm h`, ab einem Tag in
@@ -473,6 +478,10 @@ Nach einem Update:
 Der Adapter überträgt nur Quelle, Provider, Session-ID, Modell, UUID,
 Zeitstempel und Nutzungsmetriken. Prompts, Antworten, Tooldaten, Sessionpfade
 und Zugangsdaten bleiben lokal in Pi.
+
+Claude- und ChatGPT-Modelle werden gleich behandelt. Bei Claude zählt der
+Adapter neben normalem Input und Cache-Reads auch neu geschriebene Cache-Blöcke
+(`cacheWrite`) zu Prompt und Kontext, weil Anthropic diese nicht im Input meldet.
 
 ## Konfiguration und Dateien
 
