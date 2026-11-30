@@ -111,6 +111,10 @@ def ensure_pi_adapter():
     token, url = collector_config()
     if not token:
         return False
+    # Nur bei installiertem Pi (~/.pi vorhanden): llmtop legt keine fremden
+    # Konfigurationsverzeichnisse an.
+    if not os.path.isdir(os.path.expanduser("~/.pi")):
+        return False
     target_dir = os.path.expanduser("~/.pi/agent/extensions")
     target = os.path.join(target_dir, PI_ADAPTER_FILENAME)
     state = pi_adapter_state_path()
@@ -122,6 +126,12 @@ def ensure_pi_adapter():
         for path, content in ((target, source),
                               (state, json.dumps({"collector_url": url,
                                                   "collector_token": token}, separators=(",", ":")))):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    if fh.read() == content:
+                        continue
+            except OSError:
+                pass
             directory = os.path.dirname(path)
             fd, temporary = tempfile.mkstemp(prefix=".llmtop-", dir=directory, text=True)
             try:
@@ -305,7 +315,7 @@ def run_onboarding(force=False):
     if not force and not onboarding_needed():
         return config
     print("\nllmtop Erstkonfiguration")
-    print("Suche lokale, Docker- und erreichbare LAN-Instanzen ...")
+    print("Suche lokale, Docker- und erreichbare LAN-Instanzen (kann einige Sekunden dauern) ...", flush=True)
     discovered = discover_services(docker_service_candidates(), include_lan=True)
     ollama_url = _select_onboarding_candidate(
         "Ollama", discovered["ollama"], config.get("ollama_url"))

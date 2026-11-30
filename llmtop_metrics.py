@@ -1,4 +1,5 @@
 """Run-Metriken, JSONL-Historie, Collector und Open-WebUI-Integration."""
+import contextlib
 import hmac
 import json
 import logging
@@ -31,6 +32,47 @@ HERMES_PLATFORMS = {"cli", "tui", "gateway", "telegram", "cron", "acp", "webhook
 HERMES_ACTIVITIES = {"context_compaction", "title_generation", "moa", "vision", "approval", "plugin_side_question", "other"}
 FINAL_RUN_EVENTS = {"completed", "error", "cancelled"}
 RUN_FILE_LOCK = threading.RLock()
+_HELD_FILE_LOCKS = {}
+
+
+@contextlib.contextmanager
+def run_file_lock(target):
+    """Sperrt eine JSONL-Datei threadübergreifend und prozessübergreifend.
+
+    TUI-Collector, `--chat`, `--bench` und ein eigenständiger Collector schreiben
+    dieselben Dateien per Lesen-Ändern-Ersetzen. `fcntl.flock` auf eine
+    Nachbardatei `<ziel>.lock` verhindert verlorene Einträge; die Sperre ist im
+    selben Prozess wiedereintrittsfähig. Ohne `fcntl` oder bei nicht
+    beschreibbarem Verzeichnis bleibt nur die Threadsperre (kein Abbruch).
+    """
+    with RUN_FILE_LOCK:
+        lock_path = os.path.abspath(target) + ".lock"
+        held = _HELD_FILE_LOCKS.get(lock_path)
+        if held:
+            held[1] += 1
+            try:
+                yield
+            finally:
+                held[1] -= 1
+            return
+        fd = None
+        try:
+            import fcntl
+            os.makedirs(os.path.dirname(lock_path) or ".", mode=0o700, exist_ok=True)
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except (ImportError, OSError) as exc:
+            log.debug("Dateisperre nicht verfügbar: %s (%s)", lock_path, exc)
+            if fd is not None:
+                os.close(fd)
+                fd = None
+        _HELD_FILE_LOCKS[lock_path] = [fd, 1]
+        try:
+            yield
+        finally:
+            _HELD_FILE_LOCKS.pop(lock_path, None)
+            if fd is not None:
+                os.close(fd)
 _WEBUI_ENERGY_MONITORS = {}
 _WEBUI_ENERGY_LOCK = threading.RLock()
 
@@ -401,7 +443,7 @@ def write_live_run(run, path=None):
     # Collector-Requests laufen parallel. Lesen, Ändern und Ersetzen muss
     # deshalb eine unteilbare Operation sein, sonst können Abschlüsse verloren
     # gehen und alte Runs in run.jsonl zurückbleiben.
-    with RUN_FILE_LOCK:
+    with run_file_lock(target):
         runs = {}
         for item in read_jsonl(target):
             candidate = item.get("run") if isinstance(item.get("run"), dict) else item
@@ -442,7 +484,7 @@ def load_run_events(path=None, max_age=DEFAULT_RUN_MAX_AGE,
     davon unberührt.
     """
     target = os.path.expanduser(path or run_path())
-    with RUN_FILE_LOCK:
+    with run_file_lock(target):
         runs = {}
         for item in read_jsonl(target):
             candidate = item.get("run") if isinstance(item.get("run"), dict) else item
@@ -510,7 +552,7 @@ def append_run_history(run, path=None, limit=DEFAULT_RUN_HISTORY_LIMIT):
     if not normalized:
         return False
     target = os.path.expanduser(path or run_history_path())
-    with RUN_FILE_LOCK:
+    with run_file_lock(target):
         runs = {(item["source"], item["run_id"]): item
                 for item in load_run_history(target, limit=10 ** 9)}
         runs[(normalized["source"], normalized["run_id"])] = normalized
@@ -521,7 +563,7 @@ def append_run_history(run, path=None, limit=DEFAULT_RUN_HISTORY_LIMIT):
 def clear_run_history(path=None):
     """Leert ausschließlich die persistierte Run-History atomar."""
     target = os.path.expanduser(path or run_history_path())
-    with RUN_FILE_LOCK:
+    with run_file_lock(target):
         return write_jsonl([], target)
 
 
@@ -1091,6 +1133,8 @@ def collector_handler(token):
     class Handler(BaseHTTPRequestHandler):
         server_version = "llmtop-collector"
         sys_version = ""
+        # Begrenzt hängende oder unvollständige Requests (Socket-Timeout je Verbindung).
+        timeout = 10
 
         def log_message(self, _format, *_args):
             return
@@ -1165,15 +1209,20 @@ class CollectorService:
         gateway = open_webui_gateway()
         if self.bind == "127.0.0.1" and gateway and gateway not in addresses:
             addresses.append(gateway)
-        try:
-            for address in addresses:
+        for index, address in enumerate(addresses):
+            try:
                 self.servers.append(ThreadingHTTPServer((address, self.port), collector_handler(self.token)))
                 self.addresses.append(address)
-        except OSError as exc:
-            self.error = "extern/Port belegt" if getattr(exc, "errno", None) == 98 else f"Fehler: {exc}"
-            log.warning("Collector konnte nicht starten: %s", exc)
-            self.stop()
-            return False
+            except OSError as exc:
+                if index:
+                    # Zusatzadressen (Docker-Gateway) sind optional: ihr Fehlen
+                    # darf den bereits gebundenen Loopback-Collector nicht stoppen.
+                    log.warning("Collector-Zusatzadresse %s nicht verfügbar: %s", address, exc)
+                    continue
+                self.error = "extern/Port belegt" if getattr(exc, "errno", None) == 98 else f"Fehler: {exc}"
+                log.warning("Collector konnte nicht starten: %s", exc)
+                self.stop()
+                return False
         for server in self.servers:
             log.debug("Collector lauscht auf %s:%s", server.server_address[0], server.server_address[1])
             threading.Thread(target=server.serve_forever, daemon=True).start()

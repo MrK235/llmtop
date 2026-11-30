@@ -13,6 +13,9 @@ from datetime import datetime, timezone
 VERSION = "?"
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")
 HISTORY_WRITE_INTERVAL = 5.0
+# h help steht vorn, damit die Hilfe auch in schmalen Terminals erreichbar bleibt.
+FOOTER_TEXT = ("q quit   h help   r reload   o setup   x sudo   c clear   "
+               "↵ details   ↑↓ cursor   s ▴▾ sort")
 
 from llmtop_metrics import (
     DEFAULT_RUN_HISTORY_LIMIT, HISTORY_COLUMNS, CollectorService, _parse_time, _token_value,
@@ -79,6 +82,10 @@ def _offload_color(colors, gpu_pct):
     if gpu_pct >= 45:
         return colors["offload_mixed"]
     return colors["offload_cpu"]
+
+
+RUN_STATUS_LABELS = {"running": "aktiv", "completed": "erledigt",
+                     "cancelled": "abgebrochen", "error": "Fehler"}
 
 
 def unload_text(secs):
@@ -298,7 +305,7 @@ def history_overlay_lines(overlay, chart_width=None):
         f"Gruppe       {source}",
         f"Modell       {aggregate.get('model', '?')}",
         f"Läufe        {len(runs)}",
-        f"Status       {aggregate.get('status', 'n/a')}",
+        f"Status       {RUN_STATUS_LABELS.get(aggregate.get('status'), aggregate.get('status', 'n/a'))}",
         f"Art          {aggregate.get('run_kind', 'n/a')}",
         f"Plattform    {aggregate.get('platform', 'n/a')}",
         f"Aktivität    {aggregate.get('activity', 'n/a')}" if aggregate.get('activity') else "Aktivität    n/a",
@@ -350,16 +357,19 @@ def history_overlay_lines(overlay, chart_width=None):
             f"{first_label} → {last_label}", chart_width))
     for index, run in enumerate(runs, 1):
         lines.append((f"Lauf {index} · {run.get('run_id', 'n/a')}", True))
-        for key in sorted(run):
-            if key.startswith("_") or key == "age_seconds":
-                continue
+        keys = [key for key in sorted(run) if not key.startswith("_") and key != "age_seconds"]
+        key_width = max([18] + [len(key) for key in keys])
+        for key in keys:
             value = run[key]
             if (run.get("source") == "hermes" and key in
                     {"session_id", "lineage_id", "parent_session_id", "source_run_id", "run_id"}):
                 value = str(value)[:12]
+            if isinstance(value, float):
+                # Messwerte lesbar runden; ganze Zahlen bleiben unverändert.
+                value = f"{value:.4g}" if abs(value) < 1000 else f"{value:.1f}"
             if isinstance(value, (dict, list)):
                 value = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            lines.append((f"{key:<18} {value}", False))
+            lines.append((f"{key:<{key_width}} {value}", False))
     return lines
 
 
@@ -377,7 +387,8 @@ def draw_history_overlay(scr, overlay, colors, offset=0):
     bh = visible + 2
     x0 = max(0, (w - bw) // 2)
     y0 = max(0, (h - bh) // 2)
-    title = " Session-Metadaten "
+    runs = overlay.get("group", {}).get("runs", [])
+    title = " Session-Metadaten " if len(runs) > 1 else " Run-Details "
     inner = max(0, bw - 2)
     top = "╭" + title + "─" * max(0, inner - len(title)) + "╮"
     bottom = "╰" + "─" * inner + "╯"
@@ -564,7 +575,7 @@ def _draw(scr, st, host, interval):
         hermes_active = hermes_adapter_status()
         services = (
             ("Ollama", ollama["ok"]),
-            ("WebUI", collector_active),
+            ("Collector", collector_active),
             ("Pi", pi_active),
             ("Hermes", hermes_active),
         )
@@ -595,7 +606,6 @@ def _draw(scr, st, host, interval):
                 _add(scr, 2, cursor, "●", colors["status_green"] if active else colors["error"], indent=False)
                 _add(scr, 2, cursor + 2, label[0], colors["secondary"], indent=False)
                 cursor += 3
-            _add(scr, 3, x, f"llmtop {VERSION}", colors["secondary"], indent=False)
 
     def draw_footer(text):
         """Zeichnet Navigation grau; Tasten und Steuersymbole bleiben Cyan."""
@@ -605,10 +615,10 @@ def _draw(scr, st, host, interval):
         def footer_part(value, x):
             _add(scr, h - 1, x, value, colors["secondary"], indent=False)
             for offset, char in enumerate(value):
-                is_key = (char in "qrxoch" and
+                is_key = (char in "qrxochs" and
                           (offset == 0 or value[offset - 1].isspace()) and
                           (offset + 1 == len(value) or value[offset + 1].isspace()))
-                if char in "▴▾↑↓-/+" or is_key:
+                if char in "▴▾↑↓↵-/+" or is_key:
                     _add(scr, h - 1, x + offset, char, colors["structure"], indent=False)
 
         footer_part(text[:max(0, interval_x - 1)], 0)
@@ -834,7 +844,7 @@ def _draw(scr, st, host, interval):
                 power_source = f"{power_source} · {short_source(power_status, 20)}"
             bw = min(w - 2, 50)
             body_width = max(0, bw - 4)
-            key_width = 13
+            key_width = 14  # längste Beschriftung: "Hermes Adapter"
             source_limit = max(8, body_width - key_width - 3)
             control_rows = (
                 ("q/Q", "Beenden"),
@@ -849,19 +859,22 @@ def _draw(scr, st, host, interval):
                 ("Bild↑/Bild↓", "Seiten scrollen"),
                 ("Pos1", "Erster Eintrag"),
                 ("Ende", "Letzter Eintrag"),
-                ("←/→", "Gruppe auf/zu"),
+                ("Enter", "Details anzeigen"),
+                ("Esc", "Details schließen"),
+                ("Leertaste", "Gruppe auf/zu"),
+                ("←/→", "Gruppe zu/auf"),
                 ("Tab/Shift-Tab", "Sortierspalte"),
                 ("s/S", "Sortierrichtung"),
             )
             collector_source = short_source(st.get("collector_status", "nicht aktiv"), source_limit)
-            pi_source = "aktiv" if st.get("pi_adapter_active") else "nicht aktiv"
+            pi_source = "installiert" if st.get("pi_adapter_active") else "nicht installiert"
             source_rows = (
                 ("CPU Power", power_source),
                 ("CPU Temp", temp_source),
                 ("CPU/RAM", "/proc/stat + meminfo"),
                 ("GPU", short_source(gpu_sources, source_limit)),
                 ("Ollama", host_source),
-                ("WebUI", collector_source),
+                ("Collector", collector_source),
                 ("Pi Adapter", pi_source),
                 ("Hermes Adapter", "installiert" if hermes_adapter_status() else "nicht installiert"),
             )
@@ -936,19 +949,21 @@ def _draw(scr, st, host, interval):
         else:
             _add(scr, row, 0, st["gpu_err"] or "Keine GPU-Daten", colors["secondary"])
             row += 1
-        row += 1
+        # Modellanzahl und Run-Status teilen sich ohne Leerzeile davor eine
+        # Zeile, damit im Mindestterminal History-Zeilen sichtbar bleiben.
         model_count = len(oll.get("models", []))
-        _add(scr, row, 0, f"Geladene Modelle: {model_count}", colors["secondary"])
-        row += 1
+        model_text = f"Geladene Modelle: {model_count}"
         active_runs = displayed_runs
         source_order = ("pi", "open-webui", "hermes", "ollama-cli", "bench")
         compact_groups = [(source, [item for item in active_runs if item.get("source") == source])
                           for source in source_order]
         compact_groups = [(source, items) for source, items in compact_groups if items]
         if not compact_groups:
-            _add(scr, row, 0, f"Modelle {model_count}  ·  Keine instrumentierten Runs", colors["secondary"])
+            _add(scr, row, 0, f"{model_text}  ·  Keine instrumentierten Runs", colors["secondary"])
             row += 1
         else:
+            _add(scr, row, 0, model_text, colors["secondary"])
+            row += 1
             # In der Kompaktansicht erhält jede vorhandene Quelle exakt eine
             # Kurzzeile; keine Quelle kann die andere aus dieser Ansicht drängen.
             for source, items in compact_groups[:max(1, h - row - 2)]:
@@ -962,7 +977,7 @@ def _draw(scr, st, host, interval):
                 row += 1
         if row < h - 2:
             draw_history_table(row, h - row - 2)
-        draw_footer("q quit   r reload   o setup   x sudo   c clear   ▴▾ return   ↑↓ cursor   h help")
+        draw_footer(FOOTER_TEXT)
         draw_overlays()
         scr.refresh()
         return
@@ -1019,8 +1034,8 @@ def _draw(scr, st, host, interval):
             # Prozentwert exakt auf der Sensor-Flucht; der CPU/RAM-Anteil
             # bleibt ausschließlich als grauer Balkenanteil und Größenangabe.
             _add(scr, row, x, f"{gpu_pct:.0f} %".rjust(7), gpu_attr)
-            sizes = (f"{vram / (1024 ** 2):.0f} / "
-                     f"{cpu_mem / (1024 ** 2):.0f} MiB")
+            sizes = (f"{vram / (1024 ** 2):.0f} MiB VRAM · "
+                     f"{cpu_mem / (1024 ** 2):.0f} MiB RAM")
             _add(scr, row, x + 8, sizes, colors["secondary"])
         return row + 1
 
@@ -1226,7 +1241,7 @@ def _draw(scr, st, host, interval):
     row += 1
     draw_history_table(row, h - row - 2, columns)
 
-    draw_footer("q quit   r reload   o setup   x sudo   c clear   ▴▾ return   ↑↓ cursor   h help")
+    draw_footer(FOOTER_TEXT)
     draw_overlays()
     scr.refresh()
 

@@ -180,8 +180,15 @@ def discover_services(docker_candidates=(), include_lan=True):
                 for port in (3000, 8080):
                     add("open-webui", f"http://{address}:{port}", "lan")
         probe_all()
-    return {kind: [item for item in items if item.get("reachable")]
-            for kind, items in candidates.items()}
+    result = {}
+    for kind, items in candidates.items():
+        reachable = [item for item in items if item.get("reachable")]
+        loopback = {item["url"] for item in reachable}
+        # localhost ist nur ein Alias: erreichbares 127.0.0.1 wird nicht doppelt angeboten.
+        result[kind] = [item for item in reachable
+                        if "://localhost:" not in item["url"]
+                        or item["url"].replace("://localhost:", "://127.0.0.1:", 1) not in loopback]
+    return result
 
 
 def collect_ollama(host):

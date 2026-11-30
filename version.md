@@ -12,6 +12,22 @@ gebracht.
 
 ## Changelog
 
+### 2.5.2 — 30.11.2026
+
+- Fehlerkorrektur: `run.jsonl`, die Run-History und `bench.jsonl` werden zusätzlich zur Threadsperre prozessübergreifend per `fcntl.flock` auf `<datei>.lock` gesperrt. TUI-Collector, `--chat`, `--bench` und ein eigenständiger Collector verlieren dadurch keine Einträge mehr beim gleichzeitigen Schreiben; ohne `fcntl` oder schreibbares Verzeichnis bleibt die Threadsperre.
+- Fehlerkorrektur: Der Pi-Adapter wird nur noch installiert, wenn `~/.pi` existiert (wie in der README beschrieben), und unveränderte Dateien werden nicht neu geschrieben. Hilfe zeigt „installiert“ statt „aktiv“.
+- Fehlerkorrektur: Scheitert die optionale Docker-Gateway-Adresse, bleibt der Loopback-Collector aktiv. Collector-Verbindungen haben ein Socket-Timeout von 10 s.
+- Kopfzeile: Der Statuspunkt heißt „Collector“ statt „WebUI“; im schmalen Layout entfällt die doppelte Versionszeile.
+- Fußzeile: `h help` steht vorn und bleibt in schmalen Terminals sichtbar; `↵ details` und `s ▴▾ sort` ersetzen „▴▾ return“. Die Hilfe nennt zusätzlich Enter, Esc und Leertaste; die Beschriftungsspalte passt für „Hermes Adapter“.
+- Detail-Overlay: Titel „Run-Details“ für Einzelruns, deutscher Status, gerundete Gleitkommawerte und einheitliche Ausrichtung langer Feldnamen.
+- Modellkarte: `… MiB VRAM · … MiB RAM` statt unbeschriftetem `… / … MiB`.
+- Kompaktansicht: Modellanzahl und Run-Status in einer Zeile; bei 40×18 sind dadurch History-Zeilen sichtbar.
+- Onboarding: `localhost` wird nicht zusätzlich zu erreichbarem `127.0.0.1` angeboten; Hinweis, dass die Suche einige Sekunden dauern kann.
+- Benchmark-Ansicht: „1 Modell“ statt „1 Modelle“, Hinweis „(bewertet sich selbst)“ bei der Judge-Auswahl, volle Kategorienamen und Abstand zwischen Balken und Wert im Ergebnis.
+- `bug-report.md` liegt jetzt unter `plan/2026-11-02_bugreport-pi-live-metriken.md` (AGENTS.md §3).
+- README: `--chat` gibt die Ollama-Antwort als NDJSON aus; Esc/Leertaste schließen das Overlay; Ablaufzeit- und Modellkarten-Format dokumentiert.
+- Tests: 79 Tests, neu für prozessübergreifende Sperre, Pi-Installationsbedingung, Collector-Teilfehler, Loopback-Duplikat, Overlay-Format und History im Mindestterminal.
+
 ### 2.5.1 — 30.11.2026
 
 - Fehlerkorrektur: `--interval` wird auf 0,2–60 s begrenzt; `inf` und `nan` werden mit Exit 2 abgelehnt (vorher Absturz des Sampler-Threads mit `OverflowError`).

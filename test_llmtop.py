@@ -774,7 +774,7 @@ def test_tui_draws_loaded_model():
     assert not any(text == "LLM Terminal Monitor" for text in screen.text)
     interval_text = "-/+ intervall 2.0s"
     assert (interval_text, 120 - len(interval_text) - 1) in screen.positions
-    assert any(text.startswith("q quit   r reload   o setup   x sudo   c clear   ▴▾ return   ↑↓ cursor   h help")
+    assert any(text.startswith(llmtop_tui.FOOTER_TEXT[:60])
                for text in screen.text)
     assert ("▴", colors["structure"]) in screen.calls
     assert ("▾", colors["structure"]) in screen.calls
@@ -785,13 +785,14 @@ def test_tui_draws_loaded_model():
     assert ("●", 18) in screen.calls
     assert ("●", 19) in screen.calls
     assert ("Ollama", 17) in screen.calls
-    assert ("WebUI", 17) in screen.calls
+    assert ("Collector", 17) in screen.calls
+    assert ("↵", colors["structure"]) in screen.calls
     assert any(text.startswith("── System ") and x == 0 for text, x in screen.positions)
     assert any(text.startswith("CPU") and x == 1 for text, x in screen.positions)
     assert any(text == "1B" and x == 17 for text, x in screen.positions)
     assert any("VRAM/RAM" in text for text in screen.text)
     assert ("   50 %", 16) in screen.calls
-    assert ("0 / 0 MiB", 17) in screen.calls
+    assert ("0 MiB VRAM · 0 MiB RAM", 17) in screen.calls
     assert any(text.startswith("Pi · Run current (aktiv 1 · Ergebnis 0)") for text in screen.text)
     assert any(text.startswith("Open WebUI · Run webui (aktiv 1 · Ergebnis 0)") for text in screen.text)
     assert any(text.startswith("Pi        ") for text in screen.text)
@@ -1946,7 +1947,7 @@ def test_compact_layout_draws_help_and_overlay():
     state["history_overlay"] = {"group": group}
     screen = _SizedScreen(20, 60)
     llmtop_tui._draw(screen, state, "http://localhost:11434", 0.5)
-    assert any(text.startswith("╭ Session-Metadaten") for text in screen.text)
+    assert any(text.startswith("╭ Run-Details") for text in screen.text)
 
 
 def test_draw_clamps_scroll_offsets_in_state():
@@ -1984,6 +1985,97 @@ def test_bench_harness_rejects_forged_results():
     honest = llmtop_bench.run_python_tests("def f(x):\n    return x + 1\n",
                                            [["f(1)", "2"], ["f(2)", "4"]])
     assert honest == {"passed": 1, "total": 2, "errors": ["falsch: f(2)"], "status": "ok"}
+
+
+def test_run_history_lock_works_across_processes():
+    import subprocess
+    with tempfile.TemporaryDirectory() as tmp:
+        target = os.path.join(tmp, 'runs.jsonl')
+        script = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import llmtop_metrics as m\n"
+            "for i in range(10):\n"
+            "    m.append_run_history({'schema': 2, 'run_id': f'{sys.argv[3]}-{i}', 'source': 'ollama-cli',"
+            " 'model': 'm', 'status': 'completed', 'finished_at': '2030-01-01T00:00:00Z'}, sys.argv[2])\n")
+        root = os.path.dirname(os.path.abspath(__file__))
+        procs = [subprocess.Popen([sys.executable, '-c', script, root, target, f'p{n}'])
+                 for n in range(6)]
+        assert all(proc.wait(timeout=60) == 0 for proc in procs)
+        assert len(llmtop.load_run_history(target, limit=10 ** 6)) == 60
+
+
+def test_pi_adapter_only_installs_when_pi_exists():
+    original_config = llmtop_adapters.collector_config
+    saved_home = os.environ.get('HOME')
+    try:
+        llmtop_adapters.collector_config = lambda: ('token', 'http://127.0.0.1:11435')
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ['HOME'] = tmp
+            assert llmtop_adapters.ensure_pi_adapter() is False
+            assert not os.path.exists(os.path.join(tmp, '.pi'))
+            os.makedirs(os.path.join(tmp, '.pi'))
+            assert llmtop_adapters.ensure_pi_adapter() is True
+            target = os.path.join(tmp, '.pi', 'agent', 'extensions', 'llmtop_run_metrics.ts')
+            assert os.path.isfile(target)
+            stamp = os.stat(target).st_mtime_ns
+            assert llmtop_adapters.ensure_pi_adapter() is True
+            assert os.stat(target).st_mtime_ns == stamp
+    finally:
+        llmtop_adapters.collector_config = original_config
+        if saved_home is None:
+            os.environ.pop('HOME', None)
+        else:
+            os.environ['HOME'] = saved_home
+
+
+def test_collector_keeps_loopback_when_gateway_bind_fails():
+    import socket
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    original = llmtop.open_webui_gateway
+    llmtop.open_webui_gateway = lambda: '203.0.113.1'
+    service = llmtop.CollectorService('127.0.0.1', port, token='t')
+    try:
+        assert service.start()
+        assert service.addresses == ['127.0.0.1']
+        assert service.status().startswith('aktiv')
+    finally:
+        service.stop()
+        llmtop.open_webui_gateway = original
+
+
+def test_discovery_offers_loopback_only_once():
+    import llmtop_sources
+    original = llmtop_sources._probe_service
+    saved = os.environ.pop('OLLAMA_HOST', None)
+    try:
+        llmtop_sources._probe_service = lambda url, kind, timeout=0.45: kind == 'ollama'
+        found = llmtop_sources.discover_services(include_lan=False)
+        assert [item['url'] for item in found['ollama']] == ['http://127.0.0.1:11434']
+    finally:
+        llmtop_sources._probe_service = original
+        if saved is not None:
+            os.environ['OLLAMA_HOST'] = saved
+
+
+def test_history_overlay_formats_status_and_floats():
+    state = _layout_state()
+    state['run_history'][0].update({'first_token_duration_s': 0.00913381000000868,
+                                    'context_limit_source': 'model'})
+    group = llmtop_tui.build_history_groups(state['run_history'])[0]
+    lines = [text for text, _heading in llmtop_tui.history_overlay_lines({'group': group}, 96)]
+    assert 'Status       erledigt' in lines
+    assert any(line.split() == ['first_token_duration_s', '0.009134'] for line in lines)
+    widths = {len(line) - len(line.split(None, 1)[1]) for line in lines
+              if line.split() and line.split()[0] in ('model', 'first_token_duration_s')}
+    assert len(widths) == 1
+
+
+def test_minimum_terminal_shows_history_rows():
+    screen = _SizedScreen(18, 40)
+    llmtop_tui._draw(screen, _layout_state(), 'http://localhost:11434', 0.5)
+    assert any('erledigt' in text for text in screen.text)
+    assert any(text.startswith('q quit   h help') for text in screen.text)
 
 
 def run_all():

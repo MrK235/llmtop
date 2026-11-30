@@ -5,7 +5,7 @@
 
 ![llmtop-Beispielansicht](assets/llmtop-screenshot.png)
 
-> **Version 2.5.1** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.2** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -16,7 +16,7 @@ werden nicht gespeichert.
 
 - keine pip-Abhängigkeiten und keine Konfigurationsdatei außer der optionalen
   `.env`
-- TUI mit Live-Sensoren, Modellstatus, aktuellen Runs und Run-History; Dienste in der Kopfzeile mit roten/grünen Statuspunkten
+- TUI mit Live-Sensoren, Modellstatus, aktuellen Runs und Run-History; Dienste in der Kopfzeile mit roten/grünen Statuspunkten (Ollama, Collector, Pi-Adapter installiert, Hermes-Adapter installiert)
 - `--once` für Skripte, SSH-Sitzungen und Diagnose ohne curses
 - GPU-Erfassung über `nvidia-smi` und sysfs-Fallbacks
 - token-geschützter lokaler Collector für Pi, Open WebUI und Hermes Agent
@@ -56,7 +56,7 @@ nur die Python-Dateien, installiert sie nach `/usr/lib/llmtop` und legt den
 Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.1_all.deb
+sudo apt install ./llmtop_2.5.2_all.deb
 llmtop --version
 ```
 
@@ -73,7 +73,7 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--interval SEKUNDEN` | TUI-Aktualisierung; Standard `0.5`, begrenzt auf `0.2`–`60`; `inf`/`nan` werden abgelehnt |
 | `--once` | einen Snapshot ausgeben und ohne Vollbild beenden; CPU-Messung 1 s |
 | `--no-nvidia` | `nvidia-smi` überspringen und sysfs verwenden |
-| `--chat JSON` | direkten Streaming-Request an `/api/chat` instrumentieren |
+| `--chat JSON` | direkten Streaming-Request an `/api/chat` instrumentieren; die Ollama-Antwort erscheint unverändert als NDJSON auf stdout |
 | `--generate JSON` | direkten Streaming-Request an `/api/generate` instrumentieren |
 | `--energy-rapl-sudo` | bei `--chat`/`--generate` CPU-RAPL über vorhandenes sudo-Caching lesen |
 | `--bench` | Benchmark für lokale Ollama-Modelle ausführen (siehe [Benchmark](#benchmark-für-lokale-modelle)) |
@@ -128,7 +128,7 @@ verwende dann `--once`.
 | `a` / `A` | Fokus zwischen aktuellen Runs und History wechseln |
 | `Tab` / `Shift-Tab` | History-Sortierspalte wechseln |
 | `s` / `S` | Sortierrichtung wechseln |
-| `Enter` | Metadaten des History-Eintrags als Overlay anzeigen |
+| `Enter` | Metadaten des History-Eintrags als Overlay anzeigen; `Enter`, `Esc` oder `Leertaste` schließen es |
 | `Leertaste` | History-Gruppe auf- oder zuklappen |
 | `←` / `→` | Gruppe zu- oder aufklappen |
 | `↑` / `↓` | Cursor bewegen |
@@ -172,7 +172,9 @@ verfügbaren Powerwerte weiterhin an.
 - geladene Ollama-Modelle aus `/api/ps` mit Name, Größe, VRAM-Anteil,
   Quantisierung, Kontextlimit, Runner und Ablaufzeit
 
-Die Modellkarte zeigt die Aufteilung von VRAM und CPU/RAM. GPU-Auslastungs- und
+Die Modellkarte zeigt die Aufteilung von VRAM und CPU/RAM (`… MiB VRAM · … MiB RAM`).
+Die Ablaufzeit erscheint als `m:ss`, ab einer Stunde als `h:mm h`, ab einem Tag in
+Tagen und bei `keep_alive -1` als „dauerhaft geladen“. GPU-Auslastungs- und
 Temperaturfarben dienen der Orientierung; nicht verfügbare Einzelwerte bleiben
 `n/a`.
 
@@ -487,6 +489,8 @@ geschrieben. Die System-Snapshot-History ist auf 500 Einträge begrenzt; die
 Run-History ebenfalls auf 500 abgeschlossene Runs. Aktive Runs verfallen nach
 90 Sekunden ohne Lebenszeichen, abgeschlossene Live-Einträge nach 10 Sekunden;
 die dauerhafte Run-History bleibt erhalten.
+Neben `run.jsonl`, `runs.jsonl` und `bench.jsonl` liegen leere `*.lock`-Dateien;
+sie sperren gleichzeitige Schreibzugriffe mehrerer llmtop-Prozesse (`fcntl.flock`).
 
 ## Bekannte Grenzen
 

@@ -831,7 +831,7 @@ def save_session(session, path=None, max_sessions=MAX_SESSIONS, max_bytes=MAX_FI
     session = json.loads(json.dumps(session, ensure_ascii=False))  # tiefe Kopie
     if len(json.dumps(session, ensure_ascii=False)) > MAX_SESSION_BYTES:
         _shrink_session(session, 300)
-    with llmtop_metrics.RUN_FILE_LOCK:
+    with llmtop_metrics.run_file_lock(target):
         sessions = [item for item in load_sessions(target) if item["bench_id"] != session["bench_id"]]
         sessions.append(session)
         sessions = sessions[-max(1, int(max_sessions)):]
@@ -2097,7 +2097,10 @@ def draw_select(scr, state, colors):
     row += 1 + len(rows)
     minutes = estimate_seconds(tasks, state["repeat"], len(state["selected"]), state["sessions"]) / 60.0
     settings = (f"Profil {state['profile']} · Wdh. {state['repeat']} · Code {'ja' if state['execute'] else 'nein'}"
-                f" · Judge {state['judge'] or '–'} · {len(state['selected'])} Modelle · ~{max(1, round(minutes))} min")
+                f" · Judge {state['judge'] or '–'}"
+                f"{' (bewertet sich selbst)' if state['judge'] and state['judge'] in state['selected'] else ''}"
+                f" · {len(state['selected'])} {'Modell' if len(state['selected']) == 1 else 'Modelle'}"
+                f" · ~{max(1, round(minutes))} min")
     add(scr, row, 0, settings, colors["structure"])
     if state["message"]:
         add(scr, row + 1, 0, state["message"], colors["error"])
@@ -2235,7 +2238,11 @@ def draw_result(scr, state, colors):
         _section(scr, colors, row, f"Kategorien · {_name(current.get('model'), 30)}", w)
         scores = (current.get("scores") or {}).get("categories") or {}
         names = [c for c in CATEGORIES if c in scores]
-        width = max(4, min(8, (w - 40) // 2))
+        # Volle Kategorienamen, sobald die Spalte breit genug ist; der Wert
+        # steht mit Abstand rechts neben dem Balken.
+        column_w = (w - 4) // 2
+        label_w = 15 if column_w >= 15 + 4 + 6 else 8
+        width = max(3, min(20, column_w - label_w - 6))
         for index, category in enumerate(names):
             column, line = index % 2, index // 2
             if line >= max(0, h - row - 3):
@@ -2243,9 +2250,10 @@ def draw_result(scr, state, colors):
             value = scores[category] * 100
             x = column * ((w - 4) // 2)
             attr = _tui()._util_color(colors, 100 - value)
-            add(scr, row + 1 + line, x, f"{CATEGORIES[category][:9]:<10}", colors["structure"])
-            add(scr, row + 1 + line, x + 10, _tui().bar(value, width), attr)
-            add(scr, row + 1 + line, x + 12 + width, f"{value:.0f}", attr)
+            add(scr, row + 1 + line, x, f"{CATEGORIES[category][:label_w - 1]:<{label_w}}",
+                colors["structure"])
+            add(scr, row + 1 + line, x + label_w, _tui().bar(value, width), attr)
+            add(scr, row + 1 + line, x + label_w + width + 3, f"{value:3.0f}", attr)
     if state["message"]:
         add(scr, h - 2, 0, state["message"], colors["error"])
     footer = ("↑↓ Modell · Tab/s sortieren · Enter Details · v Vergleich · n neu · q Ende"
