@@ -17,6 +17,12 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.3 — 30.11.2026
+
+- Neu: Taste `b` öffnet aus der Haupt-TUI die Benchmark-Ansicht. Dort führt `q` („q zurück“) wieder in die TUI; ein laufender Benchmark wird wie bisher zuerst mit `q` abgebrochen. Der lokale Collector und die Adapter laufen während des Benchmarks weiter, sodass keine Pi-, Open-WebUI- oder Hermes-Ereignisse verloren gehen. Fehler oder `Strg+C` in der Benchmark-Ansicht führen zurück in die TUI.
+- Fußzeile und Hilfe nennen `b bench` beziehungsweise „Benchmark öffnen“.
+- Tests: 82 Tests, neu für den Wechsel TUI → Benchmark → TUI mit demselben Collector, Fußzeile/Hilfe und die Rücksprung-Beschriftung.
+
 ### 2.5.2 — 30.11.2026
 
 - Fehlerkorrektur: `run.jsonl`, die Run-History und `bench.jsonl` werden zusätzlich zur Threadsperre prozessübergreifend per `fcntl.flock` auf `<datei>.lock` gesperrt. TUI-Collector, `--chat`, `--bench` und ein eigenständiger Collector verlieren dadurch keine Einträge mehr beim gleichzeitigen Schreiben; ohne `fcntl` oder schreibbares Verzeichnis bleibt die Threadsperre.

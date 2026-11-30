@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.2** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.3** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -61,7 +61,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.2_all.deb
+sudo apt install ./llmtop_2.5.3_all.deb
 llmtop --version
 ```
 
@@ -137,6 +137,7 @@ aus einer Datei oder mit `-` von stdin.
 | `o` / `O` | Onboarding nach Bestätigung neu starten und die Konfiguration neu laden |
 | `x` / `X` | sichtbare sudo-Abfrage für CPU-RAPL öffnen |
 | `h` / `H` | Hilfe und Sensorquellen ein-/ausblenden |
+| `b` / `B` | Benchmark-Ansicht öffnen; `q` führt von dort zurück in die TUI |
 | `-` | Aktualisierungsintervall halbieren, mindestens `0.2 s` |
 | `+` / `=` | Aktualisierungsintervall verdoppeln, höchstens `60 s` |
 | `a` / `A` | Fokus zwischen aktuellen Runs und History wechseln |
@@ -260,8 +261,10 @@ python3 llmtop.py --bench-list
 python3 llmtop.py --bench-show last
 ```
 
-Mit einem Terminal öffnet `--bench` die eigene Ansicht; mit `--once` oder ohne
-Terminal läuft der Textmodus (Fortschritt auf stderr, Bericht auf stdout).
+Mit einem Terminal öffnet `--bench` die eigene Ansicht; aus der laufenden TUI
+öffnet die Taste `b` dieselbe Ansicht, `q` führt dann zurück (Collector und
+Adapter laufen währenddessen weiter). Mit `--once` oder ohne Terminal läuft der
+Textmodus (Fortschritt auf stderr, Bericht auf stdout).
 Exit-Codes: `0` Erfolg, `1` Fehler (unbekanntes Modell, fehlendes
 `--bench-models`, Ollama nicht erreichbar, kein Modell bewertet), `130` Abbruch
 mit gespeichertem Teilstand; falsche Argumente beendet argparse mit `2`.

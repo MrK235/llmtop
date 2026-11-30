@@ -2078,6 +2078,71 @@ def test_minimum_terminal_shows_history_rows():
     assert any(text.startswith('q quit   h help') for text in screen.text)
 
 
+def test_tui_key_b_opens_bench_and_returns():
+    import llmtop_metrics
+    calls = {'tui': [], 'bench': 0, 'collector': 0}
+    results = iter(['bench', 0])
+
+    class Collector:
+        def stop(self):
+            pass
+
+    def fake_tui(host, interval, use_nvidia, version, icon, pi_active, collector=None):
+        calls['tui'].append(collector)
+        return next(results)
+
+    def fake_collector():
+        calls['collector'] += 1
+        return Collector()
+
+    def fake_bench(host, use_nvidia):
+        calls['bench'] += 1
+        return 0
+
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+    patches = [(llmtop_tui, '_run_tui', fake_tui), (llmtop_cli, 'open_bench_from_tui', fake_bench),
+               (llmtop_adapters, 'ensure_local_collector', fake_collector),
+               (llmtop_adapters, 'ensure_pi_adapter', lambda: False),
+               (llmtop_adapters, 'ensure_open_webui_adapter', lambda: None),
+               (llmtop_metrics, 'onboarding_needed', lambda: False),
+               (llmtop_metrics, 'load_onboarding_config', lambda: {})]
+    saved = [(module, name, getattr(module, name)) for module, name, _value in patches]
+    saved_stdout = sys.stdout
+    try:
+        for module, name, value in patches:
+            setattr(module, name, value)
+        sys.stdout = Tty()
+        assert llmtop_cli.main(['--host', 'http://127.0.0.1:9']) == 0
+    finally:
+        sys.stdout = saved_stdout
+        for module, name, value in saved:
+            setattr(module, name, value)
+    assert calls['bench'] == 1
+    assert calls['collector'] == 1
+    assert len(calls['tui']) == 2 and calls['tui'][0] is calls['tui'][1]
+
+
+def test_tui_footer_and_help_offer_bench_key():
+    assert 'b bench' in llmtop_tui.FOOTER_TEXT
+    assert llmtop_tui.FOOTER_TEXT.index('b bench') < 30
+    screen = _SizedScreen(40, 120)
+    llmtop_tui._draw(screen, _layout_state(help=True), 'http://localhost:11434', 0.5)
+    assert any('b/B' in text and 'Benchmark öffnen' in text for text in screen.text)
+
+
+def test_bench_view_from_tui_shows_back_label():
+    state = _bench_state()
+    state['quit_label'] = 'zurück'
+    screen = BenchScreen(24, 100)
+    llmtop_bench.draw_select(screen, state, BENCH_COLORS)
+    assert 'q zurück' in screen.text()
+    assert llmtop_bench.new_state('http://x', preset={'quit_label': 'zurück'})['quit_label'] == 'zurück'
+    assert llmtop_bench.new_state('http://x')['quit_label'] == 'Ende'
+
+
 def run_all():
     """Führt alle test_*-Funktionen ohne pytest aus (nur Standardbibliothek)."""
     failed = 0

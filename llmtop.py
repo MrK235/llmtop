@@ -10,7 +10,7 @@ import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.5.2"  # Single Source of Truth; History in version.md
+VERSION = "2.5.3"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -163,6 +163,20 @@ def snapshot_lines(host, use_nvidia, cpu_measure=1.0):
                                      f"{item['model']}  {item['status']}  ",
                                      model_for_run(item, st.get("models", []))))
     return lines
+
+
+def open_bench_from_tui(host, use_nvidia):
+    """Öffnet die Benchmark-Ansicht aus der Haupt-TUI; Fehler führen zurück zur TUI."""
+    import llmtop_bench
+    log = logging.getLogger(__name__)
+    try:
+        return llmtop_bench.run_tui(host, {"quit_label": "zurück"}, use_nvidia=use_nvidia,
+                                    version=VERSION)
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        log.warning("Benchmark-Ansicht fehlgeschlagen: %s", exc, exc_info=True)
+        return 1
 
 
 def main(argv=None):
@@ -361,14 +375,23 @@ def main(argv=None):
     setup = run_onboarding() if onboarding_needed() else load_onboarding_config()
     from threading import Thread
     from llmtop_tui import _run_tui
+    # Taste b wechselt in die Benchmark-Ansicht; danach kehrt die TUI mit
+    # demselben, weiterlaufenden Collector zurück.
+    refresh_services = True
     while True:
         if setup.get("ollama_url") and not args.host and not os.environ.get("OLLAMA_HOST"):
             host = normalize_host(setup["ollama_url"])
-        local_collector = ensure_local_collector()
-        pi_adapter_active = ensure_pi_adapter()
-        Thread(target=ensure_open_webui_adapter, name="llmtop-open-webui", daemon=True).start()
+        if refresh_services:
+            local_collector = ensure_local_collector()
+            pi_adapter_active = ensure_pi_adapter()
+            Thread(target=ensure_open_webui_adapter, name="llmtop-open-webui", daemon=True).start()
         result = _run_tui(host, min(60.0, max(0.2, args.interval)), not args.no_nvidia, VERSION,
                           PIXEL_ICON, pi_adapter_active, collector=local_collector)
+        if result == "bench":
+            open_bench_from_tui(host, not args.no_nvidia)
+            refresh_services = False
+            continue
+        refresh_services = True
         if result != "onboarding":
             return result
         try:

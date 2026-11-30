@@ -14,7 +14,7 @@ VERSION = "?"
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")
 HISTORY_WRITE_INTERVAL = 5.0
 # h help steht vorn, damit die Hilfe auch in schmalen Terminals erreichbar bleibt.
-FOOTER_TEXT = ("q quit   h help   r reload   o setup   x sudo   c clear   "
+FOOTER_TEXT = ("q quit   h help   b bench   r reload   o setup   x sudo   c clear   "
                "↵ details   ↑↓ cursor   s ▴▾ sort")
 
 from llmtop_metrics import (
@@ -615,7 +615,7 @@ def _draw(scr, st, host, interval):
         def footer_part(value, x):
             _add(scr, h - 1, x, value, colors["secondary"], indent=False)
             for offset, char in enumerate(value):
-                is_key = (char in "qrxochs" and
+                is_key = (char in "qrxochsb" and
                           (offset == 0 or value[offset - 1].isspace()) and
                           (offset + 1 == len(value) or value[offset + 1].isspace()))
                 if char in "▴▾↑↓↵-/+" or is_key:
@@ -850,6 +850,7 @@ def _draw(scr, st, host, interval):
                 ("q/Q", "Beenden"),
                 ("h/H", "Hilfe ein/aus"),
                 ("r/R", "Neu laden"),
+                ("b/B", "Benchmark öffnen"),
                 ("o/O", "Onboarding neu starten"),
                 ("x/X", "CPU-Power mit sudo"),
                 ("c/C", "History löschen"),
@@ -1254,6 +1255,9 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
     global VERSION, PIXEL_ICON
     VERSION = version
     PIXEL_ICON = pixel_icon
+    # Ein vom Aufrufer übergebener Collector läuft beim Wechsel in den Benchmark
+    # weiter, damit Adapter-Ereignisse währenddessen nicht verloren gehen.
+    owns_collector = collector is None
     if collector is None:
         collector = CollectorService()
         collector.start()
@@ -1442,6 +1446,8 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                 return 0
             if key in (ord("r"), ord("R")):
                 return "reload"
+            if key in (ord("b"), ord("B")):
+                return "bench"
             if key in (ord("o"), ord("O")):
                 if confirm_action(scr, "Onboarding wirklich neu starten? [j/N]"):
                     return "onboarding"
@@ -1562,6 +1568,7 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                             state["history_cursor"] = items[0 if key == curses.KEY_HOME else -1]["key"]
         return 0
 
+    result = None
     try:
         result = curses.wrapper(session)
     finally:
@@ -1573,7 +1580,8 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
             rapl_reader = state.get("rapl_reader")
         if rapl_reader is not None:
             rapl_reader.stop()
-        collector.stop()
+        if result != "bench" or owns_collector:
+            collector.stop()
     if result == "reload":
         os.execv(sys.executable, [sys.executable, *sys.argv])
     return result

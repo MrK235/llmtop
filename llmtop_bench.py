@@ -1796,6 +1796,8 @@ def new_state(host, use_nvidia=True, preset=None, installed=None, version=None):
         "result_cursor": 0, "result_offset": 0, "sort": "qualitaet", "descending": True,
         "overlay": None, "overlay_offset": 0, "compare": False, "previous": None,
         "exit_code": 0,
+        # Aus der Haupt-TUI geöffnet, führt q zurück statt zu beenden.
+        "quit_label": preset.get("quit_label") or "Ende",
     }
 
 
@@ -2104,7 +2106,8 @@ def draw_select(scr, state, colors):
     add(scr, row, 0, settings, colors["structure"])
     if state["message"]:
         add(scr, row + 1, 0, state["message"], colors["error"])
-    footer = ("Leertaste wählen · Tab Bereich · p Profil · +/- Wdh. · j Judge · Enter Start · q Ende"
+    footer = ("Leertaste wählen · Tab Bereich · p Profil · +/- Wdh. · j Judge · Enter Start"
+              f" · q {state.get('quit_label', 'Ende')}"
               if not compact else "Space Tab p +/- j Enter q")
     add(scr, h - 1, 0, footer, colors["secondary"])
     scr.refresh()
@@ -2256,7 +2259,7 @@ def draw_result(scr, state, colors):
             add(scr, row + 1 + line, x + label_w + width + 3, f"{value:3.0f}", attr)
     if state["message"]:
         add(scr, h - 2, 0, state["message"], colors["error"])
-    footer = ("↑↓ Modell · Tab/s sortieren · Enter Details · v Vergleich · n neu · q Ende"
+    footer = (f"↑↓ Modell · Tab/s sortieren · Enter Details · v Vergleich · n neu · q {state.get('quit_label', 'Ende')}"
               if not compact else "↑↓ Tab Enter v n q")
     add(scr, h - 1, 0, footer, colors["secondary"])
     if state["overlay"] is not None:
