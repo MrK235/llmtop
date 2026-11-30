@@ -165,6 +165,37 @@ def run_history(limit=HISTORY_LIMIT, models=()):
     return [enrich_run(run, models) for run in runs]
 
 
+def _group_id(key):
+    source, (field, value) = key
+    return f"{source}|{field}|{value}"
+
+
+def history_groups(runs, models=()):
+    """Gruppiert Runs wie die TUI (Chat-, Session- bzw. Lineage-ID je Quelle).
+
+    Nutzt dieselben Funktionen wie die History der Haupt-TUI; die Gruppenzeile
+    trägt die Werte des neuesten Runs sowie Summen für Dauer, Energie und
+    Kompaktierungen. Einzelruns ohne gruppierbare Kennung bleiben ungruppiert.
+    """
+    from llmtop_tui import build_history_groups
+    raw = {(r.get("source"), r.get("run_id")): r for r in runs}
+    result = []
+    for group in build_history_groups(list(raw.values()), "zeit", True):
+        aggregate = enrich_run(group["aggregate"], models)
+        aggregate["model"] = group["aggregate"].get("model")
+        aggregate["source_label"] = group["aggregate"].get("_source_label") or aggregate["source_label"]
+        aggregate.pop("_source_label", None)
+        aggregate["base_model"] = group["runs"][0].get("model") if group["runs"] else None
+        members = sorted(group["runs"], key=lambda r: r.get("finished_at") or "", reverse=True)
+        tokens = [r.get("total_tokens") for r in members]
+        aggregate["group_tokens"] = (sum(t for t in tokens if isinstance(t, (int, float)))
+                                     if any(isinstance(t, (int, float)) for t in tokens) else None)
+        result.append({"id": _group_id(group["key"]), "grouped": bool(group["grouped"]),
+                       "field": group["key"][1][0], "count": len(members),
+                       "aggregate": aggregate, "runs": members})
+    return result
+
+
 # ---------------------------------------------------------------- Benchmark --
 
 def session_summary(session):
@@ -420,6 +451,10 @@ class WebApp:
             self._history_cache = (now, cached)
         return cached[:max(1, min(HISTORY_LIMIT, limit))]
 
+    def grouped_history(self, limit=HISTORY_LIMIT):
+        models = self.sampler.state["ollama"].get("models") or []
+        return history_groups(self.history(limit), models)
+
     def page(self):
         return (PAGE.replace("__TOKEN__", self.token)
                 .replace("__VERSION__", self.version or "?"))
@@ -478,7 +513,10 @@ def make_handler(app):
                         limit = int((query.get("limit") or [HISTORY_LIMIT])[0])
                     except ValueError:
                         limit = HISTORY_LIMIT
-                    self._json(200, {"runs": app.history(limit)})
+                    if (query.get("group") or ["0"])[0] == "1":
+                        self._json(200, {"groups": app.grouped_history(limit)})
+                    else:
+                        self._json(200, {"runs": app.history(limit)})
                 elif path == "/api/bench/options":
                     self._json(200, app.bench.options())
                 elif path == "/api/bench/state":
@@ -752,6 +790,15 @@ input[type=checkbox]{accent-color:var(--cyan);width:14px;height:14px;margin:0}
 .drawer .ph{flex:none}
 .drawer .pb{overflow:auto}
 .hidden{display:none!important}
+tr.grp td{font-weight:500}
+tr.grp.open td{background:var(--panel2)}
+tr.child td{background:color-mix(in srgb, var(--panel2) 55%, transparent);font-size:12.5px}
+tr.child td:first-child{box-shadow:inset 2px 0 0 color-mix(in srgb, var(--cyan) 45%, transparent);padding-left:30px}
+.caret{display:inline-block;width:14px;color:var(--cyan);font-family:var(--mono)}
+.cnt{font-family:var(--mono);font-size:11.5px;color:var(--cyan);border:1px solid color-mix(in srgb, var(--cyan) 40%, transparent);border-radius:3px;padding:0 4px}
+tr .gd{font-size:11.5px;padding:1px 6px;opacity:.75}
+tr:hover .gd{opacity:1}
+.dh{color:var(--cyan);font-size:12px;letter-spacing:.08em;text-transform:uppercase;margin:16px 0 6px}
 .sym{font-family:var(--mono);width:14px;display:inline-block;text-align:center}
 footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);font-size:12px;font-family:var(--mono)}
 @media (max-width:640px){main{padding:12px}.bar{padding:8px 12px;gap:10px}.status{margin-left:0}.meta{padding-left:0}}
@@ -814,6 +861,7 @@ footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);f
   <div class="toolbar">
    <div class="seg" id="run-sources"></div>
    <input type="search" id="run-filter" placeholder="Modell filtern" style="width:200px">
+   <button class="iconbtn" id="grp-toggle">alle aufklappen</button>
    <span class="hint" id="run-count" style="margin-left:auto"></span>
   </div>
   <div class="tbl-wrap" id="run-table" style="max-height:calc(100vh - 230px);overflow:auto"></div>
@@ -933,7 +981,7 @@ function spark(values, max, cls) {
 }
 
 /* ---------------- Zustand ---------------- */
-const S = {tab: "monitor", status: null, history: [], runSort: {col: "finished_at", desc: true}, runSource: "", runFilter: "",
+const S = {tab: "monitor", status: null, history: [], groups: [], expanded: new Set(), runSort: {col: "finished_at", desc: true}, runSource: "", runFilter: "",
   bench: {options: null, selected: new Set(), profile: "quick", cats: null, sessions: [], current: null, detail: null,
           sort: {col: "quality", desc: true}, model: null, state: null, lastRunning: false}};
 
@@ -1063,10 +1111,9 @@ function renderLive(st) {
   bindRunRows("#live-runs", runs);
 }
 function renderRecent() {
-  const runs = S.history.slice(0, 8);
-  $("#recent-runs").innerHTML = runs.length ? `<table>${RUN_HEAD}<tbody>${runs.map((r, i) => runRow(r, i, false)).join("")}</tbody></table>`
-    : `<div class="empty">Noch keine Runs in der History.</div>`;
-  bindRunRows("#recent-runs", runs);
+  const groups = S.groups.slice(0, 8);
+  renderGroupTable("#recent-runs", groups, RECENT_COLS, null);
+  if (!groups.length) $("#recent-runs").innerHTML = `<div class="empty">Noch keine Runs in der History.</div>`;
 }
 function bindRunRows(sel, runs) { $$(sel + " tr.click").forEach(tr => tr.onclick = () => showRun(runs[+tr.dataset.i])); }
 const RUN_FIELDS = [["source_label", "Quelle"], ["model", "Modell"], ["provider", "Provider"], ["status", "Status", v => STATUS[v] || v], ["identity", "Kennung"],
@@ -1087,15 +1134,110 @@ function showRun(r) {
   openDrawer("Run-Details", `<dl class="kv">${rows}</dl>${extra}`);
 }
 
+/* ---------------- Gruppierte History (wie TUI) ---------------- */
+// Gruppen kommen fertig vom Server (dieselbe Logik wie die TUI-History):
+// Open WebUI nach Chat-ID, Pi nach Session, Hermes nach Lineage/Session.
+const FIELD_LABEL = {chat_id: "Chat", session_id: "Session", message_id: "Nachricht", lineage_id: "Lineage", source_run_id: "Quell-Run", run_id: "Run"};
+const baseModel = m => String(m || "?").replace(/ ×\d+$/, "");
+const energyCell = r => isNum(r.energy_j) ? (r.energy_j / 3600).toFixed(3) + " Wh" : "–";
+const C = {
+  time: ["finished_at", "Zeit", 0, (r, k) => `${k === "group" ? `<span class="caret">${S.expanded.has(r._gid) ? "▾" : "▸"}</span>` : ""}<span class="mono c-dim">${esc(when(r.finished_at))}</span>`],
+  source: ["source_label", "Quelle", 0, r => esc(r.source_label)],
+  model: ["model", "Modell", 0, (r, k) => `<span class="mono">${esc(k === "group" ? baseModel(r.model) : r.model)}</span>${k === "group" ? ` <span class="cnt">×${r._count}</span>` : ""}`],
+  status: ["status", "Status", 0, r => `<span class="c-${STATUS_CLS[r.status] || "dim"}">${esc(STATUS[r.status] || r.status)}</span>`],
+  total: ["total_tokens", "Tokens", 1, r => tok(r.total_tokens)],
+  prompt: ["prompt_tokens", "Prompt", 1, r => tok(r.prompt_tokens)],
+  output: ["output_tokens", "Ausgabe", 1, r => tok(r.output_tokens)],
+  ctx: ["context_used", "Kontext", 1, r => ctxCell(r)],
+  rate: ["rate", "Tok/s", 1, r => `<span class="c-${rateCls(r.rate)}">${fx(r.rate, 1)}</span>`],
+  prefill: ["prefill_rate", "Prefill/s", 1, r => isNum(r.prefill_rate) ? tok(r.prefill_rate) : "–"],
+  ttft: ["first_token_duration_s", "TTFT", 1, r => secs(r.first_token_duration_s)],
+  dur: ["total_duration_s", "Dauer", 1, r => dur(r.total_duration_s)],
+  energy: ["energy_j", "Energie", 1, r => energyCell(r)],
+};
+const RECENT_COLS = [C.time, C.source, C.model, C.status, C.total, C.ctx, C.rate, C.ttft, C.dur];
+const RCOLS = [C.time, C.source, C.model, C.status, C.prompt, C.output, C.ctx, C.rate, C.prefill, C.ttft, C.dur, C.energy];
+
+function renderGroupTable(sel, groups, cols, sort) {
+  const el = $(sel); if (!el) return;
+  const head = cols.map(([k, l, n]) => sort
+    ? `<th class="sort${n ? " n" : ""}${k === sort.col ? " active" : ""}" data-k="${k}">${l}${k === sort.col ? (sort.desc ? " ▾" : " ▴") : ""}</th>`
+    : `<th class="${n ? "n" : ""}">${l}</th>`).join("") + `<th></th>`;
+  const rows = [], refs = [];
+  for (const g of groups) {
+    const open = S.expanded.has(g.id);
+    if (g.grouped) {
+      const a = Object.assign({}, g.aggregate, {_gid: g.id, _count: g.count});
+      refs.push({g}); rows.push(`<tr class="click grp${open ? " open" : ""}" data-r="${refs.length - 1}" aria-expanded="${open}">` +
+        cols.map(([, , n, f]) => `<td class="${n ? "n" : ""}">${f(a, "group")}</td>`).join("") +
+        `<td class="n"><button class="iconbtn gd" title="Gruppendetails">Details</button></td></tr>`);
+      if (!open) continue;
+    }
+    for (const r of g.runs) {
+      refs.push({r}); rows.push(`<tr class="click${g.grouped ? " child" : ""}" data-r="${refs.length - 1}">` +
+        cols.map(([, , n, f]) => `<td class="${n ? "n" : ""}">${f(r, "run")}</td>`).join("") + `<td></td></tr>`);
+    }
+  }
+  el.innerHTML = `<table><thead><tr>${head}</tr></thead><tbody>${rows.join("")}</tbody></table>`;
+  $$(sel + " tbody tr").forEach(tr => tr.onclick = e => {
+    const ref = refs[+tr.dataset.r];
+    if (ref.r) return showRun(ref.r);
+    if (e.target.closest(".gd")) return showGroup(ref.g);
+    S.expanded.has(ref.g.id) ? S.expanded.delete(ref.g.id) : S.expanded.add(ref.g.id);
+    renderRecent(); if (S.tab === "runs") renderRuns();
+  });
+  if (sort) $$(sel + " th.sort").forEach(th => th.onclick = () => { const k = th.dataset.k; S.runSort = {col: k, desc: S.runSort.col === k ? !S.runSort.desc : true}; renderRuns(); });
+}
+
+function tokenChart(runs) {
+  const rs = runs.slice().reverse().filter(r => isNum(r.prompt_tokens) || isNum(r.output_tokens));
+  if (rs.length < 1) return "";
+  const max = Math.max(...rs.map(r => (r.prompt_tokens || 0) + (r.output_tokens || 0)), 1);
+  const W = 400, H = 110, bw = Math.max(2, Math.min(28, (W - 4) / rs.length - 3));
+  const step = (W - 4) / rs.length;
+  const bars = rs.map((r, i) => {
+    const p = (r.prompt_tokens || 0) / max * (H - 14), o = (r.output_tokens || 0) / max * (H - 14), x = 2 + i * step + (step - bw) / 2;
+    return `<g><title>${esc(when(r.finished_at))} · Prompt ${tok(r.prompt_tokens)} · Ausgabe ${tok(r.output_tokens)}</title>
+      <rect x="${x.toFixed(1)}" y="${(H - p - o).toFixed(1)}" width="${bw.toFixed(1)}" height="${o.toFixed(1)}" fill="var(--cyan)"/>
+      <rect x="${x.toFixed(1)}" y="${(H - p).toFixed(1)}" width="${bw.toFixed(1)}" height="${p.toFixed(1)}" fill="var(--cyan)" opacity=".35"/></g>`;
+  }).join("");
+  return `<h3 class="dh">Tokens je Run</h3>
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="Tokens je Run, älteste links">
+      <line x1="0" y1="${H - 0.5}" x2="${W}" y2="${H - 0.5}" stroke="var(--line2)"/>${bars}</svg>
+    <div class="legend" style="margin-top:6px"><span><i class="bg-cyan" style="opacity:.35"></i>Prompt</span><span><i class="bg-cyan"></i>Ausgabe</span><span>max ${tok(max)} · älteste links</span></div>`;
+}
+function showGroup(g) {
+  const a = g.aggregate, rs = g.runs;
+  const starts = rs.map(r => r.started_at || r.finished_at).filter(Boolean).sort();
+  const models = [...new Set(rs.map(r => r.model))];
+  const statuses = {}; rs.forEach(r => statuses[r.status] = (statuses[r.status] || 0) + 1);
+  const durs = rs.map(r => r.total_duration_s).filter(isNum);
+  const kv = [["Quelle", a.source_label], [FIELD_LABEL[g.field] || g.field, a.identity], ["Runs", g.count],
+    ["Status", Object.entries(statuses).map(([k, n]) => `${STATUS[k] || k} ${n}`).join(" · ")],
+    ["Modelle", models.join(", ")], ["Erster Start", whenLong(starts[0])], ["Letztes Ende", whenLong(a.finished_at)],
+    ["Tokens gesamt", tok(a.group_tokens)], ["Letzter Kontext", isNum(a.context_used) ? tok(a.context_used) + (isNum(a.context_limit) ? " / " + tok(a.context_limit) : "") : "–"],
+    ["Letzte Tok/s", fx(a.rate, 1)], ["Dauer gesamt", durs.length ? dur(durs.reduce((x, y) => x + y, 0)) : "–"],
+    ["Energie gesamt", isNum(a.energy_j) ? (a.energy_j / 3600).toFixed(3) + " Wh" : "–"], ["Kompaktierungen", a.compactions || 0]];
+  openDrawer("Gruppe · " + (a.identity || ""), `<dl class="kv">${kv.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>${tokenChart(rs)}
+    <h3 class="dh">Runs</h3><div class="tbl-wrap"><table><thead><tr><th>Zeit</th><th>Status</th><th class="n">Tokens</th><th class="n">Tok/s</th><th class="n">Dauer</th></tr></thead><tbody>
+    ${rs.map((r, i) => `<tr class="click" data-i="${i}"><td class="mono c-dim">${esc(when(r.finished_at))}</td><td class="c-${STATUS_CLS[r.status] || "dim"}">${esc(STATUS[r.status] || r.status)}</td>
+      <td class="n">${tok(r.total_tokens)}</td><td class="n c-${rateCls(r.rate)}">${fx(r.rate, 1)}</td><td class="n">${dur(r.total_duration_s)}</td></tr>`).join("")}</tbody></table></div>`);
+  $$("#drawer-body tr.click").forEach(tr => tr.onclick = () => showRun(rs[+tr.dataset.i]));
+}
+
 /* ---------------- Runs-Tab ---------------- */
-const RCOLS = [["finished_at", "Zeit"], ["source_label", "Quelle"], ["model", "Modell"], ["status", "Status"], ["prompt_tokens", "Prompt", 1], ["output_tokens", "Ausgabe", 1],
-  ["context_used", "Kontext", 1], ["rate", "Tok/s", 1], ["prefill_rate", "Prefill/s", 1], ["first_token_duration_s", "TTFT", 1], ["total_duration_s", "Dauer", 1], ["energy_j", "Energie", 1]];
-function filteredRuns() {
+function filteredGroups() {
   const f = S.runFilter.toLowerCase();
-  let rs = S.history.filter(r => (!S.runSource || r.source === S.runSource) && (!f || String(r.model || "").toLowerCase().includes(f)));
-  const {col, desc} = S.runSort;
-  const has = rs.filter(r => r[col] !== null && r[col] !== undefined), miss = rs.filter(r => r[col] === null || r[col] === undefined);
-  has.sort((a, b) => { const x = a[col], y = b[col]; const c = isNum(x) && isNum(y) ? x - y : String(x).localeCompare(String(y), "de"); return desc ? -c : c; });
+  const groups = S.groups.map(g => {
+    if (S.runSource && g.aggregate.source !== S.runSource) return null;
+    if (!f) return g;
+    const runs = g.runs.filter(r => String(r.model || "").toLowerCase().includes(f));
+    return runs.length ? Object.assign({}, g, {runs}) : null;
+  }).filter(Boolean);
+  // Gruppen werden wie in der TUI nach den Werten ihres neuesten Runs sortiert.
+  const {col, desc} = S.runSort, v = g => g.grouped ? g.aggregate[col] : g.runs[0][col];
+  const has = groups.filter(g => v(g) != null), miss = groups.filter(g => v(g) == null);
+  has.sort((a, b) => { const x = v(a), y = v(b); const c = isNum(x) && isNum(y) ? x - y : String(x).localeCompare(String(y), "de"); return desc ? -c : c; });
   return has.concat(miss);
 }
 function renderRuns() {
@@ -1104,32 +1246,30 @@ function renderRuns() {
   $("#run-sources").innerHTML = [["", "Alle"], ...srcs.map(s => [s, (all.find(r => r.source === s) || {}).source_label?.split("/")[0] || s])]
     .map(([v, l]) => `<button data-v="${esc(v)}" aria-pressed="${S.runSource === v}">${esc(l)}</button>`).join("");
   $$("#run-sources button").forEach(b => b.onclick = () => { S.runSource = b.dataset.v; renderRuns(); });
-  const rs = filteredRuns();
+  const groups = filteredGroups(), rs = groups.flatMap(g => g.runs);
   const rates = rs.map(r => r.rate).filter(isNum).sort((a, b) => a - b);
   const med = rates.length ? rates[Math.floor(rates.length / 2)] : null;
   const toks = rs.reduce((a, r) => a + (isNum(r.total_tokens) ? r.total_tokens : 0), 0);
   const ej = rs.map(r => r.energy_j).filter(isNum), wh = ej.reduce((a, b) => a + b, 0) / 3600;
   const ttfts = rs.map(r => r.first_token_duration_s).filter(isNum).sort((a, b) => a - b);
-  $("#run-kpis").innerHTML = [["Runs", rs.length, ""], ["Tokens", tok(toks), ""], ["Median Tok/s", fx(med, 1), ""],
+  const nGroups = groups.filter(g => g.grouped).length;
+  $("#run-kpis").innerHTML = [["Runs", rs.length, nGroups ? `in ${nGroups} ${nGroups === 1 ? "Gruppe" : "Gruppen"}` : ""], ["Tokens", tok(toks), ""], ["Median Tok/s", fx(med, 1), ""],
     ["Median TTFT", ttfts.length ? secs(ttfts[Math.floor(ttfts.length / 2)]) : "–", ""], ["Energie", ej.length ? wh.toFixed(2) : "–", ej.length ? "Wh · " + ej.length + " Runs" : ""]]
     .map(([k, v, s]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}${s ? `<small>${s}</small>` : ""}</div></div>`).join("");
   $("#run-count").textContent = `${rs.length} von ${all.length} Runs`;
-  if (!rs.length) { $("#run-table").innerHTML = `<div class="empty">Keine Runs${all.length ? " für diesen Filter" : " in der History"}.</div>`; return; }
-  const {col, desc} = S.runSort;
-  const head = RCOLS.map(([k, l, n]) => `<th class="sort${n ? " n" : ""}${k === col ? " active" : ""}" data-k="${k}">${l}${k === col ? (desc ? " ▾" : " ▴") : ""}</th>`).join("");
-  const body = rs.map((r, i) => `<tr class="click" data-i="${i}"><td class="mono c-dim">${esc(when(r.finished_at))}</td><td>${esc(r.source_label)}</td>
-    <td class="trunc mono">${esc(r.model)}</td><td class="c-${STATUS_CLS[r.status] || "dim"}">${esc(STATUS[r.status] || r.status)}</td>
-    <td class="n">${tok(r.prompt_tokens)}</td><td class="n">${tok(r.output_tokens)}</td><td class="n">${ctxCell(r)}</td>
-    <td class="n c-${rateCls(r.rate)}">${fx(r.rate, 1)}</td><td class="n">${isNum(r.prefill_rate) ? tok(r.prefill_rate) : "–"}</td>
-    <td class="n">${secs(r.first_token_duration_s)}</td><td class="n">${dur(r.total_duration_s)}</td>
-    <td class="n">${isNum(r.energy_j) ? (r.energy_j / 3600).toFixed(3) + " Wh" : "–"}</td></tr>`).join("");
-  $("#run-table").innerHTML = `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
-  $$("#run-table th.sort").forEach(th => th.onclick = () => { const k = th.dataset.k; S.runSort = {col: k, desc: S.runSort.col === k ? !S.runSort.desc : true}; renderRuns(); });
-  bindRunRows("#run-table", rs);
+  $("#grp-toggle").textContent = groups.some(g => g.grouped && S.expanded.has(g.id)) ? "alle zuklappen" : "alle aufklappen";
+  if (!groups.length) { $("#run-table").innerHTML = `<div class="empty">Keine Runs${all.length ? " für diesen Filter" : " in der History"}.</div>`; return; }
+  renderGroupTable("#run-table", groups, RCOLS, S.runSort);
 }
 $("#run-filter").oninput = e => { S.runFilter = e.target.value; renderRuns(); };
+$("#grp-toggle").onclick = () => {
+  const gs = filteredGroups().filter(g => g.grouped);
+  if (gs.some(g => S.expanded.has(g.id))) gs.forEach(g => S.expanded.delete(g.id)); else gs.forEach(g => S.expanded.add(g.id));
+  renderRuns(); renderRecent();
+};
 async function loadHistory() {
-  try { S.history = (await api("/api/history?limit=500")).runs || []; } catch (e) { return; }
+  try { S.groups = (await api("/api/history?limit=500&group=1")).groups || []; } catch (e) { return; }
+  S.history = S.groups.flatMap(g => g.runs);
   renderRecent(); if (S.tab === "runs") renderRuns();
 }
 

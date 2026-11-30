@@ -17,6 +17,12 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.5 — 30.11.2026
+
+- Weboberfläche: Die Run-History (Bereich Runs und „Letzte Runs“ im Monitor) gruppiert jetzt wie die TUI – Open WebUI nach Chat-ID, Pi nach Session, Hermes nach Lineage/Session, Benchmark-Runs nach Sitzung. Der Server nutzt dafür `build_history_groups` der TUI, sodass beide Ansichten identisch gruppieren. Gruppenzeilen (`▸`, `Modell ×N`) zeigen die Werte des neuesten Runs sowie Summen für Dauer und Energie; Klick klappt auf, „alle aufklappen“/„alle zuklappen“ schaltet alle Gruppen; „Details“ zeigt Gruppensummen und ein Balkendiagramm der Tokens je Run. Filter und Sortierung wirken auf Gruppen, Kennzahlen weiter auf Einzelruns.
+- API: `/api/history?group=1` liefert die Gruppen; ohne Parameter bleibt die flache Liste.
+- Tests: 90 Tests, neu für die Gruppierung über die Web-API (WebUI-Chats trotz gleicher Session getrennt, Summen, Reihenfolge).
+
 ### 2.5.4 — 30.11.2026
 
 - Neu: `--web` startet eine lokale Weboberfläche (neues Modul `llmtop_web.py`, nur Standardbibliothek) mit drei Bereichen: Monitor (CPU, Power, Temperatur, RAM, GPUs mit Verlaufslinien, geladene Modelle, aktuelle und letzte Runs), Runs (sortier- und filterbare Run-History mit Kennzahlen und Detailansicht) und Benchmark (Auswahl, Laufzeitschätzung, Live-Fortschritt mit Abbruch, Sitzungsliste, Rangliste mit Vergleich, Kategorie-Matrix, Aufgabendetails mit gespeicherter Antwort). Tasten `1`/`2`/`3` bzw. `b` wechseln die Bereiche.

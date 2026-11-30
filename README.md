@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.4** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.5** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.4_all.deb
+sudo apt install ./llmtop_2.5.5_all.deb
 llmtop --version
 ```
 
@@ -362,7 +362,7 @@ Grün/Gelb/Rot für Temperatur und Status) in einem hellen und dunklen Modus.
 | Bereich | Inhalt |
 |---|---|
 | Monitor (`1`) | CPU, CPU-Power, Temperatur, RAM und jede GPU mit Verlaufslinien der letzten zwei Minuten; geladene Ollama-Modelle mit VRAM-/RAM-Aufteilung und Entladezeit; aktuelle und letzte Runs |
-| Runs (`2`) | sortier- und filterbare Run-History (bis 500 Runs) mit Kennzahlen zu Tokens, Kontext, Tok/s, Prefill, TTFT, Dauer und Energie; Klick öffnet alle Run-Details |
+| Runs (`2`) | sortier- und filterbare Run-History (bis 500 Runs) mit Kennzahlen zu Tokens, Kontext, Tok/s, Prefill, TTFT, Dauer und Energie, gruppiert wie in der TUI; Klick auf einen Run öffnet alle Details |
 | Benchmark (`3`, `b`) | Modell-, Profil-, Kategorie-, Wiederholungs-, Pausen- und Judge-Auswahl mit Laufzeitschätzung; Live-Fortschritt mit Aufgabenprotokoll und Sensoren, Abbrechen; gespeicherte Sitzungen mit sortierbarer Rangliste, Vergleich zur vorherigen Sitzung gleicher Suite, Kategorie-Matrix und Aufgabendetails samt gespeicherter Antwort |
 
 Sensoren werden jede Sekunde, Ollama alle zwei Sekunden in eigenen Threads
@@ -370,6 +370,14 @@ gelesen. Wie die TUI startet `--web` bei Bedarf den lokalen Collector, damit
 Adapter-Runs live erscheinen. Ein Benchmark läuft über denselben Runner wie
 `--bench` und wird in `bench.jsonl` gespeichert; je Server läuft höchstens ein
 Benchmark gleichzeitig. Esc schließt das Detailfenster.
+
+Die Run-History (Bereich Runs und „Letzte Runs“ im Monitor) gruppiert mit
+derselben Logik wie die TUI: Open WebUI nach Chat-ID, Pi nach Session, Hermes
+nach Lineage beziehungsweise Session, Benchmark-Runs nach Sitzung; Runs ohne
+solche Kennung bleiben einzeln. Die Gruppenzeile (`▸`, `Modell ×N`) zeigt die
+Werte des neuesten Runs, Dauer und Energie als Summe; ein Klick klappt die
+Einzelruns auf, „alle aufklappen“ öffnet alle Gruppen. „Details“ zeigt
+Gruppensummen und die Tokens je Run als Balkendiagramm (Prompt/Ausgabe).
 
 Schutz: Standardmäßig lauscht der Server nur auf `127.0.0.1`. Anfragen mit
 fremdem `Host`-Header werden abgewiesen (Schutz vor DNS-Rebinding); das Starten

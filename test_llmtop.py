@@ -2269,6 +2269,31 @@ def test_web_bench_cancel():
         assert not state['running'] and state['session']['status'] == 'aborted'
 
 
+def test_web_history_groups_like_tui():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        base = {'event': 'completed', 'status': 'completed', 'prompt_tokens': 100, 'output_tokens': 50,
+                'eval_duration_s': 1.0, 'total_duration_s': 2.0}
+        for i, (source, ident) in enumerate([('open-webui', {'chat_id': 'chat-a', 'session_id': 'sess'}),
+                                             ('open-webui', {'chat_id': 'chat-a', 'session_id': 'sess'}),
+                                             ('open-webui', {'chat_id': 'chat-b', 'session_id': 'sess'}),
+                                             ('pi', {'session_id': 'sess'}),
+                                             ('ollama-cli', {})]):
+            llmtop.append_run_history(dict(base, **ident, source=source, run_id=f'r{i}', model='m:1b',
+                                           started_at=f'2026-11-30T10:0{i}:00Z',
+                                           finished_at=f'2026-11-30T10:0{i}:30Z'))
+        status, body = web['call']('/api/history?group=1')
+        assert status == 200
+        groups = {(g['aggregate']['source'], g['field'], g['count'], g['grouped']) for g in body['groups']}
+        # WebUI nach Chat getrennt, obwohl die Session gleich ist; Pi bleibt eigene Quelle
+        assert ('open-webui', 'chat_id', 2, True) in groups and ('open-webui', 'chat_id', 1, True) in groups
+        assert ('pi', 'session_id', 1, True) in groups and ('ollama-cli', 'run_id', 1, False) in groups
+        chat_a = next(g for g in body['groups'] if g['count'] == 2)
+        assert chat_a['aggregate']['total_duration_s'] == 4.0 and chat_a['aggregate']['group_tokens'] == 300
+        assert chat_a['aggregate']['source_label'].startswith('WebUI · ')
+        assert [r['run_id'] for r in chat_a['runs']] == ['r1', 'r0']
+        assert len(web['call']('/api/history')[1]['runs']) == 5
+
+
 def test_web_cli_options_require_web():
     for argv in (['--web-port', '1'], ['--web-bind', '0.0.0.0']):
         try:
