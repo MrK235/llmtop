@@ -6,9 +6,14 @@
 Release werden diese Datei, `README.md` und `status.md` auf denselben Stand
 gebracht.
 
-- **Patch** (`X.Y.Z+1`): Fehlerkorrekturen ohne neue Bedienfunktion.
-- **Minor** (`X.Y+1.0`): neue, abwärtskompatible Anzeige- oder CLI-Funktion.
-- **Major**: inkompatible Bedien- oder Schnittstellenänderung.
+- **Patch** (`X.Y.Z+1`): Standard für Fehlerkorrekturen und kleine Erweiterungen,
+  auch für kleine Anzeige- oder Bedienverbesserungen.
+- **Minor** (`X.Y+1.0`): nur auf ausdrücklichen Wunsch für einen größeren,
+  abwärtskompatiblen Funktionsstand.
+- **Major**: nur auf ausdrücklichen Wunsch für inkompatible Bedien- oder
+  Schnittstellenänderungen.
+
+Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
@@ -1120,7 +1125,11 @@ gebracht.
 
 ## Release-Checkliste
 
-1. `python3 -m py_compile llmtop.py` ausführen.
+1. `python3 -m py_compile` für alle Quelldateien ausführen.
 2. `python3 llmtop.py --version`, `--once` und `--once --no-nvidia` prüfen.
-3. TUI in einem echten Terminal sowie Fehlerfälle mit Mock-Ollama prüfen.
-4. Dokumentation und `VERSION` abgleichen.
+3. `python3 test_llmtop.py` und `python3 open_webui/test_llmtop_run_metrics.py`
+   ausführen; beide müssen mit Exit 0 enden.
+4. TUI in einem echten Terminal sowie Fehlerfälle mit Mock-Ollama prüfen.
+5. `VERSION` in `llmtop.py`, `README.md`, `status.md` und diese Datei abgleichen.
+6. Optional `packaging/build_deb.sh` ausführen und das Paket dem Release beilegen.
+7. Tag `vX.Y.Z` und GitHub-Release nur nach ausdrücklicher Freigabe erstellen.

@@ -48,14 +48,17 @@ Collector wird bei Bedarf automatisch mit zufälligem Token gestartet und kann
 für ein ausgewähltes LAN-Ziel an eine lokale private Adresse gebunden werden.
 Pi- und Open-WebUI-Adapter bleiben voneinander und von Ollama unabhängig.
 Eine vorhandene `.env` mit `LLMTOP_COLLECTOR_TOKEN` (aktuelles Verzeichnis oder
-`~/.config/llmtop/.env`) wird beim Erststart ohne Rückfrage in `config.json`
-übernommen. Nicht-interaktive Modi starten kein Onboarding.
+`$XDG_CONFIG_HOME/llmtop/.env`, ersatzweise `~/.config/llmtop/.env`) wird beim
+Erststart ohne Rückfrage in `config.json` übernommen. Nicht-interaktive Modi
+starten kein Onboarding. Der Pi-Adapter wird nur bei vorhandenem `~/.pi`
+eingerichtet.
 
 `llmtop.py` ist der Programmeinstieg einer Python-Standardbibliotheks-Anwendung
 mit curses-TUI und `--once`-Ausgabe. Die Datenerfassung liegt in
 `llmtop_sources.py`, Run-Metriken, History und Collector in `llmtop_metrics.py`,
-Onboarding, Diensterkennung und Adapter-Installation in `llmtop_adapters.py`
-sowie Rendering und TUI-Sampler in `llmtop_tui.py`. Die TUI zeigt die Bereiche
+Onboarding, Diensterkennung und Adapter-Installation in `llmtop_adapters.py`,
+Rendering und TUI-Sampler in `llmtop_tui.py` sowie der Benchmark mit eigener
+Ansicht in `llmtop_bench.py`. Die TUI zeigt die Bereiche
 System, GPU, geladene Modelle, aktuelle Runs und History in dieser Reihenfolge. CPU, RAM, GPU, VRAM und Power verwenden
 konsistente Balken, Abstände und eine globale Farbsyntax. Die Sensorquellen
 werden herstellerübergreifend zusammengeführt: mehrere DRM-GPUs bleiben
@@ -84,9 +87,12 @@ und Historie. Schema-1-JSONL bleibt als `legacy` lesbar. Zusätzlich instrumenti
 Ollama-Aufrufe ohne Reverse Proxy und schreiben einen finalen Run pro Aufruf in
 eine getrennte, begrenzte JSONL-Historie. Während des Streamings sind keine
 Ollama-Tokenmetriken verfügbar; sie werden erst aus dem finalen `done`-Objekt
-gespeichert. Für dieses Layout gilt eine Mindestgröße von
-40×18. Bei dieser Größe verwendet die TUI eine kompakte, überlappungsfreie
-Darstellung mit System- und GPU-Kernwerten, Modellanzahl, Ollama-Status und History-Status.
+gespeichert. Gleichzeitige Schreibzugriffe mehrerer llmtop-Prozesse auf
+`run.jsonl`, `runs.jsonl` und `bench.jsonl` werden per `fcntl.flock` serialisiert.
+Für die TUI gilt eine Mindestgröße von 40×18. Unter 26 Zeilen verwendet sie eine
+kompakte, überlappungsfreie Darstellung mit System- und GPU-Kernwerten,
+Modellanzahl, einer Kurzzeile je Run-Quelle und der History-Tabelle; Hilfe und
+Detail-Overlay stehen auch dort zur Verfügung.
 
 ## Weiterhin bekannte Grenzen
 
@@ -102,9 +108,12 @@ Darstellung mit System- und GPU-Kernwerten, Modellanzahl, Ollama-Status und Hist
   ungenau; Wiederholungen mit `--bench-repeat` mitteln das. Jede Aufgabe belegt
   einen der 500 Plätze der Run-History.
 - Der Kontextbalken verwendet Prompt- plus Ausgabetoken. Das Limit stammt aus `options.num_ctx` oder wird für passende Runs zuverlässig aus `context_length` des aktuell geladenen Modells in `/api/ps` übernommen und in der Run-History nachgetragen. Ein serverseitiger KV-Cache ist nicht separat sichtbar. Wenn der Provider Usage bereits während des Streams liefert, wird der Liveverbrauch aktualisiert; andernfalls bleibt er bis zum Abschluss unbekannt.
-
+- Der README-Screenshot stammt aus Version 2.2.4; ein aktueller Screenshot auf
+  realer Hardware steht aus.
+- Der Hermes-Adapterstatus wird immer unter `~/.hermes/plugins/` gesucht; ein
+  abweichendes Hermes-Verzeichnis wird nicht berücksichtigt.
 - GPU-Auslastung ist geräteweit und nicht exklusiv Ollama zurechenbar.
-- NVIDIA-SMI und sysfs werden parallel als ergänzende Quellen abgefragt und über
+- NVIDIA-SMI und sysfs werden nacheinander als ergänzende Quellen abgefragt und über
   PCI-Bus-ID beziehungsweise Hersteller-Reihenfolge zusammengeführt. Sehr alte
   NVIDIA-Treiber ohne `pci.bus_id` können bei mehreren identischen Karten nur
   best-effort zugeordnet werden.
@@ -118,8 +127,9 @@ Darstellung mit System- und GPU-Kernwerten, Modellanzahl, Ollama-Status und Hist
 - Der direkte Client-Modus instrumentiert nur Aufrufe, die über `llmtop` selbst
   erfolgen; fremde Ollama-Clients bleiben ohne Adapter unsichtbar.
 - Der Open-WebUI-Adapter wird mit `--install-open-webui-adapter` per Admin-API
-  installiert, konfiguriert und global aktiviert. Dafür muss ausschließlich
-  `OPEN_WEBUI_API_KEY` in der lokalen llmtop-`.env` gesetzt sein.
+  installiert, konfiguriert und global aktiviert. Dafür werden Admin-API-Key und
+  Collector-Token benötigt (Umgebung, `.env` oder Onboarding-Konfiguration); die
+  URL fällt ohne Angabe auf `http://127.0.0.1:3000` zurück.
 - Die Tok/s-Zahl einer History-Gruppe stammt vom repräsentativen Run. Hat dieser
   weder `eval_duration_s` noch `total_duration_s` (Dauer nur aus Start und Ende
   ableitbar), wird die Rate gegen die summierte Gruppendauer berechnet.

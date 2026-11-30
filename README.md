@@ -5,17 +5,21 @@
 
 ![llmtop-Beispielansicht](assets/llmtop-screenshot.png)
 
+<sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
+sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
+
 > **Version 2.5.2** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
 Text-Snapshot. Run-Daten bleiben datensparsam: Prompts, Antworten und Tooldaten
-werden nicht gespeichert.
+werden nicht gespeichert. Einzige Ausnahme sind die gekürzten Antworten auf die
+festen Benchmark-Aufgaben in `bench.jsonl` (siehe [Benchmark](#benchmark-für-lokale-modelle)).
 
 ## Eigenschaften
 
-- keine pip-Abhängigkeiten und keine Konfigurationsdatei außer der optionalen
-  `.env`
+- keine pip-Abhängigkeiten; Konfiguration nur über die optionale `.env`, die
+  Umgebung oder das Onboarding (private `config.json` unter `$XDG_STATE_HOME/llmtop/`)
 - TUI mit Live-Sensoren, Modellstatus, aktuellen Runs und Run-History; Dienste in der Kopfzeile mit roten/grünen Statuspunkten (Ollama, Collector, Pi-Adapter installiert, Hermes-Adapter installiert)
 - `--once` für Skripte, SSH-Sitzungen und Diagnose ohne curses
 - GPU-Erfassung über `nvidia-smi` und sysfs-Fallbacks
@@ -45,15 +49,16 @@ python3 llmtop.py --once          # einmaliger Snapshot
 python3 llmtop.py --version
 ```
 
-`OLLAMA_HOST` wird als Standard übernommen. Ohne Angabe gilt
-`http://localhost:11434`; Hostwerte ohne Protokoll werden zu `http://...`
-ergänzt.
+Die Ollama-Adresse wird in dieser Reihenfolge bestimmt: `--host`, `OLLAMA_HOST`,
+die beim Onboarding gewählte Adresse aus `config.json`, sonst
+`http://localhost:11434`. Hostwerte ohne Protokoll werden zu `http://...` ergänzt.
 
 ## Installation als Debian-Paket
 
 Zu jedem Release liegt auf GitHub ein `llmtop_<Version>_all.deb`. Es enthält
-nur die Python-Dateien, installiert sie nach `/usr/lib/llmtop` und legt den
-Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
+ausschließlich Projektdateien (Python-Module, die Adapter für Open WebUI, Pi und
+Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
+legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
 sudo apt install ./llmtop_2.5.2_all.deb
@@ -69,21 +74,21 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 
 | Option | Funktion |
 |---|---|
-| `--host URL` | Ollama-Adresse; Standard `$OLLAMA_HOST` oder `http://localhost:11434` |
+| `--host URL` | Ollama-Adresse; Standard `$OLLAMA_HOST`, dann Onboarding-Konfiguration, sonst `http://localhost:11434` |
 | `--interval SEKUNDEN` | TUI-Aktualisierung; Standard `0.5`, begrenzt auf `0.2`–`60`; `inf`/`nan` werden abgelehnt |
 | `--once` | einen Snapshot ausgeben und ohne Vollbild beenden; CPU-Messung 1 s |
 | `--no-nvidia` | `nvidia-smi` überspringen und sysfs verwenden |
 | `--chat JSON` | direkten Streaming-Request an `/api/chat` instrumentieren; die Ollama-Antwort erscheint unverändert als NDJSON auf stdout |
 | `--generate JSON` | direkten Streaming-Request an `/api/generate` instrumentieren |
-| `--energy-rapl-sudo` | bei `--chat`/`--generate` CPU-RAPL über vorhandenes sudo-Caching lesen |
+| `--energy-rapl-sudo` | bei `--chat`, `--generate` oder `--bench` CPU-RAPL über vorhandenes sudo-Caching lesen |
 | `--bench` | Benchmark für lokale Ollama-Modelle ausführen (siehe [Benchmark](#benchmark-für-lokale-modelle)) |
 | `--bench-models A,B` | Modelle für `--bench` (kommagetrennt oder `all`); im Textmodus Pflicht, in der TUI Vorauswahl |
 | `--bench-categories X,Y` | Kategorien einschränken; Standard alle |
 | `--bench-profile quick\|full` | Aufgabenumfang; Standard `quick` |
 | `--bench-repeat N` | Wiederholungen je Aufgabe (1–10); Standard 1 |
-| `--bench-judge MODELL` | optionales Judge-Modell für offene Aufgaben |
+| `--bench-judge MODELL` | optionales Judge-Modell für offene Aufgaben; nur mit `--bench` oder `--bench-rejudge` |
 | `--bench-no-exec` | Code-Aufgaben nicht ausführen, nur Syntax prüfen |
-| `--bench-cooldown S` | Pause in Sekunden zwischen Modellen |
+| `--bench-cooldown S` | Pause in Sekunden zwischen Modellen (0–3600) |
 | `--bench-list` | gespeicherte Benchmark-Sitzungen auflisten |
 | `--bench-show ID` | Bericht einer Sitzung ausgeben (`last` oder ID-Präfix) |
 | `--bench-rejudge ID` | gespeicherte Antworten nachträglich mit `--bench-judge` bewerten |
@@ -95,7 +100,7 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--install-hermes-adapter` | natives Hermes-Plugin validieren und installieren |
 | `--setup` | interaktives Onboarding für erkannte Dienste starten |
 | `--discover` | lokale, Docker- und LAN-Dienste anzeigen |
-| `--reset-setup` | gespeicherte Onboarding-Konfiguration nach Bestätigung löschen |
+| `--reset-setup` | gespeicherte Onboarding-Konfiguration nach Bestätigung löschen; ohne Terminal oder Bestätigung bleibt sie erhalten (Exit `1`) |
 | `--debug` | technische Diagnosemeldungen aktivieren |
 | `--log-file DATEI` | Diagnosemeldungen in eine private Logdatei schreiben |
 | `--version` | Versionsnummer ausgeben und beenden |
@@ -111,8 +116,17 @@ python3 llmtop.py --emit event.json
 ```
 
 `--energy-rapl-sudo` ist ausschließlich mit `--chat`, `--generate` oder `--bench`
-erlaubt. Ohne TTY beendet sich der normale Vollbildmodus mit Exit-Code `1`;
-verwende dann `--once`.
+erlaubt; die `--bench-*`-Optionen gelten nur zusammen mit `--bench`. Ohne TTY
+beendet sich der normale Vollbildmodus mit Exit-Code `1`; verwende dann `--once`.
+`--chat` und `--generate` lesen das JSON direkt aus dem Argument, mit `@DATEI`
+aus einer Datei oder mit `-` von stdin.
+
+| Exit-Code | Bedeutung |
+|---|---|
+| `0` | Erfolg |
+| `1` | kein Terminal für TUI oder `--setup`, `--reset-setup` ohne Bestätigung, Benchmark-Fehler |
+| `2` | ungültige Argumente sowie Fehler bei Collector, `--emit`, `--chat`/`--generate`, Adapter-Installation, Onboarding oder Logging |
+| `130` | Benchmark abgebrochen; der Teilstand ist gespeichert |
 
 ## TUI-Bedienung
 
@@ -209,7 +223,7 @@ nach `chat_id` gruppiert. Eingeklappte Gruppen repräsentieren den neuesten
 abgeschlossenen Run; die Gruppenzeile summiert Komp.-Zähler und Dauer aller enthaltenen
 Runs; Tok/s stammt vom repräsentativen Run. Bei mehreren Läufen zeigt das Overlay zusätzlich ein gefülltes Token-Stufendiagramm über die Session; Kompaktierungen werden im
 Diagramm markiert. Run-Nummern stehen zentriert unter dem Diagramm; bei langen
-Sessions fasst das Diagramm die Runs in nummerierte Zeitabschnitte zusammen. Das
+Sessions fasst das Diagramm die Runs in nummerierte Zeitabschnitte zusammen.
 Einzelne Runs belegen im Diagramm höchstens vier Zeichen; bei einem breiten Terminal
 nutzt das Overlay die verfügbare Breite für weitere Runs. Aufgeklappt erscheinen die Einzelruns.
 
@@ -305,7 +319,7 @@ bewertet gespeicherte Antworten nachträglich neu.
 |---|---|
 | Auswahl | `↑`/`↓` Cursor, Leertaste wählen, `Tab` Modelle/Kategorien, `a` alle Modelle, `p` Profil, `+`/`-` Wiederholungen, `e` Code ausführen, `j` Judge, `r` Modelle neu suchen, `l` letzte Sitzung laden, `Enter` Start, `q` Ende |
 | Lauf | `q` bricht ab; der Teilstand wird als `abgebrochen` gespeichert. Anzeige: Fortschritt, aktuelle Aufgabe, Sensorbalken, Häkchen-Raster (✓ voll, ◐ teilweise, ✗ falsch, – n/a) |
-| Ergebnis | `↑`/`↓` Cursor, `Tab`/`Shift-Tab` Sortierspalte, `s` Richtung, `Enter` Detail-Overlay mit allen Aufgaben, `v` Vergleich mit der letzten Sitzung gleicher Suite (Δ Qualität, Δ Tok/s), `n` neuer Lauf, `q` Ende |
+| Ergebnis | `↑`/`↓` Cursor, `Pos1`/`Ende` erstes/letztes Modell, `Tab`/`Shift-Tab` Sortierspalte, `s` Richtung, `Enter` Detail-Overlay mit allen Aufgaben (`Esc`/Leertaste schließt), `v` Vergleich mit der letzten Sitzung gleicher Suite (Δ Qualität, Δ Tok/s), `n` neuer Lauf, `q` Ende |
 
 Die Ansicht funktioniert ab `40×18`; schmale Terminals blenden Spalten aus.
 
@@ -337,7 +351,9 @@ Der Collector empfängt Schema-2-Ereignisse über:
 - `POST /v1/runs/hermes`
 
 Standardmäßig lauscht er auf `127.0.0.1:11435` und – wenn erkannt – zusätzlich
-auf dem privaten Docker-Gateway von Open WebUI. Ein Bearer-Token ist
+auf dem privaten Docker-Gateway von Open WebUI; scheitert diese Zusatzadresse,
+bleibt der Loopback-Collector aktiv. Request-Bodys sind auf 32 KiB, Verbindungen
+auf 10 s Socket-Timeout begrenzt. Ein Bearer-Token ist
 standardmäßig erforderlich. Für isolierte lokale Tests kann ausnahmsweise
 `LLMTOP_COLLECTOR_INSECURE=1` verwendet werden.
 
@@ -361,7 +377,9 @@ Collector-Fehler stoppen weder Sensoren noch TUI.
 
 Hermes Agent wird über das native, dependency-freie Plugin unter
 `hermes/llmtop-hermes-metrics/` instrumentiert. Die Installation erfolgt
-bewusst explizit:
+bewusst explizit, setzt den Befehl `hermes` voraus, prüft das Plugin mit
+`hermes plugins doctor` und installiert es nach
+`~/.hermes/plugins/llmtop-hermes-metrics/`:
 
 ```bash
 python3 llmtop.py --install-hermes-adapter
@@ -410,7 +428,10 @@ Aufrufe wie `--once` starten kein Onboarding.
 ### Open WebUI
 
 Der Filter `open_webui/llmtop_run_metrics.py` wird ausschließlich über die
-Open-WebUI-API installiert. Für automatische Installation in `.env` setzen:
+Open-WebUI-API installiert. Benötigt werden Admin-API-Key und Collector-Token;
+sie kommen aus Umgebung, `.env` oder der Onboarding-Konfiguration, die URL
+ansonsten aus dem Onboarding oder als Standard `http://127.0.0.1:3000`. Für eine
+Einrichtung über `.env`:
 
 ```dotenv
 LLMTOP_COLLECTOR_TOKEN=<langer-zufälliger-wert>
@@ -437,8 +458,9 @@ des aktuellen Modellaufrufs gegenüber kumulierten Zwischenwerten bevorzugt.
 ### Pi
 
 `pi/llmtop_run_metrics.ts` ist ein dependency-freier Pi-Adapter. Bei
-konfiguriertem Collector wird er beim normalen TUI-Start automatisch nach
-`~/.pi/agent/extensions/llmtop_run_metrics.ts` kopiert.
+konfiguriertem Collector und vorhandenem `~/.pi` wird er beim normalen TUI-Start
+automatisch nach `~/.pi/agent/extensions/llmtop_run_metrics.ts` kopiert; ist Pi
+nicht installiert, legt llmtop dort nichts an.
 
 Nach einem Update:
 
@@ -479,11 +501,16 @@ $XDG_STATE_HOME/llmtop/run.jsonl
 $XDG_STATE_HOME/llmtop/runs.jsonl
 $XDG_STATE_HOME/llmtop/bench.jsonl
 $XDG_STATE_HOME/llmtop/pi-collector.json
+$XDG_STATE_HOME/llmtop/hermes-collector.json
 $XDG_STATE_HOME/llmtop/config.json
 $XDG_STATE_HOME/llmtop/llmtop.log       # nur bei --debug im TUI-Modus
 ```
 
-Ohne `XDG_STATE_HOME` verwendet llmtop `~/.local/state/llmtop/`. Dateien werden
+Ohne `XDG_STATE_HOME` verwendet llmtop `~/.local/state/llmtop/`. Ist
+`LLMTOP_HISTORY_FILE` gesetzt, folgen `run.jsonl`, `runs.jsonl`, `bench.jsonl`,
+`config.json` und `pi-collector.json` deren Verzeichnis (sofern ohne eigene
+Variable); `hermes-collector.json` und `llmtop.log` bleiben unter
+`$XDG_STATE_HOME/llmtop/`. Dateien werden
 begrenzt, atomar und – soweit von llmtop erstellt – mit privaten Rechten
 geschrieben. Die System-Snapshot-History ist auf 500 Einträge begrenzt; die
 Run-History ebenfalls auf 500 abgeschlossene Runs. Aktive Runs verfallen nach
@@ -497,11 +524,13 @@ sie sperren gleichzeitige Schreibzugriffe mehrerer llmtop-Prozesse (`fcntl.flock
 - Ollama liefert keine Host-CPU-/GPU-Auslastung; diese Werte stammen vom lokalen
   Linux-System und sind nicht exklusiv einem Modell zuordenbar.
 - GPU-Sensoren hängen von Kernel, Treiber, sysfs und Berechtigungen ab.
-- Die erste CPU-%-Anzeige lautet `Messung`, weil ein Differenzwert benötigt wird.
-- Die Ollama-Abfrage kann die TUI bei langsamer Netzwerkverbindung kurzzeitig
-  blockieren.
-- Viele geladene Modelle können auf kleinen Terminals aus dem sichtbaren Bereich
-  laufen; es gibt keinen separaten Modell-Scrollmodus.
+- Die CPU-%-Anzeige braucht einen Differenzwert: In der TUI steht im ersten
+  Frame `n/a`, `--once` misst dafür eine Sekunde.
+- Ein langsames Ollama verzögert nur den Modellstatus (eigener Thread); ein
+  langsames `nvidia-smi` verzögert dagegen die übrigen Sensorwerte bis zu seinem
+  Timeout.
+- Für Modellkarten gibt es keinen Scrollmodus; passen sie nicht, nennt die TUI
+  die Anzahl der ausgeblendeten Modelle.
 - Run-History und System-History enthalten keine Prompts oder vollständigen
   Modellantworten; nur `bench.jsonl` speichert gekürzte Antworten auf die festen
   Benchmark-Aufgaben.
@@ -523,10 +552,15 @@ sie sperren gleichzeitige Schreibzugriffe mehrerer llmtop-Prozesse (`fcntl.flock
 | `llmtop_adapters.py` | Onboarding, Diensterkennung sowie Installation der Open-WebUI-, Pi- und Hermes-Adapter |
 | `llmtop_tui.py` | curses-Rendering und Sampler (Sensor- und Ollama-Thread) |
 | `llmtop_bench.py` | Benchmark: Aufgabenkatalog, Prüfer, Runner, Judge, Textbericht und curses-Ansicht |
-| `open_webui/llmtop_run_metrics.py` | Open-WebUI-Filter |
+| `open_webui/llmtop_run_metrics.py` | Open-WebUI-Filter (Test: `open_webui/test_llmtop_run_metrics.py`) |
 | `pi/llmtop_run_metrics.ts` | Pi-Adapter |
+| `hermes/llmtop-hermes-metrics/` | natives Hermes-Plugin (`plugin.yaml`, `__init__.py`) |
+| `test_llmtop.py` | Testsuite (nur Standardbibliothek, ohne pytest) |
 | `status.md` | aktueller Projektstand und Grenzen |
-| `version.md` | Versionsschema und Changelog |
+| `version.md` | Versionsschema, Changelog und Release-Checkliste |
+| `AGENTS.md` | Arbeitsregeln für Mitwirkende und Coding-Agenten |
+| `plan/` | Planungs- und Analysedokumente der einzelnen Versionen |
+| `assets/` | Logo und Beispiel-Screenshot |
 | `packaging/build_deb.sh` | baut das Debian-Paket `llmtop_<Version>_all.deb` |
 | `.env.example` | Beispielkonfiguration |
 
@@ -541,6 +575,7 @@ python3 llmtop.py --once
 python3 llmtop.py --once --no-nvidia
 python3 test_llmtop.py
 python3 open_webui/test_llmtop_run_metrics.py
+sh packaging/build_deb.sh            # optional, benötigt dpkg-deb
 ```
 
 Die maßgebliche Versionsnummer steht in `VERSION` in `llmtop.py`. Bei einem

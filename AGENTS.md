@@ -4,7 +4,7 @@
 
 `llmtop` ist eine kleine Python-Terminalanwendung mit `llmtop.py` als Einstieg sowie fünf Kernmodulen für Quellen, Metriken, Adapter, curses-TUI und Benchmark. Sie zeigt über die Ollama-API den Status des geladenen Modells sowie CPU-, RAM-, GPU- und VRAM-Sensoren und bietet `--once`, lokalen Collector, Adapter für Open WebUI, Pi und Hermes Agent sowie einen Benchmark für lokale Ollama-Modelle (`--bench`).
 
-**Leitprinzip:** Einfachheit durch Standardbibliothek allein — kein pip, keine System-Packages, keine Konfigurationsdateien neben `.env`. Ausgeführt auf jedem Linux out of the box.
+**Leitprinzip:** Einfachheit durch Standardbibliothek allein — kein pip, keine System-Packages, keine vom Nutzer zu pflegenden Konfigurationsdateien neben `.env` (die vom Onboarding selbst geschriebene `config.json` unter `$XDG_STATE_HOME/llmtop/` ist Zustand, keine Nutzerkonfiguration). Ausgeführt auf jedem Linux out of the box.
 
 ## 1. Grundsätze
 
@@ -18,14 +18,14 @@
 - `llmtop_sources.py` enthält Sensoren und Ollama-Zugriffe, `llmtop_metrics.py` Run-Schema, History und Collector, `llmtop_adapters.py` Onboarding, Diensterkennung und Adapter-Installation (importiert `llmtop_metrics`, nie umgekehrt), `llmtop_tui.py` ausschließlich curses-Rendering und Sampler der Haupt-TUI; `llmtop_bench.py` Aufgabenkatalog, Prüfer, Runner, Auswertung, Textausgabe und die eigene curses-Ansicht des Benchmarks (importiert `llmtop_metrics`, `llmtop_sources` und für Farben `llmtop_tui`, nie umgekehrt); `llmtop.py` bleibt CLI-Einstieg.
 - `packaging/build_deb.sh` baut das Debian-Paket aus dem Arbeitsbaum (nur `dpkg-deb`); es enthält ausschließlich Projektdateien, keine Abhängigkeiten außer `python3`. Bei neuen Quelldateien das Skript mit anpassen.
 - Die Verzeichnisse `open_webui/` (Filteradapter `llmtop_run_metrics.py`), `pi/` (`llmtop_run_metrics.ts`) und `hermes/` (Plugin `llmtop-hermes-metrics`) sind reine Verteilungsschichten. Alle Adapter senden dasselbe Schema 2 über den Collector; sie sind nicht Teil der Kernmodule.
-- Sensoren greifen auf Systemressourcen zurück: `/proc/stat` (CPU), `/proc/meminfo` (RAM), sysfs oder `nvidia-smi` (GPU/VRAM), `/proc/loadavg` (Load).
-- Collector, History und Benchmark nutzen getrennte, begrenzte JSONL-Dateien unter `$XDG_STATE_HOME/llmtop/` (`bench.jsonl` für den Benchmark).
+- Sensoren greifen auf Systemressourcen zurück: `/proc/stat` (CPU), `/proc/meminfo` und cgroup (RAM), sysfs/hwmon oder `nvidia-smi` (GPU/VRAM/Power), powercap/RAPL, hwmon oder TCC per D-Bus (CPU-Power). `loadavg()` (`/proc/loadavg`) existiert, wird derzeit aber nicht angezeigt.
+- Collector, History und Benchmark nutzen getrennte, begrenzte JSONL-Dateien unter `$XDG_STATE_HOME/llmtop/` (`bench.jsonl` für den Benchmark). Lesen-Ändern-Ersetzen läuft unter `run_file_lock()` (Threadsperre plus `fcntl.flock` auf `<datei>.lock`); neue Schreibpfade auf diese Dateien müssen sie ebenfalls verwenden.
 
 ## 2. Arbeitsweise mit diesem Projekt
 
 ### Änderungen an den Kernmodulen
 - Fachgrenzen beibehalten: Quellen in `llmtop_sources.py`, Runmetriken und Collector in `llmtop_metrics.py`, Adapter und Onboarding in `llmtop_adapters.py`, curses der Haupt-TUI in `llmtop_tui.py`, Benchmark samt eigener Ansicht in `llmtop_bench.py`, CLI in `llmtop.py`.
-- Alle neuen Sensoren und Funktionen müssen die Standardbibliothek einhalten. Kein `subprocess` für neue externe Tools außer wo bereits etabliert: `nvidia-smi`, `docker` (Diensterkennung), `hermes` (Plugin-Aktivierung), `busctl`, `sudo` (RAPL-Helper) und `sys.executable` (begrenzter Python-Prozess für die Code-Aufgaben des Benchmarks; abschaltbar mit `--bench-no-exec`). Jeder Aufruf braucht Timeout und Fallback; fehlende Tools dürfen nie zum Abbruch führen.
+- Alle neuen Sensoren und Funktionen müssen die Standardbibliothek einhalten. Kein `subprocess` für neue externe Tools außer wo bereits etabliert: `nvidia-smi`, `docker` (Diensterkennung, Open-WebUI-Gateway), `hermes` (Plugin-Prüfung und -Aktivierung), `busctl` beziehungsweise ersatzweise `dbus-send` (TCC-CPU-Power), `sudo` (RAPL-Helper) und `sys.executable` (RAPL-Helper sowie begrenzter Python-Prozess für die Code-Aufgaben des Benchmarks; abschaltbar mit `--bench-no-exec`). Der Neustart per Taste `r` ersetzt den Prozess mit `os.execv`. Jeder Aufruf braucht Timeout und Fallback; fehlende Tools dürfen nie zum Abbruch führen.
 - Bestehende CLI-Optionen, Tastatürkürzel und Exit-Codes nur erweitern, nicht umbenennen oder löschen.
 - Farbschema (Cyan Struktur, abgestufte Auslastungsfarben, Grün/Gelb/Rot für Temperatur und Status) und Balkengeometrie konsistent halten.
 
@@ -63,7 +63,7 @@
 Die vorhandene Suite läuft mit `python3 test_llmtop.py` (nur Standardbibliothek, Dateizugriffe in temporären Verzeichnissen); der Open-WebUI-Adapter hat `open_webui/test_llmtop_run_metrics.py`. Ad-hoc-Tests und Mock-Ollama-Ergebnisse über Pipes laufen im Scratch-Verzeichnis (`/tmp/pi/...`). Neue Testfälle gehören in die bestehende Datei, keine weiteren Testdateien im Projektverzeichnis.
 
 ### Bekannte Randfälle — nicht ändern, nur kennen
-- CPU-Balken zeigt beim ersten Frame „Messung".
+- CPU-Wert zeigt im ersten TUI-Frame `n/a` (Differenzmessung); `--once` misst dafür eine Sekunde.
 - Der Ollama-Aufruf läuft im eigenen Thread `llmtop-ollama`; ein langsames Ollama verzögert nur den Modellstatus. Ein langsames `nvidia-smi` verzögert weiterhin den Sensor-Sampler (bekannt).
 - Viele geladene Modelle schieben Teile der TUI aus dem Terminalfenster.
 - `--once` ohne funktionierende Ollama-Verbindung zeigt Sensorwerte, aber keinen Modellstatus.
