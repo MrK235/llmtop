@@ -18,7 +18,7 @@ doc="$pkg/usr/share/doc/llmtop"
 mkdir -p "$lib/open_webui" "$lib/pi" "$lib/hermes/llmtop-hermes-metrics" \
          "$doc" "$pkg/usr/bin" "$pkg/DEBIAN"
 
-for f in llmtop.py llmtop_sources.py llmtop_metrics.py llmtop_adapters.py llmtop_tui.py llmtop_bench.py; do
+for f in llmtop.py llmtop_sources.py llmtop_metrics.py llmtop_adapters.py llmtop_tui.py llmtop_bench.py llmtop_web.py; do
     install -m 644 "$root/$f" "$lib/$f"
 done
 install -m 644 "$root/open_webui/llmtop_run_metrics.py" "$lib/open_webui/"

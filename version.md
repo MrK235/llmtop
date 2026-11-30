@@ -17,6 +17,14 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.4 — 30.11.2026
+
+- Neu: `--web` startet eine lokale Weboberfläche (neues Modul `llmtop_web.py`, nur Standardbibliothek) mit drei Bereichen: Monitor (CPU, Power, Temperatur, RAM, GPUs mit Verlaufslinien, geladene Modelle, aktuelle und letzte Runs), Runs (sortier- und filterbare Run-History mit Kennzahlen und Detailansicht) und Benchmark (Auswahl, Laufzeitschätzung, Live-Fortschritt mit Abbruch, Sitzungsliste, Rangliste mit Vergleich, Kategorie-Matrix, Aufgabendetails mit gespeicherter Antwort). Tasten `1`/`2`/`3` bzw. `b` wechseln die Bereiche.
+- Neu: `--web-bind` (Standard `127.0.0.1`) und `--web-port` (Standard `11436`); `--energy-rapl-sudo` ist zusätzlich mit `--web` erlaubt.
+- Sicherheit: Host-Header-Prüfung gegen DNS-Rebinding, Sitzungstoken für schreibende Endpunkte, begrenzte Anfragegröße und restriktive Content-Security-Policy.
+- `packaging/build_deb.sh` enthält `llmtop_web.py`.
+- Tests: 89 Tests, neu für Seite ohne externe Ressourcen, Host-/Token-Schutz, Status-, History- und Options-Endpunkte, Startvalidierung, vollständigen Benchmark-Lauf und Abbruch über die API sowie die `--web-*`-Optionsprüfung.
+
 ### 2.5.3 — 30.11.2026
 
 - Neu: Taste `b` öffnet aus der Haupt-TUI die Benchmark-Ansicht. Dort führt `q` („q zurück“) wieder in die TUI; ein laufender Benchmark wird wie bisher zuerst mit `q` abgebrochen. Der lokale Collector und die Adapter laufen während des Benchmarks weiter, sodass keine Pi-, Open-WebUI- oder Hermes-Ereignisse verloren gehen. Fehler oder `Strg+C` in der Benchmark-Ansicht führen zurück in die TUI.

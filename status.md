@@ -1,8 +1,18 @@
 # status.md — llmtop
 
-**Version 2.5.3** · Stand 30.11.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.4** · Stand 30.11.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
+
+`llmtop --web` stellt Monitor, Run-History und Benchmark als lokale
+Weboberfläche bereit (`llmtop_web.py`, Standard `127.0.0.1:11436`). Die Seite ist
+eingebettet und lädt keine externen Ressourcen. Der Server prüft den
+`Host`-Header und verlangt für Benchmark-Start und -Abbruch ein zufälliges
+Sitzungstoken; mit `--web-bind 0.0.0.0` gibt es keine Anmeldung. Je Server läuft
+höchstens ein Benchmark; ein gleichzeitig in der TUI oder per `--bench`
+gestarteter Benchmark wird nicht verhindert und verfälscht beide Messungen. Die
+Oberfläche wurde gegen einen Mock-Ollama mit Chromium geprüft (hell, dunkel,
+390 px Breite); ein Lauf mit echten Modellen steht noch aus.
 
 `llmtop --bench` führt einen festen, versionierten Aufgabenkatalog (10 Kategorien,
 `quick` 9 und `full` 18 Aufgaben) sequenziell gegen ausgewählte lokale Ollama-

@@ -1,0 +1,1350 @@
+"""Lokale Weboberfläche für llmtop: Monitor, Run-History und Benchmark im Browser.
+
+Der Server nutzt ausschließlich die Standardbibliothek (`http.server`). Er liest
+dieselben Quellen wie TUI und `--once` und startet Benchmarks über denselben
+`BenchRunner` wie die Bench-Ansicht. Die Oberfläche ist als eine Seite mit
+eingebettetem CSS und JavaScript in diesem Modul enthalten, damit keine weiteren
+Dateien gepflegt oder ausgeliefert werden müssen.
+
+Schutz: Standardmäßig nur Loopback. Der Host-Header wird gegen die erlaubten
+Namen geprüft (DNS-Rebinding), schreibende Endpunkte verlangen das zufällige
+Sitzungstoken aus der ausgelieferten Seite (CSRF).
+"""
+import hmac
+import json
+import logging
+import secrets
+import threading
+import time
+import urllib.parse
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import llmtop_bench
+import llmtop_metrics
+import llmtop_sources
+
+log = logging.getLogger(__name__)
+
+DEFAULT_WEB_BIND = "127.0.0.1"
+DEFAULT_WEB_PORT = 11436
+SENSOR_INTERVAL = 1.0
+OLLAMA_INTERVAL = 2.0
+SPARK_POINTS = 120
+MAX_BODY = 16 * 1024
+MAX_BENCH_LOG = 400
+HISTORY_LIMIT = 500
+
+
+def _json_copy(value):
+    """Tiefe, JSON-sichere Kopie (auch für Werte aus anderen Threads)."""
+    return json.loads(json.dumps(value, ensure_ascii=False, default=str))
+
+
+# ---------------------------------------------------------------- Sensoren --
+
+class LiveSampler:
+    """Erfasst Sensoren und Ollama-Status in zwei Hintergrundthreads.
+
+    Wie in der TUI läuft Ollama in einem eigenen Thread, damit ein langsamer
+    Server die Sensorwerte nicht verzögert. Die letzten Werte stehen zusätzlich
+    als kurze Zeitreihe für die Verlaufslinien bereit.
+    """
+
+    def __init__(self, host, use_nvidia=True, interval=SENSOR_INTERVAL):
+        self.host = host
+        self.use_nvidia = use_nvidia
+        self.interval = max(0.2, float(interval))
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._threads = []
+        self.series = {key: deque(maxlen=SPARK_POINTS) for key in
+                       ("t", "cpu", "ram", "cpu_w", "gpu", "vram", "gpu_w")}
+        self.state = {"sensors": None, "ollama": {"ok": False, "version": None, "models": [],
+                                                   "error": "Messung"},
+                      "runs": [], "updated": None}
+
+    def start(self):
+        for name, target in (("llmtop-web-sensors", self._sensor_loop),
+                             ("llmtop-web-ollama", self._ollama_loop)):
+            thread = threading.Thread(target=target, name=name, daemon=True)
+            thread.start()
+            self._threads.append(thread)
+        return self
+
+    def stop(self):
+        self._stop.set()
+
+    def _ollama_loop(self):
+        while not self._stop.is_set():
+            result = llmtop_sources.collect_ollama(self.host)
+            with self._lock:
+                self.state["ollama"] = result
+            self._stop.wait(OLLAMA_INTERVAL)
+
+    def sample_sensors(self, previous):
+        """Ein Sensordurchlauf; liefert (Messwerte, neue CPU-Summen)."""
+        current = llmtop_sources.read_cpu_totals()
+        cpu = llmtop_sources.cpu_percent(previous, current) if previous else None
+        gpus, gpu_error = llmtop_sources.collect_gpus(self.use_nvidia)
+        power = llmtop_sources.collect_cpu_power(gpus=gpus)
+        temp, temp_source = llmtop_sources.cpu_temperature()
+        ram_pct, ram_total, ram_avail = llmtop_sources.get_ram_pct()
+        sensors = {
+            "cpu": {"pct": cpu, "name": llmtop_sources.cpu_name(),
+                    "cores": llmtop_sources.cpu_count(), "temp_c": temp,
+                    "temp_source": temp_source, "power_w": power.get("watt"),
+                    "power_limit_w": power.get("limit"), "power_source": power.get("source")},
+            "ram": {"pct": ram_pct, "total_gib": ram_total, "avail_gib": ram_avail},
+            "gpus": gpus, "gpu_error": gpu_error,
+        }
+        return sensors, current
+
+    def _sensor_loop(self):
+        previous = llmtop_sources.read_cpu_totals()
+        while not self._stop.wait(self.interval):
+            try:
+                sensors, previous = self.sample_sensors(previous)
+                runs = _display_runs()
+            except Exception as exc:  # Sensorfehler dürfen den Server nie beenden
+                log.debug("Web-Sampler: %s", exc, exc_info=True)
+                continue
+            self._record(sensors, runs)
+
+    def _record(self, sensors, runs):
+        gpus = sensors.get("gpus") or []
+        utils = [g["util"] for g in gpus if isinstance(g.get("util"), (int, float))]
+        vram = [g["vram_pct"] for g in gpus if isinstance(g.get("vram_pct"), (int, float))]
+        watts = [g["power_watt"] for g in gpus if isinstance(g.get("power_watt"), (int, float))
+                 and g.get("power_scope") != "cpu"]
+        with self._lock:
+            self.state.update(sensors=sensors, runs=runs, updated=time.time())
+            point = {"t": round(time.time(), 1), "cpu": sensors["cpu"]["pct"],
+                     "ram": sensors["ram"]["pct"], "cpu_w": sensors["cpu"]["power_w"],
+                     "gpu": max(utils) if utils else None, "vram": max(vram) if vram else None,
+                     "gpu_w": sum(watts) if watts else None}
+            for key, value in point.items():
+                self.series[key].append(None if value is None else round(float(value), 2))
+
+    def snapshot(self):
+        with self._lock:
+            state = _json_copy(self.state)
+            state["series"] = {key: list(values) for key, values in self.series.items()}
+        return state
+
+
+def _display_runs():
+    from llmtop_tui import current_display_runs
+    return current_display_runs(llmtop_metrics.load_run_events())
+
+
+# ---------------------------------------------------------------- Run-Daten --
+
+def enrich_run(run, models=()):
+    """Ergänzt einen Run um abgeleitete Kennzahlen für die Weboberfläche."""
+    item = dict(run)
+    model = llmtop_metrics.model_for_run(run, list(models))
+    used, limit, pct = llmtop_metrics.context_values(run, model)
+    energy = llmtop_metrics.energy_metrics(run)
+    item.update({
+        "source_label": llmtop_metrics.run_source_label(run),
+        "identity": llmtop_metrics.run_identity_label(run),
+        "total_tokens": llmtop_metrics.total_tokens(run),
+        "rate": llmtop_metrics.token_rate(run),
+        "prefill_rate": llmtop_metrics.prefill_rate(run),
+        "context_used": used, "context_limit": limit, "context_pct": pct,
+        "energy_j": energy.get("energy_j"),
+        "j_per_1k_out": energy.get("joule_per_1000_output_tokens"),
+    })
+    return item
+
+
+def run_history(limit=HISTORY_LIMIT, models=()):
+    runs = llmtop_metrics.load_run_history(limit=limit)
+    runs.sort(key=lambda r: r.get("finished_at") or "", reverse=True)
+    return [enrich_run(run, models) for run in runs]
+
+
+# ---------------------------------------------------------------- Benchmark --
+
+def session_summary(session):
+    """Kurzeintrag einer Sitzung für die Liste."""
+    models = [m for m in session.get("models", []) if isinstance(m, dict)]
+    rated = [(((m.get("scores") or {}).get("quality")), m.get("model")) for m in models
+             if isinstance((m.get("scores") or {}).get("quality"), (int, float))]
+    best = max(rated, key=lambda pair: pair[0]) if rated else None
+    suite = session.get("suite") or {}
+    return {"bench_id": session.get("bench_id"), "started_at": session.get("started_at"),
+            "finished_at": session.get("finished_at"), "status": session.get("status"),
+            "profile": suite.get("profile"), "suite_id": suite.get("id"),
+            "task_count": len(suite.get("tasks") or []), "model_count": len(models),
+            "models": [m.get("model") for m in models],
+            "best_model": best[1] if best else None, "best_quality": best[0] if best else None,
+            "judge": (session.get("judge") or {}).get("model")}
+
+
+def session_detail(session, sessions):
+    """Vollständige Sitzung plus Vergleich mit der vorherigen gleicher Suite."""
+    previous = llmtop_bench.find_previous(sessions, session)
+    tasks = {t["id"]: {"id": t["id"], "category": t["category"], "judge": bool(t.get("judge"))}
+             for t in llmtop_bench.SUITE}
+    return {"session": session,
+            "previous": session_summary(previous) if previous else None,
+            "deltas": llmtop_bench.compare_deltas(session, previous),
+            "catalog": tasks}
+
+
+class WebBench:
+    """Hält höchstens einen laufenden Benchmark des Webservers und seinen Fortschritt."""
+
+    def __init__(self, host, use_nvidia=True, rapl_reader=None, store_path=None,
+                 baseline_s=None, runner_factory=None):
+        self.host = host
+        self.use_nvidia = use_nvidia
+        self.rapl_reader = rapl_reader
+        self.store_path = store_path
+        self.baseline_s = llmtop_bench.BASELINE_SECONDS if baseline_s is None else baseline_s
+        self.runner_factory = runner_factory or llmtop_bench.BenchRunner
+        self._lock = threading.Lock()
+        self.runner = None
+        self.thread = None
+        self.cancel = None
+        self.state = self._idle()
+
+    @staticmethod
+    def _idle():
+        return {"running": False, "phase": "idle", "progress": {}, "log": [], "session": None,
+                "started": None, "estimate_s": None, "config": None, "error": None,
+                "judge": None, "bench_id": None, "models_done": 0}
+
+    def options(self):
+        """Modelle, Kategorien und Profile für das Auswahlformular."""
+        installed = llmtop_bench.scan_models(self.host, self.use_nvidia)
+        sessions = llmtop_bench.load_sessions(self.store_path)
+        profiles = {}
+        for profile in ("quick", "full"):
+            tasks = llmtop_bench.select_tasks(profile)
+            profiles[profile] = {"tasks": len(tasks),
+                                 "per_category": {c: sum(1 for t in tasks if t["category"] == c)
+                                                  for c in llmtop_bench.CATEGORIES}}
+        walls = [t["metrics"]["wall_s"] for s in sessions for m in s.get("models", [])
+                 for t in m.get("tasks", []) if (t.get("metrics") or {}).get("wall_s")]
+        per_task = (sorted(walls)[len(walls) // 2] if walls
+                    else llmtop_bench.DEFAULT_SECONDS_PER_TASK)
+        return {"models": installed, "categories": llmtop_bench.CATEGORIES, "profiles": profiles,
+                "seconds_per_task": per_task,
+                "seconds_per_model": llmtop_bench.SECONDS_PER_MODEL_OVERHEAD,
+                "baseline_s": self.baseline_s, "vram_mb": llmtop_bench._total_vram_mb(self.use_nvidia)}
+
+    def validate(self, config):
+        """Prüft eine Startanfrage und liefert (Modelle, Aufgaben, normierte Konfiguration)."""
+        if not isinstance(config, dict):
+            raise ValueError("Ungültige Anfrage")
+        profile = config.get("profile") or "quick"
+        categories = config.get("categories")
+        if categories is not None and not isinstance(categories, list):
+            raise ValueError("Kategorien müssen eine Liste sein")
+        tasks = llmtop_bench.select_tasks(profile, categories)
+        if not tasks:
+            raise ValueError("Keine Aufgaben für die gewählten Kategorien")
+        installed = [m["name"] for m in llmtop_bench.list_models(self.host)]
+        if not installed:
+            raise ValueError("Keine Modelle installiert oder Ollama nicht erreichbar")
+        wanted = config.get("models")
+        if not isinstance(wanted, list) or not wanted:
+            raise ValueError("Mindestens ein Modell auswählen")
+        unknown = [m for m in wanted if m not in installed]
+        if unknown:
+            raise ValueError("Unbekannte Modelle: " + ", ".join(map(str, unknown)))
+        models = [m for m in installed if m in wanted]
+        try:
+            repeat = int(config.get("repeat") or 1)
+            cooldown = float(config.get("cooldown") or 0.0)
+        except (TypeError, ValueError):
+            raise ValueError("Wiederholungen und Pause müssen Zahlen sein") from None
+        if not 1 <= repeat <= 10:
+            raise ValueError("Wiederholungen müssen zwischen 1 und 10 liegen")
+        if not 0 <= cooldown <= 3600:
+            raise ValueError("Pause muss zwischen 0 und 3600 Sekunden liegen")
+        judge = config.get("judge") or None
+        if judge is not None and judge not in installed:
+            raise ValueError(f"Judge-Modell {judge} ist nicht installiert")
+        normalized = {"models": models, "profile": profile,
+                      "categories": categories or list(llmtop_bench.CATEGORIES),
+                      "repeat": repeat, "cooldown": cooldown,
+                      "execute": bool(config.get("execute", True)), "judge": judge}
+        return models, tasks, normalized
+
+    def start(self, config):
+        models, tasks, normalized = self.validate(config)
+        with self._lock:
+            if self.state["running"]:
+                raise RuntimeError("Es läuft bereits ein Benchmark")
+            sessions = llmtop_bench.load_sessions(self.store_path)
+            self.cancel = threading.Event()
+            self.state = self._idle()
+            self.state.update(running=True, phase="start", started=time.time(),
+                              config=normalized,
+                              estimate_s=llmtop_bench.estimate_seconds(
+                                  tasks, normalized["repeat"], len(models), sessions))
+            self.runner = self.runner_factory(
+                self.host, models, tasks, repeat=normalized["repeat"],
+                use_nvidia=self.use_nvidia, rapl_reader=self.rapl_reader,
+                execute=normalized["execute"], cooldown=normalized["cooldown"],
+                baseline_s=self.baseline_s, cancel_event=self.cancel, on_event=self._on_event,
+                store_path=self.store_path, profile=normalized["profile"],
+                judge_model=normalized["judge"])
+            self.thread = threading.Thread(target=self._run, name="llmtop-web-bench", daemon=True)
+            self.thread.start()
+        return normalized
+
+    def _run(self):
+        try:
+            self.runner.run()
+        except Exception as exc:
+            log.warning("Web-Benchmark fehlgeschlagen: %s", exc, exc_info=True)
+            with self._lock:
+                self.state["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        finally:
+            with self._lock:
+                self.state["running"] = False
+                self.state["phase"] = "done"
+
+    def _on_event(self, event):
+        # Läuft im Runner-Thread; Kopien entstehen dort, wo die Sitzung verändert wird.
+        kind = event.get("type")
+        with self._lock:
+            state = self.state
+            if kind == "start":
+                state["session"] = _json_copy(event["session"])
+                state["bench_id"] = event["session"].get("bench_id")
+                state["phase"] = "baseline"
+            elif kind == "model_start":
+                state["phase"] = "model"
+                state["progress"] = {"model": event.get("model"), "task_id": "Kaltstart",
+                                     "number": 0, "total": None}
+            elif kind == "task_start":
+                state["phase"] = "task"
+                state["progress"] = {key: event.get(key) for key in
+                                     ("model", "task_id", "category", "rep", "number", "total")}
+            elif kind == "task_done":
+                entry = event.get("entry") or {}
+                metrics = entry.get("metrics") or {}
+                state["log"].append({
+                    "model": event.get("model"), "task_id": entry.get("task_id"),
+                    "category": entry.get("category"), "rep": entry.get("rep"),
+                    "score": entry.get("score"), "check": entry.get("check"),
+                    "error": entry.get("error"), "truncated": entry.get("truncated"),
+                    "wall_s": metrics.get("wall_s"), "decode_tps": metrics.get("decode_tps"),
+                    "output_tokens": metrics.get("output_tokens"),
+                    "ttft_s": metrics.get("first_token_duration_s")})
+                del state["log"][:-MAX_BENCH_LOG]
+            elif kind == "model_done":
+                state["models_done"] += 1
+                if self.runner is not None and self.runner.session is not None:
+                    state["session"] = _json_copy(self.runner.session)
+            elif kind == "judge_start":
+                state["phase"] = "judge"
+                state["judge"] = {"model": event.get("model"), "rated": 0}
+                state["progress"] = dict(state["progress"], task_id="Judge-Bewertung")
+            elif kind == "judge_done":
+                if state["judge"] is not None:
+                    state["judge"]["rated"] += 1
+            elif kind == "done":
+                state["session"] = _json_copy(event["session"])
+                state["phase"] = "done"
+
+    def request_cancel(self):
+        with self._lock:
+            if not self.state["running"] or self.cancel is None:
+                return False
+            self.cancel.set()
+            self.state["phase"] = "cancelling"
+            return True
+
+    def snapshot(self):
+        with self._lock:
+            state = _json_copy(self.state)
+        if state["started"]:
+            state["elapsed_s"] = round(time.time() - state["started"], 1)
+        return state
+
+
+# -------------------------------------------------------------------- HTTP --
+
+def allowed_host_names(bind, port):
+    """Host-Header, die der Server akzeptiert (Schutz gegen DNS-Rebinding)."""
+    names = {"localhost", "127.0.0.1", "[::1]"}
+    if bind not in ("", "0.0.0.0", "::"):
+        names.add(f"[{bind}]" if ":" in bind else bind)
+    return names | {f"{name}:{port}" for name in names}
+
+
+class WebApp:
+    """Bündelt Sampler, Benchmark und Zugriffsprüfung für den Handler."""
+
+    def __init__(self, host, version, use_nvidia=True, bind=DEFAULT_WEB_BIND, port=DEFAULT_WEB_PORT,
+                 sampler=None, bench=None, collector_status=None):
+        self.host = host
+        self.version = version
+        self.use_nvidia = use_nvidia
+        self.bind = bind
+        self.port = port
+        self.token = secrets.token_urlsafe(24)
+        self.sampler = sampler or LiveSampler(host, use_nvidia)
+        self.bench = bench or WebBench(host, use_nvidia)
+        self.collector_status = collector_status
+        self._history_cache = (0.0, None)
+
+    def host_allowed(self, header):
+        if self.bind in ("0.0.0.0", "::"):
+            return True  # bewusst für das LAN freigegeben
+        return bool(header) and header.lower() in allowed_host_names(self.bind, self.port)
+
+    def status(self):
+        snap = self.sampler.snapshot()
+        token, _url = llmtop_metrics.collector_config()
+        models = snap["ollama"].get("models") or []
+        snap["runs"] = [enrich_run(run, models) for run in snap.get("runs") or []]
+        snap.update(version=self.version, host=self.host, now=time.time(),
+                    collector={"configured": bool(token), "status": self.collector_status},
+                    bench_running=self.bench.state.get("running", False))
+        return snap
+
+    def history(self, limit=HISTORY_LIMIT):
+        now = time.monotonic()
+        stamp, cached = self._history_cache
+        if cached is None or now - stamp > 2.0:
+            models = self.sampler.state["ollama"].get("models") or []
+            cached = run_history(HISTORY_LIMIT, models)
+            self._history_cache = (now, cached)
+        return cached[:max(1, min(HISTORY_LIMIT, limit))]
+
+    def page(self):
+        return (PAGE.replace("__TOKEN__", self.token)
+                .replace("__VERSION__", self.version or "?"))
+
+
+def make_handler(app):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "llmtop-web"
+        sys_version = ""
+
+        def log_message(self, fmt, *args):
+            log.debug("web %s - " + fmt, self.address_string(), *args)
+
+        def _send(self, status, body, content_type="application/json; charset=utf-8"):
+            data = body if isinstance(body, bytes) else body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if content_type.startswith("text/html"):
+                self.send_header("Content-Security-Policy",
+                                 "default-src 'none'; style-src 'unsafe-inline'; "
+                                 "script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; "
+                                 "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        def _json(self, status, value):
+            self._send(status, json.dumps(value, ensure_ascii=False, default=str))
+
+        def _guard(self):
+            if not app.host_allowed(self.headers.get("Host")):
+                self._json(421, {"error": "Host nicht erlaubt"})
+                return False
+            return True
+
+        def do_HEAD(self):
+            self.do_GET()
+
+        def do_GET(self):
+            if not self._guard():
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            path, query = parsed.path, urllib.parse.parse_qs(parsed.query)
+            try:
+                if path in ("/", "/index.html"):
+                    self._send(200, app.page(), "text/html; charset=utf-8")
+                elif path == "/api/status":
+                    self._json(200, app.status())
+                elif path == "/api/history":
+                    try:
+                        limit = int((query.get("limit") or [HISTORY_LIMIT])[0])
+                    except ValueError:
+                        limit = HISTORY_LIMIT
+                    self._json(200, {"runs": app.history(limit)})
+                elif path == "/api/bench/options":
+                    self._json(200, app.bench.options())
+                elif path == "/api/bench/state":
+                    self._json(200, app.bench.snapshot())
+                elif path == "/api/bench/sessions":
+                    sessions = llmtop_bench.load_sessions(app.bench.store_path)
+                    self._json(200, {"sessions": [session_summary(s) for s in reversed(sessions)]})
+                elif path.startswith("/api/bench/sessions/"):
+                    ref = urllib.parse.unquote(path.rsplit("/", 1)[1])
+                    sessions = llmtop_bench.load_sessions(app.bench.store_path)
+                    try:
+                        session = llmtop_bench.find_session(sessions, ref)
+                    except ValueError as exc:
+                        self._json(404, {"error": str(exc)})
+                        return
+                    self._json(200, session_detail(session, sessions))
+                else:
+                    self._json(404, {"error": "nicht gefunden"})
+            except Exception as exc:  # pragma: no cover - Schutz des Serverthreads
+                log.warning("Web-Anfrage %s fehlgeschlagen: %s", path, exc, exc_info=True)
+                self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+        def do_POST(self):
+            if not self._guard():
+                return
+            supplied = self.headers.get("X-Llmtop-Token") or ""
+            if not hmac.compare_digest(supplied, app.token):
+                self._json(403, {"error": "Token fehlt oder ist ungültig"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY:
+                self._json(413, {"error": "Anfrage zu groß"})
+                return
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+            except (ValueError, UnicodeDecodeError):
+                self._json(400, {"error": "ungültiges JSON"})
+                return
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/api/bench/start":
+                try:
+                    config = app.bench.start(body)
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
+                except RuntimeError as exc:
+                    self._json(409, {"error": str(exc)})
+                else:
+                    self._json(202, {"started": True, "config": config})
+            elif path == "/api/bench/cancel":
+                self._json(200, {"cancelled": app.bench.request_cancel()})
+            else:
+                self._json(404, {"error": "nicht gefunden"})
+
+    return Handler
+
+
+def serve(host, version, bind=None, port=None, use_nvidia=True, rapl_reader=None,
+          collector_status=None, out=None, ready=None):
+    """Startet den Webserver blockierend; Strg-C beendet ihn sauber."""
+    import sys
+    out = out or sys.stdout
+    bind = bind or DEFAULT_WEB_BIND
+    port = DEFAULT_WEB_PORT if port is None else int(port)
+    if not 0 <= port <= 65535:
+        raise ValueError("--web-port muss zwischen 0 und 65535 liegen")
+    bench = WebBench(host, use_nvidia, rapl_reader=rapl_reader)
+    app = WebApp(host, version, use_nvidia, bind, port, bench=bench,
+                 collector_status=collector_status)
+    server = ThreadingHTTPServer((bind, port), make_handler(app))
+    server.daemon_threads = True
+    app.port = server.server_address[1]
+    app.sampler.start()
+    shown = "localhost" if bind in ("127.0.0.1", "::1") else bind
+    print(f"llmtop Web {version} läuft auf http://{shown}:{app.port}/  (Strg-C beendet)", file=out, flush=True)
+    if bind not in ("127.0.0.1", "::1", "localhost"):
+        print("Hinweis: Die Oberfläche ist im Netzwerk erreichbar; Benchmarks lassen sich "
+              "von dort starten.", file=out, flush=True)
+    if ready is not None:
+        ready(app, server)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        app.bench.request_cancel()
+        app.sampler.stop()
+        server.server_close()
+        if app.bench.thread is not None:
+            app.bench.thread.join(timeout=10.0)
+    return 0
+
+
+# ------------------------------------------------------------------- Seite --
+# Eine Seite, eingebettetes CSS/JS, keine externen Ressourcen (läuft offline).
+
+PAGE = r"""<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="llmtop-token" content="__TOKEN__">
+<title>llmtop</title>
+<style>
+:root{
+  --bg:#141718;--panel:#1b1f20;--panel2:#202526;--line:#2b3133;--line2:#353c3e;
+  --text:#d5dbdb;--dim:#8a9699;--faint:#5f6b6e;
+  --cyan:#00c7ae;--cyan-ink:#062b26;
+  --green:#46c46c;--amber:#e8b13a;--orange:#ef8a3c;--red:#ef5b5b;--yellow:#d9c84a;
+  --mono:ui-monospace,"JetBrains Mono","DejaVu Sans Mono","Cascadia Mono",Menlo,Consolas,monospace;
+  --sans:system-ui,-apple-system,"Segoe UI","Noto Sans",Roboto,"Helvetica Neue",Arial,sans-serif;
+  color-scheme:dark;
+}
+@media (prefers-color-scheme:light){:root:not([data-theme="dark"]){
+  --bg:#f3f5f5;--panel:#ffffff;--panel2:#f7f9f9;--line:#dfe4e5;--line2:#cfd6d8;
+  --text:#1b2224;--dim:#5a676b;--faint:#8b979a;--cyan:#00897a;--cyan-ink:#e6f6f3;
+  --green:#23924a;--amber:#b7800f;--orange:#c4621a;--red:#cf3a3a;--yellow:#9a8a12;color-scheme:light;}}
+:root[data-theme="light"]{
+  --bg:#f3f5f5;--panel:#ffffff;--panel2:#f7f9f9;--line:#dfe4e5;--line2:#cfd6d8;
+  --text:#1b2224;--dim:#5a676b;--faint:#8b979a;--cyan:#00897a;--cyan-ink:#e6f6f3;
+  --green:#23924a;--amber:#b7800f;--orange:#c4621a;--red:#cf3a3a;--yellow:#9a8a12;color-scheme:light;}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 var(--sans)}
+body{min-height:100vh}
+.mono,td.n,.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+button,input,select{font:inherit;color:inherit}
+a{color:var(--cyan)}
+/* Kopfzeile */
+header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}
+.bar{display:flex;align-items:center;gap:20px;max-width:1440px;margin:0 auto;padding:10px 20px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;font-family:var(--mono);font-weight:700;letter-spacing:.02em}
+.logo{width:26px;height:26px;border:2px solid var(--cyan);outline:1px solid var(--cyan);outline-offset:-6px;
+  display:grid;place-items:center;font-size:9px;color:var(--cyan);line-height:1}
+.brand .ver{color:var(--dim);font-weight:400}
+nav{display:flex;gap:2px}
+nav button{background:none;border:0;padding:6px 12px;border-radius:4px;color:var(--dim);cursor:pointer}
+nav button:hover{color:var(--text);background:var(--panel)}
+nav button[aria-selected="true"]{color:var(--text);background:var(--panel2);box-shadow:inset 0 -2px 0 var(--cyan)}
+nav kbd{font-family:var(--mono);font-size:11px;color:var(--faint);margin-left:6px}
+.status{margin-left:auto;display:flex;gap:16px;align-items:center;font-size:12.5px;color:var(--dim);flex-wrap:wrap}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--faint);margin-right:6px;vertical-align:1px}
+.dot.ok{background:var(--green)}.dot.warn{background:var(--amber)}.dot.err{background:var(--red)}
+.dot.live{background:var(--cyan);animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+.iconbtn{background:none;border:1px solid var(--line);border-radius:4px;padding:3px 8px;cursor:pointer;color:var(--dim)}
+.iconbtn:hover{color:var(--text);border-color:var(--line2)}
+main{max-width:1440px;margin:0 auto;padding:20px}
+/* Panels */
+.grid{display:grid;gap:16px}
+.g-mon{grid-template-columns:minmax(0,5fr) minmax(0,7fr)}
+@media (max-width:1000px){.g-mon{grid-template-columns:1fr}}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:6px}
+.ph{display:flex;align-items:baseline;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line)}
+.ph h2{margin:0;font-size:12px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--cyan)}
+.ph .sub{color:var(--faint);font-size:12px;font-family:var(--mono)}
+.ph .right{margin-left:auto;display:flex;gap:8px;align-items:center}
+.pb{padding:12px 14px}
+.empty{color:var(--faint);padding:18px 14px;font-size:13px}
+/* Messzeilen im TUI-Stil */
+.meter{display:grid;grid-template-columns:62px minmax(80px,1fr) 64px;align-items:center;gap:10px;padding:5px 0}
+.meter .lbl{color:var(--dim);font-size:12.5px}
+.meter .val{text-align:right;font-family:var(--mono);font-size:13px}
+.track{position:relative;height:14px;display:flex;align-items:center;font-family:var(--mono);color:var(--cyan);font-size:13px}
+.track .in{position:relative;flex:1;height:6px;margin:0 3px;background:var(--panel2);border-radius:1px;overflow:hidden;
+  background-image:linear-gradient(90deg,transparent calc(25% - 1px),var(--line) calc(25% - 1px),var(--line) 25%,transparent 25%,transparent calc(50% - 1px),var(--line) calc(50% - 1px),var(--line) 50%,transparent 50%,transparent calc(75% - 1px),var(--line) calc(75% - 1px),var(--line) 75%,transparent 75%)}
+.track .fill{position:absolute;inset:0 auto 0 0;width:0;transition:width .35s ease}
+.meta{color:var(--faint);font-size:12px;font-family:var(--mono);padding:0 0 4px 72px}
+.spark{display:block;width:100%;height:34px}
+.block+.block{border-top:1px solid var(--line);margin-top:10px;padding-top:10px}
+.bhead{display:flex;gap:8px;align-items:baseline;margin-bottom:4px}
+.bhead b{font-weight:600}
+.bhead .src{margin-left:auto;font-family:var(--mono);font-size:11.5px;color:var(--faint)}
+.c-green{color:var(--green)}.c-amber{color:var(--amber)}.c-orange{color:var(--orange)}.c-red{color:var(--red)}.c-dim{color:var(--dim)}.c-cyan{color:var(--cyan)}
+.bg-green{background:var(--green)}.bg-amber{background:var(--amber)}.bg-orange{background:var(--orange)}.bg-red{background:var(--red)}.bg-dim{background:var(--faint)}.bg-cyan{background:var(--cyan)}
+/* Modellkarten */
+.model{padding:12px 14px;border-bottom:1px solid var(--line)}
+.model:last-child{border-bottom:0}
+.model .top{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.model .name{font-family:var(--mono);font-weight:600;text-decoration:underline;text-decoration-color:var(--line2);text-underline-offset:3px}
+.tag{font-family:var(--mono);font-size:11.5px;color:var(--dim);border:1px solid var(--line);border-radius:3px;padding:0 5px}
+.model .unload{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--faint)}
+.split{display:flex;height:6px;border-radius:1px;overflow:hidden;margin:9px 0 5px;background:var(--panel2)}
+.split span{display:block;height:100%}
+.legend{display:flex;gap:16px;font-size:12px;color:var(--dim);font-family:var(--mono);flex-wrap:wrap}
+.legend i{display:inline-block;width:8px;height:8px;margin-right:5px;border-radius:1px;vertical-align:0}
+/* Tabellen */
+.tbl-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{font-weight:500;color:var(--dim);text-align:left;font-size:11.5px;letter-spacing:.04em;text-transform:uppercase;
+  padding:7px 10px;border-bottom:1px solid var(--line);white-space:nowrap;position:sticky;top:0;background:var(--panel)}
+th.n,td.n{text-align:right}
+th.sort{cursor:pointer;user-select:none}
+th.sort:hover{color:var(--text)}
+th.active{color:var(--cyan)}
+td{padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap;vertical-align:middle}
+tbody tr:last-child td{border-bottom:0}
+tbody tr.click{cursor:pointer}
+tbody tr.click:hover td{background:var(--panel2)}
+tbody tr.sel td{background:var(--panel2);box-shadow:inset 0 0 0 0 var(--cyan)}
+tbody tr.sel td:first-child{box-shadow:inset 2px 0 0 var(--cyan)}
+td.trunc{max-width:260px;overflow:hidden;text-overflow:ellipsis}
+.pill{display:inline-block;font-size:11.5px;padding:0 6px;border-radius:3px;border:1px solid currentColor;line-height:17px}
+.mini{display:inline-block;width:56px;height:5px;background:var(--panel2);vertical-align:middle;margin-left:8px;border-radius:1px;overflow:hidden}
+.mini span{display:block;height:100%}
+/* Kennzahlen */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));border-bottom:1px solid var(--line)}
+.kpi{padding:12px 14px;border-right:1px solid var(--line)}
+.kpi:last-child{border-right:0}
+.kpi .k{font-size:11.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.05em}
+.kpi .v{font-family:var(--mono);font-size:20px;margin-top:2px;overflow-wrap:anywhere}
+.kpi .v small{font-size:12px;color:var(--faint);margin-left:4px}
+/* Formularteile */
+.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--line)}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:4px;overflow:hidden}
+.seg button{background:none;border:0;padding:4px 10px;cursor:pointer;color:var(--dim);font-size:12.5px}
+.seg button+button{border-left:1px solid var(--line)}
+.seg button[aria-pressed="true"]{background:var(--panel2);color:var(--text);box-shadow:inset 0 -2px 0 var(--cyan)}
+input[type=search],input[type=number],select{background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:4px 8px;min-width:0}
+input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid var(--cyan);outline-offset:1px}
+.btn{border:1px solid var(--line2);background:var(--panel2);border-radius:4px;padding:6px 14px;cursor:pointer}
+.btn:hover{border-color:var(--dim)}
+.btn.primary{background:var(--cyan);border-color:var(--cyan);color:var(--cyan-ink);font-weight:600}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn.danger{border-color:var(--red);color:var(--red);background:none}
+.btn:disabled{opacity:.45;cursor:not-allowed;filter:none}
+label.chk{display:flex;gap:8px;align-items:center;cursor:pointer;padding:3px 0}
+input[type=checkbox]{accent-color:var(--cyan);width:14px;height:14px;margin:0}
+.field{display:grid;grid-template-columns:104px minmax(0,1fr);gap:10px;align-items:center;padding:5px 0}
+.field>span{color:var(--dim);font-size:12.5px}
+.hint{color:var(--faint);font-size:12px}
+.err{color:var(--red);font-size:13px}
+/* Benchmark */
+.g-bench{grid-template-columns:360px minmax(0,1fr)}
+.grid>*{min-width:0}
+@media (max-width:1000px){.g-bench{grid-template-columns:1fr}}
+.mlist{max-height:330px;overflow:auto}
+.mrow{display:grid;grid-template-columns:18px 1fr auto;gap:8px;align-items:center;padding:6px 14px;border-bottom:1px solid var(--line);cursor:pointer}
+.mrow:hover{background:var(--panel2)}
+.mrow .mn{font-family:var(--mono);font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mrow .md{grid-column:2/4;color:var(--faint);font-size:11.5px;font-family:var(--mono);margin-top:-3px}
+.cats{display:grid;grid-template-columns:1fr;gap:0}
+.cats label.chk{padding:2px 0}
+.cats .cnt{color:var(--faint);font-family:var(--mono);font-size:11px;margin-left:auto}
+.sessions{max-height:520px;overflow:auto}
+.srow{padding:8px 14px;border-bottom:1px solid var(--line);cursor:pointer}
+.srow:hover{background:var(--panel2)}
+.srow.sel{background:var(--panel2);box-shadow:inset 2px 0 0 var(--cyan)}
+.srow .l1{display:flex;gap:8px;font-family:var(--mono);font-size:12.5px}
+.srow .l1 .st{margin-left:auto;font-size:11.5px}
+.srow .l2{color:var(--faint);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.progress{height:8px;background:var(--panel2);border-radius:1px;overflow:hidden}
+.progress span{display:block;height:100%;background:var(--cyan);transition:width .4s ease}
+.runhead{display:flex;gap:28px;flex-wrap:wrap;margin:12px 0 4px}
+.runhead div .k{font-size:11.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.05em}
+.runhead div .v{font-family:var(--mono)}
+.log{max-height:360px;overflow:auto;font-family:var(--mono);font-size:12.5px}
+.log div{display:grid;grid-template-columns:20px minmax(120px,1.2fr) 120px 64px 70px minmax(0,2fr);gap:10px;padding:3px 14px;border-bottom:1px solid var(--line)}
+.log div span:last-child{color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.heat td.h{text-align:center;font-family:var(--mono);font-size:12px;min-width:56px}
+.heat td.h span{display:block;padding:3px 0;border-radius:2px}
+.answer{white-space:pre-wrap;font-family:var(--mono);font-size:12px;background:var(--panel2);border:1px solid var(--line);
+  border-radius:4px;padding:10px;max-height:300px;overflow:auto;margin:4px 0 8px}
+.kv{display:grid;grid-template-columns:170px 1fr;gap:2px 12px;font-size:13px}
+.kv dt{color:var(--dim)}.kv dd{margin:0;font-family:var(--mono);overflow-wrap:anywhere}
+.note{border-left:2px solid var(--amber);padding:6px 10px;color:var(--amber);font-size:12.5px;background:var(--panel2);margin:6px 0}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(460px,100%);background:var(--panel);border-left:1px solid var(--line2);
+  transform:translateX(100%);transition:transform .2s ease;z-index:20;display:flex;flex-direction:column}
+.drawer.open{transform:none}
+.drawer .ph{flex:none}
+.drawer .pb{overflow:auto}
+.hidden{display:none!important}
+.sym{font-family:var(--mono);width:14px;display:inline-block;text-align:center}
+footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);font-size:12px;font-family:var(--mono)}
+@media (max-width:640px){main{padding:12px}.bar{padding:8px 12px;gap:10px}.status{margin-left:0}.meta{padding-left:0}}
+</style>
+</head>
+<body>
+<header>
+ <div class="bar">
+  <div class="brand"><div class="logo" aria-hidden="true">&gt;_</div>llmtop <span class="ver">__VERSION__</span></div>
+  <nav role="tablist">
+   <button role="tab" data-tab="monitor" aria-selected="true">Monitor<kbd>1</kbd></button>
+   <button role="tab" data-tab="runs" aria-selected="false">Runs<kbd>2</kbd></button>
+   <button role="tab" data-tab="bench" aria-selected="false">Benchmark<kbd>3</kbd></button>
+  </nav>
+  <div class="status">
+   <span id="st-ollama"><span class="dot"></span>Ollama …</span>
+   <span id="st-collector"><span class="dot"></span>Collector</span>
+   <span id="st-bench" class="hidden"><span class="dot live"></span>Benchmark läuft</span>
+   <span id="st-clock" class="mono"></span>
+   <button class="iconbtn" id="theme" title="Hell/Dunkel umschalten" aria-label="Hell/Dunkel umschalten"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" style="display:block"><circle cx="6" cy="6" r="5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6 1a5 5 0 0 1 0 10z" fill="currentColor"/></svg></button>
+  </div>
+ </div>
+</header>
+
+<main>
+<!-- ======================= Monitor ======================= -->
+<section id="tab-monitor">
+ <div class="grid g-mon">
+  <div class="grid" style="align-content:start">
+   <div class="panel">
+    <div class="ph"><h2>System</h2><span class="sub" id="cpu-name"></span></div>
+    <div class="pb" id="sys"></div>
+   </div>
+   <div class="panel">
+    <div class="ph"><h2>GPU</h2><span class="sub" id="gpu-count"></span></div>
+    <div class="pb" id="gpus"></div>
+   </div>
+  </div>
+  <div class="grid" style="align-content:start">
+   <div class="panel">
+    <div class="ph"><h2>Ollama</h2><span class="sub" id="ollama-host"></span><span class="right sub" id="ollama-count"></span></div>
+    <div id="models"></div>
+   </div>
+   <div class="panel">
+    <div class="ph"><h2>Aktuelle Runs</h2><span class="sub">live über Collector</span></div>
+    <div class="tbl-wrap" id="live-runs"></div>
+   </div>
+   <div class="panel">
+    <div class="ph"><h2>Letzte Runs</h2><span class="right"><button class="iconbtn" data-goto="runs">alle anzeigen →</button></span></div>
+    <div class="tbl-wrap" id="recent-runs"></div>
+   </div>
+  </div>
+ </div>
+</section>
+
+<!-- ======================= Runs ======================= -->
+<section id="tab-runs" class="hidden">
+ <div class="panel">
+  <div class="kpis" id="run-kpis"></div>
+  <div class="toolbar">
+   <div class="seg" id="run-sources"></div>
+   <input type="search" id="run-filter" placeholder="Modell filtern" style="width:200px">
+   <span class="hint" id="run-count" style="margin-left:auto"></span>
+  </div>
+  <div class="tbl-wrap" id="run-table" style="max-height:calc(100vh - 230px);overflow:auto"></div>
+ </div>
+</section>
+
+<!-- ======================= Benchmark ======================= -->
+<section id="tab-bench" class="hidden">
+ <div class="grid g-bench">
+  <div class="grid" style="align-content:start">
+   <div class="panel">
+    <div class="ph"><h2>Neuer Lauf</h2><span class="right"><button class="iconbtn" id="bench-rescan" title="Modelle neu einlesen">neu einlesen</button></span></div>
+    <div class="toolbar" style="padding:8px 14px">
+     <span class="hint" id="model-hint">Modelle</span>
+     <span style="margin-left:auto"></span>
+     <button class="iconbtn" id="sel-all">alle</button><button class="iconbtn" id="sel-none">keine</button>
+    </div>
+    <div class="mlist" id="bench-models"><div class="empty">Lade Modelle …</div></div>
+    <div class="pb" style="border-top:1px solid var(--line)">
+     <div class="field"><span>Profil</span><div class="seg" id="bench-profile">
+      <button data-v="quick" aria-pressed="true">quick</button><button data-v="full" aria-pressed="false">full</button></div></div>
+     <div class="field" style="align-items:start"><span style="padding-top:3px">Kategorien</span><div class="cats" id="bench-cats"></div></div>
+     <div class="field"><span>Wiederholungen</span><input type="number" id="bench-repeat" min="1" max="10" value="1" style="width:70px"></div>
+     <div class="field"><span>Pause (s)</span><input type="number" id="bench-cooldown" min="0" max="3600" value="0" style="width:70px"></div>
+     <div class="field"><span>Judge</span><select id="bench-judge"><option value="">ohne</option></select></div>
+     <div class="field"><span>Code</span><label class="chk"><input type="checkbox" id="bench-exec" checked>Code-Aufgaben ausführen</label></div>
+     <div style="display:flex;align-items:center;gap:10px;margin-top:12px">
+      <button class="btn primary" id="bench-start" disabled>Benchmark starten</button>
+      <span class="hint mono" id="bench-estimate"></span>
+     </div>
+     <div class="err" id="bench-error" style="margin-top:8px"></div>
+    </div>
+   </div>
+   <div class="panel">
+    <div class="ph"><h2>Sitzungen</h2><span class="sub" id="session-count"></span></div>
+    <div class="sessions" id="sessions"><div class="empty">Keine Sitzungen.</div></div>
+   </div>
+  </div>
+  <div class="grid" style="align-content:start">
+   <div class="panel hidden" id="bench-run">
+    <div class="ph"><h2>Laufender Benchmark</h2><span class="sub" id="run-phase"></span>
+     <span class="right"><button class="btn danger" id="bench-cancel">Abbrechen</button></span></div>
+    <div class="pb">
+     <div class="progress"><span id="run-bar" style="width:0"></span></div>
+     <div class="runhead" id="run-head"></div>
+    </div>
+    <div class="grid" style="grid-template-columns:minmax(0,1fr) 260px;gap:0;border-top:1px solid var(--line)">
+     <div class="log" id="run-log"></div>
+     <div class="pb" id="run-sensors" style="border-left:1px solid var(--line)"></div>
+    </div>
+   </div>
+   <div id="bench-result"><div class="panel"><div class="empty">Sitzung links auswählen oder einen neuen Lauf starten.</div></div></div>
+  </div>
+ </div>
+</section>
+</main>
+
+<aside class="drawer" id="drawer" aria-hidden="true">
+ <div class="ph"><h2 id="drawer-title">Details</h2><span class="right"><button class="iconbtn" id="drawer-close">Esc</button></span></div>
+ <div class="pb" id="drawer-body"></div>
+</aside>
+
+<footer id="foot"></footer>
+
+<script>
+"use strict";
+const TOKEN = document.querySelector('meta[name="llmtop-token"]').content;
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const isNum = v => typeof v === "number" && isFinite(v);
+const fx = (v, d = 1, suf = "") => isNum(v) ? v.toFixed(d) + suf : "–";
+const tok = v => !isNum(v) ? "–" : v >= 1e6 ? (v / 1e6).toFixed(1) + "M" : v >= 1000 ? (v / 1000).toFixed(1) + "k" : String(Math.round(v));
+const bytes = n => { if (!isNum(n)) return "–"; const u = ["B","KiB","MiB","GiB","TiB"]; let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return n.toFixed(1) + " " + u[i]; };
+const secs = s => { if (!isNum(s) || s < 0) return "–"; if (s < 10) return s.toFixed(2) + "s"; if (s < 60) return s.toFixed(1) + "s"; const t = Math.round(s), m = Math.floor(t / 60); if (m < 60) return m + "m " + String(t % 60).padStart(2, "0") + "s"; return Math.floor(m / 60) + "h " + String(m % 60).padStart(2, "0") + "m"; };
+const dur = s => { if (!isNum(s) || s < 0) return "–"; const t = Math.round(s), m = Math.floor(t / 60); if (m < 1) return t + "s"; if (m < 60) return m + "m " + String(t % 60).padStart(2, "0") + "s"; return Math.floor(m / 60) + "h " + String(m % 60).padStart(2, "0") + "m"; };
+const when = iso => { if (!iso) return "–"; const d = new Date(iso); if (isNaN(d)) return "–"; const today = new Date(); const hm = d.toLocaleTimeString("de-DE", {hour: "2-digit", minute: "2-digit"}); return d.toDateString() === today.toDateString() ? hm : d.toLocaleDateString("de-DE", {day: "2-digit", month: "2-digit"}) + " " + hm; };
+const whenLong = iso => { if (!iso) return "–"; const d = new Date(iso); return isNaN(d) ? "–" : d.toLocaleString("de-DE", {dateStyle: "medium", timeStyle: "short"}); };
+// Farbstufen wie in der TUI
+const utilCls = p => !isNum(p) ? "dim" : p > 90 ? "red" : p >= 60 ? "orange" : p >= 30 ? "amber" : "green";
+const tempCls = t => !isNum(t) ? "dim" : t >= 85 ? "red" : t >= 70 ? "amber" : "green";
+const rateCls = r => !isNum(r) || r <= 0 ? "dim" : r < 10 ? "red" : r < 50 ? "amber" : "green";
+const offCls = g => !isNum(g) ? "dim" : g > 55 ? "green" : g >= 45 ? "amber" : "red";
+const scoreCls = s => !isNum(s) ? "dim" : s >= .99 ? "green" : s >= .66 ? "amber" : s > 0 ? "orange" : "red";
+const qualCls = q => !isNum(q) ? "dim" : q >= 80 ? "green" : q >= 60 ? "amber" : q >= 40 ? "orange" : "red";
+const STATUS = {running: "aktiv", completed: "erledigt", cancelled: "abgebrochen", error: "Fehler"};
+const STATUS_CLS = {running: "cyan", completed: "green", cancelled: "amber", error: "red"};
+const BSTATUS = {completed: "abgeschlossen", aborted: "abgebrochen", running: "unvollständig", failed: "fehlgeschlagen"};
+const BSTATUS_CLS = {completed: "green", aborted: "amber", running: "cyan", failed: "red"};
+const sym = s => !isNum(s) ? "–" : s >= .99 ? "✓" : s <= 0 ? "✗" : "◐";
+
+async function api(path, opts = {}) {
+  const init = {headers: {}};
+  if (opts.body !== undefined) { init.method = "POST"; init.headers["Content-Type"] = "application/json"; init.headers["X-Llmtop-Token"] = TOKEN; init.body = JSON.stringify(opts.body); }
+  const res = await fetch(path, init);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.status + " " + res.statusText);
+  return data;
+}
+
+function meter(label, pct, valText, cls, title) {
+  const w = isNum(pct) ? Math.max(0, Math.min(100, pct)) : 0;
+  return `<div class="meter"${title ? ` title="${esc(title)}"` : ""}><span class="lbl">${esc(label)}</span>
+    <span class="track">[<span class="in"><span class="fill bg-${cls}" style="width:${w}%"></span></span>]</span>
+    <span class="val c-${isNum(pct) ? cls : "dim"}">${esc(valText)}</span></div>`;
+}
+function spark(values, max, cls) {
+  const pts = values.map((v, i) => [i, v]).filter(p => isNum(p[1]));
+  if (pts.length < 2) return `<svg class="spark" viewBox="0 0 120 34" preserveAspectRatio="none"></svg>`;
+  const n = Math.max(values.length - 1, 1), top = max || Math.max(...pts.map(p => p[1]), 1);
+  const xy = pts.map(([i, v]) => [(i / n * 120).toFixed(2), (32 - Math.min(v / top, 1) * 30).toFixed(2)]);
+  const line = xy.map(p => p.join(",")).join(" ");
+  const area = `0,34 ${xy[0][0]},34 ${line} ${xy[xy.length - 1][0]},34`;
+  return `<svg class="spark" viewBox="0 0 120 34" preserveAspectRatio="none" aria-hidden="true">
+    <polygon points="${area}" fill="var(--${cls})" opacity=".12"/>
+    <polyline points="${line}" fill="none" stroke="var(--${cls})" stroke-width="1.3" vector-effect="non-scaling-stroke"/></svg>`;
+}
+
+/* ---------------- Zustand ---------------- */
+const S = {tab: "monitor", status: null, history: [], runSort: {col: "finished_at", desc: true}, runSource: "", runFilter: "",
+  bench: {options: null, selected: new Set(), profile: "quick", cats: null, sessions: [], current: null, detail: null,
+          sort: {col: "quality", desc: true}, model: null, state: null, lastRunning: false}};
+
+/* ---------------- Tabs ---------------- */
+function setTab(t) {
+  S.tab = t;
+  $$("nav button").forEach(b => b.setAttribute("aria-selected", String(b.dataset.tab === t)));
+  ["monitor", "runs", "bench"].forEach(x => $("#tab-" + x).classList.toggle("hidden", x !== t));
+  try { localStorage.setItem("llmtop-tab", t); } catch (e) {}
+  if (t === "runs") loadHistory();
+  if (t === "bench") { if (!S.bench.options) loadBenchOptions(); loadSessions(); pollBench(); }
+}
+$$("nav button").forEach(b => b.onclick = () => setTab(b.dataset.tab));
+$$("[data-goto]").forEach(b => b.onclick = () => setTab(b.dataset.goto));
+document.addEventListener("keydown", e => {
+  if (e.target.matches("input,select,textarea")) return;
+  if (e.key === "Escape") return closeDrawer();
+  if (e.key === "1") setTab("monitor"); else if (e.key === "2") setTab("runs"); else if (e.key === "3" || e.key === "b") setTab("bench");
+});
+$("#theme").onclick = () => {
+  const cur = document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+  const next = cur === "light" ? "dark" : "light";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("llmtop-theme", next); } catch (e) {}
+};
+try { const t = localStorage.getItem("llmtop-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+
+/* ---------------- Drawer ---------------- */
+function openDrawer(title, html) { $("#drawer-title").textContent = title; $("#drawer-body").innerHTML = html; $("#drawer").classList.add("open"); $("#drawer").setAttribute("aria-hidden", "false"); }
+function closeDrawer() { $("#drawer").classList.remove("open"); $("#drawer").setAttribute("aria-hidden", "true"); }
+$("#drawer-close").onclick = closeDrawer;
+
+/* ---------------- Monitor ---------------- */
+function renderHeader(st) {
+  const o = st.ollama || {};
+  const oc = o.ok ? (o.error ? "warn" : "ok") : "err";
+  $("#st-ollama").innerHTML = `<span class="dot ${oc}"></span>Ollama ${o.ok ? esc(o.version || "") : "nicht erreichbar"}`;
+  $("#st-ollama").title = o.error || st.host;
+  const c = st.collector || {};
+  const cs = c.status || (c.configured ? "konfiguriert" : "nicht konfiguriert");
+  $("#st-collector").innerHTML = `<span class="dot ${/aktiv|konfiguriert/.test(cs) && !/nicht/.test(cs) ? "ok" : "warn"}"></span>Collector`;
+  $("#st-collector").title = cs;
+  $("#st-bench").classList.toggle("hidden", !st.bench_running);
+  $("#st-clock").textContent = new Date().toLocaleTimeString("de-DE");
+  $("#foot").textContent = `llmtop ${st.version} · ${st.host} · Sensoren 1 s · Ollama 2 s`;
+}
+function renderSystem(st) {
+  const s = st.sensors, ser = st.series || {};
+  if (!s) { $("#sys").innerHTML = `<div class="empty">Erste Messung läuft …</div>`; return; }
+  const cpu = s.cpu, ram = s.ram;
+  $("#cpu-name").textContent = `${cpu.name || "CPU"} · ${cpu.cores || "?"} Kerne`;
+  let h = `<div class="block">` + meter("CPU", cpu.pct, isNum(cpu.pct) ? cpu.pct.toFixed(1) + "%" : "n/a", utilCls(cpu.pct)) + spark(ser.cpu || [], 100, "cyan");
+  let pw = null, ptxt = "n/a";
+  if (isNum(cpu.power_w)) { pw = cpu.power_limit_w > 0 ? 100 * cpu.power_w / cpu.power_limit_w : 100 * cpu.power_w / 65; ptxt = cpu.power_w.toFixed(1) + " W"; }
+  h += meter("Power", pw, ptxt, utilCls(pw), cpu.power_source);
+  h += `<div class="meta">${esc(cpu.power_source || "")}${isNum(cpu.power_limit_w) ? " · Grenze " + cpu.power_limit_w.toFixed(0) + " W" : " · keine Grenze"}</div>`;
+  h += `<div class="meter"><span class="lbl">Temp</span><span></span><span class="val c-${tempCls(cpu.temp_c)}">${isNum(cpu.temp_c) ? cpu.temp_c.toFixed(1) + " °C" : "n/a"}</span></div>`;
+  if (cpu.temp_source) h += `<div class="meta">${esc(cpu.temp_source)}</div>`;
+  h += `</div><div class="block">` + meter("RAM", ram.pct, isNum(ram.pct) ? ram.pct.toFixed(1) + "%" : "n/a", utilCls(ram.pct)) + spark(ser.ram || [], 100, "cyan");
+  if (isNum(ram.total_gib)) h += `<div class="meta">${(ram.total_gib - ram.avail_gib).toFixed(1)} / ${ram.total_gib.toFixed(1)} GiB belegt · ${ram.avail_gib.toFixed(1)} GiB frei</div>`;
+  h += `</div>`;
+  $("#sys").innerHTML = h;
+  const gpus = s.gpus || [];
+  $("#gpu-count").textContent = gpus.length ? gpus.length + (gpus.length === 1 ? " Gerät" : " Geräte") : "";
+  if (!gpus.length) { $("#gpus").innerHTML = `<div class="empty">${esc(s.gpu_error || "keine GPU-Quelle gefunden")}</div>`; return; }
+  $("#gpus").innerHTML = gpus.map((g, i) => {
+    let b = `<div class="block"><div class="bhead"><span class="c-dim mono">GPU${i}</span><b>${esc(g.name)}</b><span class="src">${esc(g.source || "")}</span></div>`;
+    b += meter("Last", g.util, isNum(g.util) ? g.util + "%" : "n/a", utilCls(g.util));
+    if (i === 0) b += spark(ser.gpu || [], 100, "cyan");
+    if (isNum(g.mem_total)) b += meter("VRAM", g.vram_pct, isNum(g.vram_pct) ? g.vram_pct.toFixed(1) + "%" : "n/a", utilCls(g.vram_pct)) +
+      `<div class="meta">${fx(g.mem_used, 0)} / ${fx(g.mem_total, 0)} MiB</div>`;
+    if (isNum(g.temp_c)) b += `<div class="meter"><span class="lbl">Temp</span><span></span><span class="val c-${tempCls(g.temp_c)}">${g.temp_c.toFixed(1)} °C</span></div>`;
+    if (g.power_scope === "cpu" && isNum(s.cpu.power_w)) return b + `<div class="meta">Leistung als CPU-Power gezählt</div></div>`;
+    if (isNum(g.power_watt)) {
+      const lim = g.power_limit > 0 ? g.power_limit : null, p = lim ? 100 * g.power_watt / lim : 100 * g.power_watt / 115;
+      b += meter("Power", p, g.power_watt.toFixed(1) + " W", utilCls(p)) + `<div class="meta">${lim ? "Grenze " + lim.toFixed(0) + " W" : "keine Grenze"}</div>`;
+    }
+    return b + `</div>`;
+  }).join("");
+}
+function unloadText(exp) {
+  if (!exp) return "unload ?";
+  const s = Math.floor((new Date(exp) - Date.now()) / 1000);
+  if (isNaN(s)) return "unload ?"; if (s < 0) return "unload jetzt"; if (s >= 365 * 86400) return "dauerhaft geladen";
+  if (s >= 86400) return `unload in ${Math.floor(s / 86400)} d ${Math.floor(s % 86400 / 3600)} h`;
+  if (s >= 3600) return `unload in ${Math.floor(s / 3600)}:${String(Math.floor(s % 3600 / 60)).padStart(2, "0")} h`;
+  return `unload in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+function renderModels(st) {
+  const o = st.ollama || {};
+  $("#ollama-host").textContent = st.host;
+  if (!o.ok) { $("#models").innerHTML = `<div class="empty c-red">Ollama nicht erreichbar${o.error ? ": " + esc(o.error) : ""}</div>`; $("#ollama-count").textContent = ""; return; }
+  const ms = o.models || [];
+  $("#ollama-count").textContent = ms.length === 1 ? "1 Modell geladen" : ms.length + " Modelle geladen";
+  if (!ms.length) { $("#models").innerHTML = `<div class="empty">Kein Modell geladen (/api/ps ist leer)</div>`; return; }
+  $("#models").innerHTML = ms.map(m => {
+    const d = m.details || {}, size = Math.max(0, m.size || 0), vram = size ? Math.max(0, Math.min(size, m.size_vram || 0)) : 0;
+    const gp = size ? 100 * vram / size : null;
+    return `<div class="model"><div class="top"><span class="name">${esc(m.name)}</span>
+      ${[d.parameter_size, d.quantization_level, m.context_length ? "ctx " + m.context_length : ""].filter(Boolean).map(t => `<span class="tag">${esc(t)}</span>`).join("")}<span class="unload">${esc(unloadText(m.expires_at))}</span></div>
+      <div class="split" title="GPU ${fx(gp, 0)} % · CPU ${fx(isNum(gp) ? 100 - gp : null, 0)} %"><span class="bg-${offCls(gp)}" style="width:${gp || 0}%"></span><span class="bg-dim" style="width:${isNum(gp) ? 100 - gp : 0}%;opacity:.5"></span></div>
+      <div class="legend"><span><i class="bg-${offCls(gp)}"></i>VRAM ${bytes(vram)} · ${fx(gp, 0)} %</span><span><i class="bg-dim"></i>RAM ${bytes(size - vram)}</span><span>gesamt ${bytes(size)}</span></div></div>`;
+  }).join("");
+}
+function ctxCell(r) {
+  if (!isNum(r.context_used)) return `<span class="c-dim">–</span>`;
+  if (!isNum(r.context_limit)) return tok(r.context_used);
+  const p = r.context_pct;
+  return `${tok(r.context_used)}<span class="c-dim">/${tok(r.context_limit)}</span><span class="mini"><span class="bg-${utilCls(p)}" style="width:${Math.min(100, p)}%"></span></span>`;
+}
+function runRow(r, i, live) {
+  const st = r.status || "?";
+  const durS = live && st === "running" && r.started_at ? (Date.now() - new Date(r.started_at)) / 1000 : r.total_duration_s;
+  return `<tr class="click" data-i="${i}" data-live="${live ? 1 : 0}">
+    <td class="mono c-dim">${esc(when(r.finished_at || r.updated_at || r.started_at))}</td>
+    <td>${esc(r.source_label)}</td><td class="trunc mono">${esc(r.model)}</td>
+    <td><span class="c-${STATUS_CLS[st] || "dim"}">${esc(STATUS[st] || st)}</span></td>
+    <td class="n">${tok(r.total_tokens)}</td><td class="n">${ctxCell(r)}</td>
+    <td class="n c-${rateCls(r.rate)}">${fx(r.rate, 1)}</td><td class="n">${secs(r.first_token_duration_s)}</td>
+    <td class="n">${dur(durS)}</td></tr>`;
+}
+const RUN_HEAD = `<thead><tr><th>Zeit</th><th>Quelle</th><th>Modell</th><th>Status</th><th class="n">Tokens</th><th class="n">Kontext</th><th class="n">Tok/s</th><th class="n">TTFT</th><th class="n">Dauer</th></tr></thead>`;
+function renderLive(st) {
+  const runs = st.runs || [];
+  $("#live-runs").innerHTML = runs.length ? `<table>${RUN_HEAD}<tbody>${runs.map((r, i) => runRow(r, i, true)).join("")}</tbody></table>`
+    : `<div class="empty">Keine instrumentierten Requests aktiv.</div>`;
+  bindRunRows("#live-runs", runs);
+}
+function renderRecent() {
+  const runs = S.history.slice(0, 8);
+  $("#recent-runs").innerHTML = runs.length ? `<table>${RUN_HEAD}<tbody>${runs.map((r, i) => runRow(r, i, false)).join("")}</tbody></table>`
+    : `<div class="empty">Noch keine Runs in der History.</div>`;
+  bindRunRows("#recent-runs", runs);
+}
+function bindRunRows(sel, runs) { $$(sel + " tr.click").forEach(tr => tr.onclick = () => showRun(runs[+tr.dataset.i])); }
+const RUN_FIELDS = [["source_label", "Quelle"], ["model", "Modell"], ["provider", "Provider"], ["status", "Status", v => STATUS[v] || v], ["identity", "Kennung"],
+  ["started_at", "Start", whenLong], ["finished_at", "Ende", whenLong], ["prompt_tokens", "Prompt-Tokens", tok], ["output_tokens", "Ausgabe-Tokens", tok],
+  ["total_tokens", "Tokens gesamt", tok], ["context_used", "Kontext", tok], ["context_limit", "Kontextgrenze", tok],
+  ["rate", "Tok/s", v => fx(v, 1)], ["prefill_rate", "Prefill Tok/s", v => fx(v, 0)], ["prompt_eval_duration_s", "Prefill", secs],
+  ["first_token_duration_s", "TTFT", secs], ["load_duration_s", "Laden", secs], ["eval_duration_s", "Decode", secs],
+  ["total_duration_s", "Dauer", secs], ["energy_j", "Energie", v => isNum(v) ? v.toFixed(0) + " J · " + (v / 3600).toFixed(3) + " Wh" : "–"],
+  ["j_per_1k_out", "J / 1k Ausgabe", v => fx(v, 0)], ["compactions", "Kompaktierungen"], ["run_kind", "Run-Art"], ["platform", "Plattform"], ["error", "Fehler"]];
+function showRun(r) {
+  if (!r) return;
+  const rows = RUN_FIELDS.filter(([k]) => r[k] !== undefined && r[k] !== null && r[k] !== "")
+    .map(([k, l, f]) => `<dt>${esc(l)}</dt><dd>${esc(f ? f(r[k]) : r[k])}</dd>`).join("");
+  let extra = "";
+  const srcs = (r.energy || {}).sources;
+  if (Array.isArray(srcs) && srcs.length) extra = `<h3 class="c-cyan" style="font-size:12px;letter-spacing:.08em;text-transform:uppercase;margin:16px 0 6px">Energiequellen</h3><dl class="kv">` +
+    srcs.map(s => `<dt>${esc(s.source || "?")}</dt><dd>${fx(s.energy_j, 1, " J")} ${esc(s.scope || "")}</dd>`).join("") + `</dl>`;
+  openDrawer("Run-Details", `<dl class="kv">${rows}</dl>${extra}`);
+}
+
+/* ---------------- Runs-Tab ---------------- */
+const RCOLS = [["finished_at", "Zeit"], ["source_label", "Quelle"], ["model", "Modell"], ["status", "Status"], ["prompt_tokens", "Prompt", 1], ["output_tokens", "Ausgabe", 1],
+  ["context_used", "Kontext", 1], ["rate", "Tok/s", 1], ["prefill_rate", "Prefill/s", 1], ["first_token_duration_s", "TTFT", 1], ["total_duration_s", "Dauer", 1], ["energy_j", "Energie", 1]];
+function filteredRuns() {
+  const f = S.runFilter.toLowerCase();
+  let rs = S.history.filter(r => (!S.runSource || r.source === S.runSource) && (!f || String(r.model || "").toLowerCase().includes(f)));
+  const {col, desc} = S.runSort;
+  const has = rs.filter(r => r[col] !== null && r[col] !== undefined), miss = rs.filter(r => r[col] === null || r[col] === undefined);
+  has.sort((a, b) => { const x = a[col], y = b[col]; const c = isNum(x) && isNum(y) ? x - y : String(x).localeCompare(String(y), "de"); return desc ? -c : c; });
+  return has.concat(miss);
+}
+function renderRuns() {
+  const all = S.history;
+  const srcs = [...new Set(all.map(r => r.source))];
+  $("#run-sources").innerHTML = [["", "Alle"], ...srcs.map(s => [s, (all.find(r => r.source === s) || {}).source_label?.split("/")[0] || s])]
+    .map(([v, l]) => `<button data-v="${esc(v)}" aria-pressed="${S.runSource === v}">${esc(l)}</button>`).join("");
+  $$("#run-sources button").forEach(b => b.onclick = () => { S.runSource = b.dataset.v; renderRuns(); });
+  const rs = filteredRuns();
+  const rates = rs.map(r => r.rate).filter(isNum).sort((a, b) => a - b);
+  const med = rates.length ? rates[Math.floor(rates.length / 2)] : null;
+  const toks = rs.reduce((a, r) => a + (isNum(r.total_tokens) ? r.total_tokens : 0), 0);
+  const ej = rs.map(r => r.energy_j).filter(isNum), wh = ej.reduce((a, b) => a + b, 0) / 3600;
+  const ttfts = rs.map(r => r.first_token_duration_s).filter(isNum).sort((a, b) => a - b);
+  $("#run-kpis").innerHTML = [["Runs", rs.length, ""], ["Tokens", tok(toks), ""], ["Median Tok/s", fx(med, 1), ""],
+    ["Median TTFT", ttfts.length ? secs(ttfts[Math.floor(ttfts.length / 2)]) : "–", ""], ["Energie", ej.length ? wh.toFixed(2) : "–", ej.length ? "Wh · " + ej.length + " Runs" : ""]]
+    .map(([k, v, s]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}${s ? `<small>${s}</small>` : ""}</div></div>`).join("");
+  $("#run-count").textContent = `${rs.length} von ${all.length} Runs`;
+  if (!rs.length) { $("#run-table").innerHTML = `<div class="empty">Keine Runs${all.length ? " für diesen Filter" : " in der History"}.</div>`; return; }
+  const {col, desc} = S.runSort;
+  const head = RCOLS.map(([k, l, n]) => `<th class="sort${n ? " n" : ""}${k === col ? " active" : ""}" data-k="${k}">${l}${k === col ? (desc ? " ▾" : " ▴") : ""}</th>`).join("");
+  const body = rs.map((r, i) => `<tr class="click" data-i="${i}"><td class="mono c-dim">${esc(when(r.finished_at))}</td><td>${esc(r.source_label)}</td>
+    <td class="trunc mono">${esc(r.model)}</td><td class="c-${STATUS_CLS[r.status] || "dim"}">${esc(STATUS[r.status] || r.status)}</td>
+    <td class="n">${tok(r.prompt_tokens)}</td><td class="n">${tok(r.output_tokens)}</td><td class="n">${ctxCell(r)}</td>
+    <td class="n c-${rateCls(r.rate)}">${fx(r.rate, 1)}</td><td class="n">${isNum(r.prefill_rate) ? tok(r.prefill_rate) : "–"}</td>
+    <td class="n">${secs(r.first_token_duration_s)}</td><td class="n">${dur(r.total_duration_s)}</td>
+    <td class="n">${isNum(r.energy_j) ? (r.energy_j / 3600).toFixed(3) + " Wh" : "–"}</td></tr>`).join("");
+  $("#run-table").innerHTML = `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  $$("#run-table th.sort").forEach(th => th.onclick = () => { const k = th.dataset.k; S.runSort = {col: k, desc: S.runSort.col === k ? !S.runSort.desc : true}; renderRuns(); });
+  bindRunRows("#run-table", rs);
+}
+$("#run-filter").oninput = e => { S.runFilter = e.target.value; renderRuns(); };
+async function loadHistory() {
+  try { S.history = (await api("/api/history?limit=500")).runs || []; } catch (e) { return; }
+  renderRecent(); if (S.tab === "runs") renderRuns();
+}
+
+/* ---------------- Benchmark ---------------- */
+function catList() { return S.bench.cats ?? Object.keys((S.bench.options || {}).categories || {}); }
+function benchTasks() {
+  const o = S.bench.options; if (!o) return 0;
+  const per = o.profiles[S.bench.profile].per_category;
+  return catList().reduce((a, c) => a + (per[c] || 0), 0);
+}
+function renderBenchForm() {
+  const o = S.bench.options;
+  if (!o) return;
+  const ms = o.models || [];
+  $("#model-hint").textContent = ms.length ? `${S.bench.selected.size} / ${ms.length} Modelle` + (isNum(o.vram_mb) ? ` · VRAM ${(o.vram_mb / 1024).toFixed(1)} GiB` : "") : "Modelle";
+  $("#bench-models").innerHTML = ms.length ? ms.map((m, i) => `<label class="mrow" data-i="${i}">
+      <input type="checkbox" ${S.bench.selected.has(m.model) ? "checked" : ""}><span class="mn" title="${esc(m.model)}">${esc(m.model)}</span>
+      <span class="hint mono">${bytes(m.size_bytes)}</span>
+      <span class="md">${esc([m.params, m.quant].filter(Boolean).join(" · "))}${m.hint ? ` · <span class="${/passt/.test(m.hint) ? "c-green" : "c-amber"}">${esc(m.hint)}</span>` : ""}</span></label>`).join("")
+    : `<div class="empty">Keine Modelle gefunden. Läuft Ollama?</div>`;
+  $$("#bench-models .mrow input").forEach(inp => inp.onchange = () => {
+    const m = ms[+inp.closest(".mrow").dataset.i].model; inp.checked ? S.bench.selected.add(m) : S.bench.selected.delete(m); renderBenchForm();
+  });
+  const per = o.profiles[S.bench.profile].per_category, cats = catList();
+  $("#bench-cats").innerHTML = Object.entries(o.categories).map(([k, l]) => `<label class="chk"><input type="checkbox" data-k="${k}" ${cats.includes(k) ? "checked" : ""}>${esc(l)}<span class="cnt">${per[k] || 0}</span></label>`).join("");
+  $$("#bench-cats input").forEach(inp => inp.onchange = () => { S.bench.cats = $$("#bench-cats input").filter(x => x.checked).map(x => x.dataset.k); renderBenchForm(); });
+  $$("#bench-profile button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === S.bench.profile)));
+  const judge = $("#bench-judge"), jv = judge.value;
+  judge.innerHTML = `<option value="">ohne</option>` + ms.map(m => `<option value="${esc(m.model)}">${esc(m.model)}${S.bench.selected.has(m.model) ? " (bewertet sich selbst)" : ""}</option>`).join("");
+  judge.value = ms.some(m => m.model === jv) ? jv : "";
+  const n = benchTasks(), rep = Math.max(1, Math.min(10, +$("#bench-repeat").value || 1)), k = S.bench.selected.size;
+  const est = o.baseline_s + k * (n * rep * o.seconds_per_task + o.seconds_per_model);
+  $("#bench-estimate").textContent = k && n ? `${n * rep} Aufgaben × ${k} · ca. ${dur(est)}` : `${n} Aufgaben`;
+  const running = S.bench.state && S.bench.state.running;
+  $("#bench-start").disabled = !k || !n || running;
+  $("#bench-start").textContent = running ? "Benchmark läuft" : "Benchmark starten";
+}
+$$("#bench-profile button").forEach(b => b.onclick = () => { S.bench.profile = b.dataset.v; renderBenchForm(); });
+$("#bench-repeat").oninput = renderBenchForm;
+$("#sel-all").onclick = () => { (S.bench.options?.models || []).forEach(m => S.bench.selected.add(m.model)); renderBenchForm(); };
+$("#sel-none").onclick = () => { S.bench.selected.clear(); renderBenchForm(); };
+$("#bench-rescan").onclick = () => loadBenchOptions();
+async function loadBenchOptions() {
+  try { S.bench.options = await api("/api/bench/options"); } catch (e) { $("#bench-models").innerHTML = `<div class="empty c-red">${esc(e.message)}</div>`; return; }
+  const names = new Set(S.bench.options.models.map(m => m.model));
+  S.bench.selected = new Set([...S.bench.selected].filter(m => names.has(m)));
+  renderBenchForm();
+}
+$("#bench-start").onclick = async () => {
+  $("#bench-error").textContent = "";
+  const body = {models: [...S.bench.selected], profile: S.bench.profile, categories: catList(),
+    repeat: +$("#bench-repeat").value || 1, cooldown: +$("#bench-cooldown").value || 0,
+    judge: $("#bench-judge").value || null, execute: $("#bench-exec").checked};
+  try { await api("/api/bench/start", {body}); S.bench.current = null; pollBench(); }
+  catch (e) { $("#bench-error").textContent = e.message; }
+};
+$("#bench-cancel").onclick = async () => { $("#bench-cancel").disabled = true; try { await api("/api/bench/cancel", {body: {}}); } catch (e) {} };
+
+async function loadSessions() {
+  try { S.bench.sessions = (await api("/api/bench/sessions")).sessions || []; } catch (e) { return; }
+  const ss = S.bench.sessions;
+  $("#session-count").textContent = ss.length ? ss.length + " gespeichert" : "";
+  $("#sessions").innerHTML = ss.length ? ss.map(s => `<div class="srow${s.bench_id === S.bench.current ? " sel" : ""}" data-id="${esc(s.bench_id)}">
+     <div class="l1"><span>${esc(whenLong(s.started_at))}</span><span class="c-dim">${esc(s.profile || "?")}</span><span class="st c-${BSTATUS_CLS[s.status] || "dim"}">${esc(BSTATUS[s.status] || s.status)}</span></div>
+     <div class="l2">${s.model_count} ${s.model_count === 1 ? "Modell" : "Modelle"}${s.best_model ? ` · <span class="c-${qualCls(s.best_quality)}">${esc(s.best_model)} ${fx(s.best_quality, 1)}</span>` : ""}</div></div>`).join("")
+    : `<div class="empty">Noch keine Sitzungen gespeichert.</div>`;
+  $$("#sessions .srow").forEach(r => r.onclick = () => showSession(r.dataset.id));
+  if (!S.bench.current && ss.length && !(S.bench.state && S.bench.state.running)) showSession(ss[0].bench_id);
+}
+async function showSession(id) {
+  S.bench.current = id;
+  $$("#sessions .srow").forEach(r => r.classList.toggle("sel", r.dataset.id === id));
+  try { S.bench.detail = await api("/api/bench/sessions/" + encodeURIComponent(id)); } catch (e) { $("#bench-result").innerHTML = `<div class="panel"><div class="empty c-red">${esc(e.message)}</div></div>`; return; }
+  S.bench.model = null; renderResult();
+}
+const BCOLS = [["model", "Modell"], ["quality", "Qualität", 1], ["judge", "Judge", 1], ["tps", "Tok/s", 1], ["ttft", "TTFT", 1], ["prefill", "Prefill/s", 1],
+  ["load", "Laden", 1], ["j1k", "J/1k", 1], ["vram", "VRAM", 1], ["gpu", "GPU %", 1], ["qwh", "Q/Wh", 1]];
+function bval(m, k) {
+  const s = m.summary || {};
+  return {model: m.model, quality: s.quality, judge: s.judge, tps: s.decode_tps_med, ttft: s.ttft_med_s, prefill: s.prefill_tps_med,
+    load: (m.cold || {}).load_s, j1k: s.j_per_1k_out_med, vram: m.vram_peak_mb, gpu: m.offload_gpu_pct, qwh: s.quality_per_wh}[k];
+}
+function renderResult() {
+  const D = S.bench.detail; if (!D) return;
+  const s = D.session, models = (s.models || []).filter(m => m && typeof m === "object");
+  const hw = s.hardware || {}, suite = s.suite || {}, opt = s.options || {};
+  const hasJudge = models.some(m => isNum((m.summary || {}).judge));
+  const cols = BCOLS.filter(c => c[0] !== "judge" || hasJudge);
+  const {col, desc} = S.bench.sort;
+  const has = models.filter(m => bval(m, col) != null), miss = models.filter(m => bval(m, col) == null);
+  has.sort((a, b) => { const x = bval(a, col), y = bval(b, col); const c = isNum(x) && isNum(y) ? x - y : String(x).localeCompare(String(y), "de"); return desc ? -c : c; });
+  const sorted = has.concat(miss);
+  const deltas = D.deltas || {};
+  const cells = m => {
+    const s = m.summary || {}, d = deltas[m.model] || {};
+    const dq = isNum(d.quality) ? ` <span class="${d.quality >= 0 ? "c-green" : "c-red"}" title="gegenüber vorheriger Sitzung">${d.quality >= 0 ? "+" : ""}${d.quality.toFixed(1)}</span>` : "";
+    const dt = isNum(d.decode_tps) ? ` <span class="${d.decode_tps >= 0 ? "c-green" : "c-red"}">${d.decode_tps >= 0 ? "+" : ""}${d.decode_tps.toFixed(1)}</span>` : "";
+    const out = {model: `<span class="mono">${esc(m.model)}</span>${m.status && m.status !== "completed" ? ` <span class="pill c-${BSTATUS_CLS[m.status] || "dim"}">${esc(BSTATUS[m.status] || m.status)}</span>` : ""}<div class="hint mono">${esc([m.params, m.quant].filter(Boolean).join(" · "))}</div>`,
+      quality: `<span class="c-${qualCls(s.quality)}">${fx(s.quality, 1)}</span><span class="mini"><span class="bg-${qualCls(s.quality)}" style="width:${s.quality || 0}%"></span></span>${dq}`,
+      judge: fx(s.judge, 1), tps: `<span class="c-${rateCls(s.decode_tps_med)}">${fx(s.decode_tps_med, 1)}</span>${dt}`, ttft: secs(s.ttft_med_s),
+      prefill: isNum(s.prefill_tps_med) ? tok(s.prefill_tps_med) : "–", load: secs((m.cold || {}).load_s), j1k: fx(s.j_per_1k_out_med, 0),
+      vram: isNum(m.vram_peak_mb) ? (m.vram_peak_mb / 1024).toFixed(1) + " G" : "–", gpu: `<span class="c-${offCls(m.offload_gpu_pct)}">${fx(m.offload_gpu_pct, 0)}</span>`, qwh: fx(s.quality_per_wh, 0)};
+    return cols.map(([k, , n]) => `<td class="${n ? "n" : ""}">${out[k]}</td>`).join("");
+  };
+  const head = cols.map(([k, l, n]) => `<th class="sort${n ? " n" : ""}${k === col ? " active" : ""}" data-k="${k}">${l}${k === col ? (desc ? " ▾" : " ▴") : ""}</th>`).join("");
+  const cats = Object.keys(D.catalog ? Object.fromEntries(Object.values(D.catalog).map(t => [t.category, 1])) : {});
+  const usedCats = cats.filter(c => models.some(m => isNum(((m.scores || {}).categories || (m.summary || {}).categories || {})[c])));
+  const catNames = (S.bench.options || {}).categories || {};
+  const heat = usedCats.length ? `<div class="panel"><div class="ph"><h2>Kategorien</h2><span class="sub">Score 0–100 je Kategorie</span></div><div class="tbl-wrap"><table class="heat">
+     <thead><tr><th>Modell</th>${usedCats.map(c => `<th class="n" style="text-align:center">${esc(catNames[c] || c)}</th>`).join("")}</tr></thead><tbody>
+     ${sorted.map(m => { const cs = (m.summary || {}).categories || (m.scores || {}).categories || {};
+        return `<tr><td class="mono">${esc(m.model)}</td>${usedCats.map(c => { const v = cs[c]; return `<td class="h">${isNum(v) ? `<span class="c-${scoreCls(v)}" style="background:color-mix(in srgb, var(--${scoreCls(v)}) ${Math.round(8 + v * 14)}%, transparent)">${Math.round(v * 100)}</span>` : `<span class="c-dim">–</span>`}</td>`; }).join("")}</tr>`; }).join("")}
+     </tbody></table></div></div>` : "";
+  const warn = (s.warnings || []).map(w => `<div class="note">${esc(w)}</div>`).join("");
+  const prev = D.previous ? `Vergleich mit ${esc(whenLong(D.previous.started_at))}` : "keine frühere Sitzung mit gleicher Suite";
+  const meta = [["Gestartet", whenLong(s.started_at)], ["Status", BSTATUS[s.status] || s.status], ["Profil", `${suite.profile || "?"} · ${(suite.tasks || []).length} Aufgaben × ${opt.repeat || 1}`],
+    ["Suite", String(suite.id || "").slice(0, 12)], ["Ollama", hw.ollama_version || "–"], ["Judge", (s.judge || {}).model || "–"]];
+  $("#bench-result").innerHTML = `<div class="grid">
+   <div class="panel"><div class="ph"><h2>Ergebnis</h2><span class="sub">${esc(String(s.bench_id).slice(0, 8))}</span><span class="right hint">${prev}</span></div>
+    <div class="kpis">${meta.map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v" style="font-size:14px">${esc(v)}</div></div>`).join("")}</div>
+    ${warn ? `<div class="pb">${warn}</div>` : ""}
+    <div class="tbl-wrap"><table id="lead"><thead><tr>${head}</tr></thead><tbody>${sorted.map((m, i) => `<tr class="click${m.model === S.bench.model ? " sel" : ""}" data-m="${esc(m.model)}">${cells(m)}</tr>`).join("") || `<tr><td class="empty" colspan="${cols.length}">Keine Modellergebnisse.</td></tr>`}</tbody></table></div>
+    <div class="pb hint">${esc(hw.cpu || "")}${hw.gpus && hw.gpus.length ? " · " + esc(hw.gpus.join(", ")) : ""}${isNum(hw.ram_gb) ? " · " + hw.ram_gb + " GB RAM" : ""} · Median je Aufgabe; Qualität = Mittel der Kategorien.</div>
+   </div>${heat}<div id="task-panel"></div></div>`;
+  $$("#lead th.sort").forEach(th => th.onclick = () => { const k = th.dataset.k; S.bench.sort = {col: k, desc: S.bench.sort.col === k ? !S.bench.sort.desc : k !== "model" && k !== "ttft" && k !== "load" && k !== "j1k"}; renderResult(); });
+  $$("#lead tr.click").forEach(tr => tr.onclick = () => { S.bench.model = tr.dataset.m === S.bench.model ? null : tr.dataset.m; renderResult(); });
+  renderTasks();
+}
+function renderTasks() {
+  const D = S.bench.detail, name = S.bench.model, el = $("#task-panel");
+  if (!el) return;
+  const m = name && (D.session.models || []).find(x => x.model === name);
+  if (!m) { el.innerHTML = `<div class="hint" style="padding:2px 2px">Modellzeile anklicken für Aufgabendetails.</div>`; return; }
+  const cold = m.cold || {}, sm = m.summary || {};
+  const rows = (m.tasks || []).map((t, i) => { const x = t.metrics || {};
+    return `<tr class="click" data-i="${i}"><td><span class="sym c-${scoreCls(t.score)}">${sym(t.score)}</span></td><td class="mono">${esc(t.task_id)}${t.rep > 1 ? ` <span class="c-dim">#${t.rep}</span>` : ""}</td>
+     <td class="n c-${scoreCls(t.score)}">${isNum(t.score) ? (t.score * 100).toFixed(0) : "–"}</td><td class="n">${t.judge && isNum(t.judge.score) ? (t.judge.score * 100).toFixed(0) : "–"}</td>
+     <td class="n">${tok(x.output_tokens)}</td><td class="n c-${rateCls(x.decode_tps)}">${fx(x.decode_tps, 1)}</td><td class="n">${secs(x.first_token_duration_s)}</td><td class="n">${secs(x.wall_s)}</td>
+     <td class="trunc" style="max-width:340px" title="${esc(t.check)}">${esc(t.check)}${t.truncated ? ' <span class="pill c-amber">Tokenlimit</span>' : ""}</td></tr>`; }).join("");
+  el.innerHTML = `<div class="panel"><div class="ph"><h2>Aufgaben</h2><span class="sub">${esc(m.model)}</span>
+     <span class="right hint mono">Kaltstart ${secs(cold.load_s)} · TTFT ${secs(cold.ttft_s)} · ${fx(sm.wall_s, 0, " s")} gesamt${isNum(sm.energy_wh) ? " · " + sm.energy_wh.toFixed(3) + " Wh" : ""}</span></div>
+     <div class="tbl-wrap"><table><thead><tr><th></th><th>Aufgabe</th><th class="n">Score</th><th class="n">Judge</th><th class="n">Tokens</th><th class="n">Tok/s</th><th class="n">TTFT</th><th class="n">Zeit</th><th>Prüfung</th></tr></thead>
+     <tbody>${rows || `<tr><td colspan="9" class="empty">Keine Aufgaben.</td></tr>`}</tbody></table></div></div>`;
+  $$("#task-panel tr.click").forEach(tr => tr.onclick = () => showTask(m, m.tasks[+tr.dataset.i]));
+}
+function showTask(m, t) {
+  const x = t.metrics || {};
+  const kv = [["Modell", m.model], ["Aufgabe", t.task_id], ["Kategorie", ((S.bench.options || {}).categories || {})[t.category] || t.category], ["Wiederholung", t.rep],
+    ["Score", isNum(t.score) ? (t.score * 100).toFixed(0) + " / 100" : "n/a"], ["Prüfung", t.check], ["Fehler", t.error],
+    ["Judge", t.judge ? `${fx(t.judge.score * 100, 0)} – ${t.judge.reason || ""}` : null], ["Prompt-Tokens", tok(x.prompt_tokens)], ["Ausgabe-Tokens", tok(x.output_tokens)],
+    ["Tok/s", fx(x.decode_tps, 1)], ["Prefill/s", fx(x.prefill_tps, 0)], ["TTFT", secs(x.first_token_duration_s)], ["Wandzeit", secs(x.wall_s)],
+    ["Energie", isNum(x.energy_j) ? x.energy_j.toFixed(0) + " J" : null], ["CPU Ø", fx(x.cpu_mean_pct, 0, " %")], ["GPU Ø", fx(x.gpu_util_mean_pct, 0, " %")],
+    ["VRAM-Spitze", isNum(x.vram_peak_mb) ? x.vram_peak_mb + " MiB" : null], ["Temp max", fx(x.temp_max_c, 1, " °C")]]
+    .filter(([, v]) => v !== null && v !== undefined && v !== "" && v !== "–");
+  openDrawer("Aufgabe " + t.task_id, `<dl class="kv">${kv.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+    <h3 class="c-cyan" style="font-size:12px;letter-spacing:.08em;text-transform:uppercase;margin:16px 0 6px">Antwort</h3>
+    <div class="answer">${t.answer ? esc(t.answer) : '<span class="c-dim">keine Antwort gespeichert</span>'}</div>`);
+}
+
+const PHASE = {start: "Start", baseline: "Leerlauf-Messung", model: "Kaltstart", task: "Aufgaben", judge: "Judge-Bewertung", cancelling: "Abbruch angefordert …", done: "beendet"};
+function renderRun(b, st) {
+  const box = $("#bench-run");
+  box.classList.toggle("hidden", !b.running);
+  if (!b.running) return;
+  $("#bench-cancel").disabled = b.phase === "cancelling";
+  $("#run-phase").textContent = PHASE[b.phase] || b.phase;
+  const cfg = b.config || {}, p = b.progress || {}, nm = (cfg.models || []).length;
+  const perModel = p.total || null, done = b.log.length;
+  const totalAll = perModel ? perModel * nm : null;
+  const frac = totalAll ? Math.min(1, done / totalAll) : 0;
+  $("#run-bar").style.width = (frac * 100).toFixed(1) + "%";
+  const remain = isNum(b.estimate_s) && isNum(b.elapsed_s) ? Math.max(0, b.estimate_s - b.elapsed_s) : null;
+  const mi = Math.min(nm, (b.models_done || 0) + (b.phase === "judge" ? 0 : 1));
+  $("#run-head").innerHTML = [["Modell", `${esc(p.model || "–")} <span class="c-dim">${mi}/${nm}</span>`], ["Aufgabe", `${esc(p.task_id || "–")}${p.number ? ` <span class="c-dim">${p.number}/${p.total}</span>` : ""}`],
+    ["Verstrichen", dur(b.elapsed_s)], ["Rest ca.", remain !== null ? dur(remain) : "–"], ["Fortschritt", totalAll ? `${done}/${totalAll}` : "–"]]
+    .map(([k, v]) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
+  $("#run-log").innerHTML = b.log.slice().reverse().map(e => `<div><span class="c-${scoreCls(e.score)}">${sym(e.score)}</span><span class="mono" style="overflow:hidden;text-overflow:ellipsis">${esc(e.model)}</span>
+    <span>${esc(e.task_id)}</span><span class="c-${scoreCls(e.score)}">${isNum(e.score) ? (e.score * 100).toFixed(0) : "–"}</span><span class="c-${rateCls(e.decode_tps)}">${fx(e.decode_tps, 1)} t/s</span><span title="${esc(e.check)}">${esc(e.check)}</span></div>`).join("")
+    || `<div style="display:block" class="c-dim">Warte auf erste Aufgabe …</div>`;
+  const s = st && st.sensors;
+  if (s) {
+    const g = (s.gpus || [])[0];
+    $("#run-sensors").innerHTML = meter("CPU", s.cpu.pct, fx(s.cpu.pct, 0, "%"), utilCls(s.cpu.pct)) + meter("RAM", s.ram.pct, fx(s.ram.pct, 0, "%"), utilCls(s.ram.pct)) +
+      (g ? meter("GPU", g.util, isNum(g.util) ? g.util + "%" : "n/a", utilCls(g.util)) + meter("VRAM", g.vram_pct, fx(g.vram_pct, 0, "%"), utilCls(g.vram_pct)) +
+        (isNum(g.power_watt) ? `<div class="meter"><span class="lbl">Power</span><span></span><span class="val">${g.power_watt.toFixed(0)} W</span></div>` : "") +
+        (isNum(g.temp_c) ? `<div class="meter"><span class="lbl">Temp</span><span></span><span class="val c-${tempCls(g.temp_c)}">${g.temp_c.toFixed(0)} °C</span></div>` : "") : "") +
+      spark((st.series || {}).gpu || [], 100, "cyan");
+  }
+}
+async function pollBench() {
+  let b; try { b = await api("/api/bench/state"); } catch (e) { return; }
+  const was = S.bench.lastRunning;
+  S.bench.state = b; S.bench.lastRunning = b.running;
+  renderRun(b, S.status);
+  if (b.running && !was) $("#bench-result").innerHTML = "";
+  if (was && !b.running) {
+    if (b.error) $("#bench-error").textContent = b.error;
+    await loadSessions(); if (b.bench_id) showSession(b.bench_id);
+  }
+  if (S.bench.options) renderBenchForm();
+}
+
+/* ---------------- Schleifen ---------------- */
+async function tick() {
+  try { S.status = await api("/api/status"); } catch (e) { $("#st-ollama").innerHTML = `<span class="dot err"></span>llmtop-Server nicht erreichbar`; return; }
+  const st = S.status;
+  renderHeader(st);
+  if (S.tab === "monitor") { renderSystem(st); renderModels(st); renderLive(st); }
+  if (S.tab === "bench" || st.bench_running || S.bench.lastRunning) pollBench();
+}
+setInterval(tick, 1000);
+setInterval(loadHistory, 5000);
+let startTab = "monitor"; try { startTab = localStorage.getItem("llmtop-tab") || "monitor"; } catch (e) {}
+tick(); loadHistory(); setTab(["monitor", "runs", "bench"].includes(startTab) ? startTab : "monitor");
+</script>
+</body>
+</html>
+"""

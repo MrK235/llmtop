@@ -17,6 +17,7 @@ import llmtop_adapters
 import llmtop_bench
 import llmtop_metrics as llmtop
 import llmtop_tui
+import llmtop_web
 
 
 def test_history_group_is_gray_and_cursor_is_not_bold():
@@ -2141,6 +2142,142 @@ def test_bench_view_from_tui_shows_back_label():
     assert 'q zurück' in screen.text()
     assert llmtop_bench.new_state('http://x', preset={'quit_label': 'zurück'})['quit_label'] == 'zurück'
     assert llmtop_bench.new_state('http://x')['quit_label'] == 'Ende'
+
+
+# ------------------------------------------------------------ Weboberfläche --
+
+@contextlib.contextmanager
+def _web_server(mock_url, baseline_s=0):
+    import urllib.error
+    import urllib.request
+    ready = {}
+    bench = llmtop_web.WebBench(mock_url, use_nvidia=False, baseline_s=baseline_s,
+                                runner_factory=lambda *a, **k: llmtop_bench.BenchRunner(
+                                    *a, sampler_interval=0.2, **k))
+    app = llmtop_web.WebApp(mock_url, 'test', use_nvidia=False, port=0, bench=bench)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), llmtop_web.make_handler(app))
+    app.port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f'http://127.0.0.1:{app.port}'
+
+    def call(path, body=None, token=True, host=None):
+        headers = {}
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+            if token:
+                headers['X-Llmtop-Token'] = app.token
+        if host:
+            headers['Host'] = host
+        req = urllib.request.Request(base + path, headers=headers, method='POST' if body is not None else 'GET',
+                                     data=None if body is None else json.dumps(body).encode())
+        try:
+            with urllib.request.urlopen(req, timeout=10) as res:
+                raw = res.read().decode()
+                return res.status, (json.loads(raw) if 'json' in res.headers.get('Content-Type', '') else raw)
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode() or '{}')
+    ready.update(app=app, call=call)
+    try:
+        yield ready
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_web_page_contains_token_and_no_external_resources():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        status, page = web['call']('/')
+        assert status == 200 and web['app'].token in page and 'llmtop' in page
+        assert 'http://' not in page and 'https://' not in page  # offline, keine CDN-Ressourcen
+
+
+def test_web_rejects_foreign_host_and_missing_token():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        status, body = web['call']('/api/status', host='evil.example:80')
+        assert status == 421
+        status, body = web['call']('/api/bench/start', {'models': ['gut:1b']}, token=False)
+        assert status == 403
+        assert web['app'].host_allowed('localhost:%d' % web['app'].port)
+        assert not web['app'].host_allowed(None)
+
+
+def test_web_status_history_and_options():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        app = web['app']
+        sensors, _prev = app.sampler.sample_sensors(None)
+        app.sampler._record(sensors, [])
+        status, body = web['call']('/api/status')
+        assert status == 200 and body['version'] == 'test' and body['sensors']['cpu']['cores']
+        assert len(body['series']['cpu']) == 1 and body['bench_running'] is False
+        status, body = web['call']('/api/bench/options')
+        assert status == 200 and [m['model'] for m in body['models']] == ['gut:1b']
+        assert body['profiles']['quick']['tasks'] == len(llmtop_bench.select_tasks('quick'))
+        status, body = web['call']('/api/history')
+        assert status == 200 and body['runs'] == []
+        status, body = web['call']('/api/bench/sessions/zzz')
+        assert status == 404
+
+
+def test_web_bench_validation():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        call = web['call']
+        assert call('/api/bench/start', {'models': []})[0] == 400
+        assert call('/api/bench/start', {'models': ['fehlt:1b']})[0] == 400
+        assert call('/api/bench/start', {'models': ['gut:1b'], 'repeat': 11})[0] == 400
+        assert call('/api/bench/start', {'models': ['gut:1b'], 'categories': ['xyz']})[0] == 400
+        assert call('/api/bench/start', {'models': ['gut:1b'], 'judge': 'fehlt'})[0] == 400
+        assert call('/api/bench/cancel', {})[1] == {'cancelled': False}
+
+
+def test_web_bench_run_end_to_end():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good', 'schlecht:1b': 'bad'}) as mock, \
+            _web_server(mock.url) as web:
+        call = web['call']
+        status, body = call('/api/bench/start', {'models': ['gut:1b', 'schlecht:1b'],
+                                                 'categories': ['rechnen', 'logik']})
+        assert status == 202 and body['config']['models'] == ['gut:1b', 'schlecht:1b']
+        assert call('/api/bench/start', {'models': ['gut:1b']})[0] in (409, 202)
+        deadline = time.time() + 30
+        state = {}
+        while time.time() < deadline:
+            state = call('/api/bench/state')[1]
+            if not state['running']:
+                break
+            time.sleep(0.1)
+        assert not state['running'] and state['phase'] == 'done' and state['error'] is None
+        assert state['session']['status'] == 'completed' and len(state['log']) >= 2
+        sessions = call('/api/bench/sessions')[1]['sessions']
+        assert sessions[0]['bench_id'] == state['bench_id'] and sessions[0]['best_model'] == 'gut:1b'
+        detail = call('/api/bench/sessions/' + state['bench_id'][:8])[1]
+        assert detail['session']['bench_id'] == state['bench_id'] and 'rechnen.1' in detail['catalog']
+        runs = call('/api/history')[1]['runs']
+        assert runs and all(r['source'] == 'bench' and 'rate' in r for r in runs)
+
+
+def test_web_bench_cancel():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, \
+            _web_server(mock.url, baseline_s=5) as web:
+        call = web['call']
+        assert call('/api/bench/start', {'models': ['gut:1b']})[0] == 202
+        time.sleep(0.3)
+        assert call('/api/bench/cancel', {})[1] == {'cancelled': True}
+        deadline = time.time() + 15
+        while time.time() < deadline and call('/api/bench/state')[1]['running']:
+            time.sleep(0.1)
+        state = call('/api/bench/state')[1]
+        assert not state['running'] and state['session']['status'] == 'aborted'
+
+
+def test_web_cli_options_require_web():
+    for argv in (['--web-port', '1'], ['--web-bind', '0.0.0.0']):
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                llmtop_cli.main(argv)
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError('--web-* ohne --web muss abgelehnt werden')
 
 
 def run_all():
