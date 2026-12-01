@@ -17,6 +17,14 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.8 — 01.12.2026
+
+- Weboberfläche, Benchmark „Neuer Lauf“: Die Modellparameter liegen eingeklappt unter **Erweiterte Einstellungen**. Die Kopfzeile zeigt auch geschlossen, welche Werte angepasst sind („2 angepasst · temperature 0.7 · seed Modell“); der Zustand bleibt im Browser gespeichert, „Einstellungen übernehmen“ öffnet den Bereich bei angepassten Parametern. Aufgaben und Ablauf teilen sich die frei gewordene Breite.
+- Ergebnisliste: breiter (390 px, ab 1280 px Fensterbreite 340 px) und nach Tagen gruppiert (Heute, Gestern, Datum). Jede Sitzung zeigt Uhrzeit, Profil, Suite-ID, Status, die besten drei Modelle mit Qualitätsbalken, Qualität und Median-Tok/s, „+ n weitere“, Aufgaben × Wiederholungen, Modellzahl, Dauer, Judge, Anzahl der Hinweise sowie angepasste Parameter.
+- API: `/api/bench/sessions` liefert je Sitzung zusätzlich `results` (je Modell Qualität, Judge, Tok/s, TTFT, Energie, Zeit), `duration_s`, `repeat`, `warnings`, `gpus`, `settings` und `changed_settings`.
+- Ergebnis: Kopfkacheln mit Dauer und kompakterer Schrift; auf schmalen Bildschirmen entfällt der Vergleichshinweis in der Kopfzeile.
+- Tests: 94 Tests; erweitert um die neuen Sitzungsfelder (Reihenfolge der Modelle, geänderte Parameter) und den eingeklappten Bereich.
+
 ### 2.5.7 — 01.12.2026
 
 - Weboberfläche, Monitor: zeigt nur noch aktuelle Daten. „Letzte Runs“ entfällt (bleibt im Bereich Runs). Neu angeordnet: Status links, rechts **Aktueller Run** und Ollama, darunter **Verlauf** über die volle Breite.

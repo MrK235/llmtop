@@ -2249,6 +2249,8 @@ def test_web_bench_run_end_to_end():
         assert state['session']['status'] == 'completed' and len(state['log']) >= 2
         sessions = call('/api/bench/sessions')[1]['sessions']
         assert sessions[0]['bench_id'] == state['bench_id'] and sessions[0]['best_model'] == 'gut:1b'
+        assert [m['model'] for m in sessions[0]['results']] == ['gut:1b', 'schlecht:1b']
+        assert sessions[0]['changed_settings'] == {} and sessions[0]['custom_settings'] is False
         detail = call('/api/bench/sessions/' + state['bench_id'][:8])[1]
         assert detail['session']['bench_id'] == state['bench_id'] and 'rechnen.1' in detail['catalog']
         runs = call('/api/history')[1]['runs']
@@ -2337,6 +2339,10 @@ def test_web_bench_settings_reach_ollama_and_session():
                    and 'seed' not in b['options'] and b['options']['num_predict'] == 300 for b in task_chats)
         summary = call('/api/bench/sessions')[1]['sessions'][0]
         assert summary['custom_settings'] is True
+        assert summary['changed_settings'] == {'temperature': 0.5, 'top_k': 20, 'seed': None,
+                                               'num_predict': 300, 'keep_alive': '2m'}
+        assert summary['results'][0]['model'] == 'gut:1b' and summary['results'][0]['quality'] == 100.0
+        assert summary['results'][0]['tps'] == 100.0 and summary['duration_s'] is not None
         stored = llmtop_bench.load_sessions()[-1]
         assert stored['options']['keep_alive'] == '2m' and stored['options']['num_predict'] == 300
         assert stored['suite']['id'] != llmtop_bench.suite_id(llmtop_bench.select_tasks('quick', ['rechnen']))
@@ -2370,6 +2376,9 @@ def test_web_page_functions_are_defined():
     # Monitor zeigt nur aktuelle Daten: kein History-Block mehr
     monitor = page[page.index('id="tab-monitor"'):page.index('id="tab-runs"')]
     assert 'Letzte Runs' not in monitor and 'id="cr-body"' in monitor and 'id="charts"' in monitor
+    # Modellparameter liegen eingeklappt unter "Erweiterte Einstellungen"
+    adv = page[page.index('<details class="adv" id="adv">'):page.index('</details>')]
+    assert 'Erweiterte Einstellungen' in adv and 'id="bench-params"' in adv and ' open' not in adv.split('>')[0]
 
 
 def test_web_cli_options_require_web():

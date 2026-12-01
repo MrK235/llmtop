@@ -298,7 +298,46 @@ def session_summary(session):
             "models": [m.get("model") for m in models],
             "best_model": best[1] if best else None, "best_quality": best[0] if best else None,
             "judge": (session.get("judge") or {}).get("model"),
-            "custom_settings": _custom_settings(session.get("options") or {})}
+            "custom_settings": _custom_settings(session.get("options") or {}),
+            "settings": _settings_view(session.get("options") or {}),
+            "changed_settings": _changed_settings(session.get("options") or {}),
+            "repeat": (session.get("options") or {}).get("repeat") or 1,
+            "duration_s": _duration(session.get("started_at"), session.get("finished_at")),
+            "warnings": len(session.get("warnings") or []),
+            "gpus": (session.get("hardware") or {}).get("gpus") or [],
+            "results": _model_results(models)}
+
+
+def _duration(start, end):
+    a, b = llmtop_metrics._parse_time(start), llmtop_metrics._parse_time(end)
+    return round((b - a).total_seconds(), 1) if a and b and b >= a else None
+
+
+def _settings_view(stored):
+    keys = list(llmtop_bench.PARAM_LIMITS) + ["num_predict", "keep_alive"]
+    return {k: stored.get(k) for k in keys if stored.get(k) not in (None, "")}
+
+
+def _changed_settings(stored):
+    """Von den Standardwerten abweichende Parameter; entfernte Werte als None (Modellwert)."""
+    if "keep_alive" not in stored:
+        return {}
+    defaults = dict(llmtop_bench.OPTIONS, keep_alive=llmtop_bench.KEEP_ALIVE, num_predict=None)
+    keys = list(llmtop_bench.PARAM_LIMITS) + ["num_predict", "keep_alive"]
+    return {k: stored.get(k) for k in keys if stored.get(k) != defaults.get(k)}
+
+
+def _model_results(models):
+    """Kompakte Ergebnisse je Modell für die Sitzungsliste, beste Qualität zuerst."""
+    rows = []
+    for m in models:
+        summary = m.get("summary") or {}
+        rows.append({"model": m.get("model"), "status": m.get("status"),
+                     "quality": summary.get("quality"), "judge": summary.get("judge"),
+                     "tps": summary.get("decode_tps_med"), "ttft": summary.get("ttft_med_s"),
+                     "energy_wh": summary.get("energy_wh"), "wall_s": summary.get("wall_s"),
+                     "tasks": summary.get("tasks_run"), "params": m.get("params"), "quant": m.get("quant")})
+    return sorted(rows, key=lambda x: (x["quality"] is None, -(x["quality"] or 0)))
 
 
 def _custom_settings(stored):
@@ -887,7 +926,8 @@ input[type=checkbox]{accent-color:var(--cyan);width:14px;height:14px;margin:0}
 .hint{color:var(--faint);font-size:12px}
 .err{color:var(--red);font-size:13px}
 /* Benchmark */
-.g-bench{grid-template-columns:270px minmax(0,1fr);align-items:start}
+.g-bench{grid-template-columns:390px minmax(0,1fr);align-items:start}
+@media (max-width:1280px){.g-bench{grid-template-columns:340px minmax(0,1fr)}}
 .grid>*{min-width:0}
 @media (max-width:1000px){.g-bench{grid-template-columns:1fr}.side{position:static!important;max-height:none!important}.sessions{max-height:260px}}
 .side{position:sticky;top:72px;max-height:calc(100vh - 92px);display:flex;flex-direction:column;overflow:hidden}
@@ -897,7 +937,7 @@ input[type=checkbox]{accent-color:var(--cyan);width:14px;height:14px;margin:0}
 .mtable td,.mtable th{padding:5px 10px}
 .mtable tr.off td{color:var(--dim)}
 .cap{font-family:var(--mono);font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:3px;padding:0 4px;margin-right:3px}
-.cfg{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.9fr) minmax(0,1.1fr)}
+.cfg{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr)}
 .cfg section{padding:10px 14px 12px;border-right:1px solid var(--line)}
 .cfg section:last-child{border-right:0}
 .cfg h3{margin:0 0 6px;font-size:11.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
@@ -907,8 +947,26 @@ input[type=checkbox]{accent-color:var(--cyan);width:14px;height:14px;margin:0}
 .cfg .field.changed>span::before{content:"● ";font-size:9px;vertical-align:1px}
 .cfg .field .unit{font-family:var(--mono);font-size:11px;color:var(--faint)}
 input[type=text]{background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:4px 8px;min-width:0}
-@media (max-width:1100px){.cfg{grid-template-columns:1fr 1fr}.cfg section:last-child{grid-column:1/3;border-top:1px solid var(--line)}}
-@media (max-width:640px){.cfg{grid-template-columns:1fr}.cfg section{border-right:0;border-top:1px solid var(--line)}.cfg section:last-child{grid-column:auto}}
+/* Erweiterte Einstellungen (eingeklappt) */
+.adv{border-top:1px solid var(--line)}
+.adv>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:10px;padding:9px 14px;user-select:none}
+.adv>summary::-webkit-details-marker{display:none}
+.adv>summary:hover{background:var(--panel2)}
+.adv>summary .tw{font-family:var(--mono);color:var(--cyan);width:12px;transition:transform .15s ease;display:inline-block}
+.adv[open]>summary .tw{transform:rotate(90deg)}
+.adv>summary b{font-size:11.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
+.adv>summary .s{font-family:var(--mono);font-size:12px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.adv>summary .s.on{color:var(--cyan)}
+.adv .advbody{padding:4px 14px 12px}
+.adv .advbody .pgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 22px}
+.adv .advbody .field{grid-template-columns:112px minmax(0,1fr);padding:2px 0}
+.adv .advbody .field.changed>span{color:var(--cyan)}
+.adv .advbody .field.changed>span::before{content:"● ";font-size:9px;vertical-align:1px}
+.adv .advbody input{width:100%}
+.adv .advfoot{display:flex;gap:10px;align-items:center;margin-top:8px}
+@media (max-width:1100px){.adv .advbody .pgrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:640px){.adv .advbody .pgrid{grid-template-columns:1fr}}
+@media (max-width:640px){.cfg{grid-template-columns:1fr}.cfg section{border-right:0;border-top:1px solid var(--line)}}
 .cfgfoot{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--line)}
 .cfgfoot .err:empty,.cfgfoot .hint:empty{display:none}
 .cfgfoot #param-note,.cfgfoot #bench-error{flex:1 1 300px;min-width:0}
@@ -917,6 +975,22 @@ input[type=text]{background:var(--panel2);border:1px solid var(--line);border-ra
 .cats label.chk{padding:2px 0;font-size:13px}
 .cats .cnt{color:var(--faint);font-family:var(--mono);font-size:11px;margin-left:auto}
 .srow{padding:8px 14px;border-bottom:1px solid var(--line);cursor:pointer}
+.sday{padding:6px 14px 4px;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--faint);
+  background:var(--panel);position:sticky;top:0;z-index:1;border-bottom:1px solid var(--line)}
+.scard{padding:10px 14px 9px}
+.scard .l1{display:flex;gap:8px;align-items:baseline;font-family:var(--mono);font-size:12.5px}
+.scard .l1 .tm{color:var(--text)}
+.scard .l1 .st{margin-left:auto;font-size:11.5px}
+.scard .mres{display:grid;grid-template-columns:minmax(0,1fr) 46px 40px 58px;gap:2px 8px;align-items:center;margin:7px 0 6px;font-size:12px}
+.scard .mres .mn{font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dim)}
+.scard .mres .mn.best{color:var(--text)}
+.scard .mres .q{font-family:var(--mono);text-align:right}
+.scard .mres .qb{height:4px;background:var(--panel2);border-radius:1px;overflow:hidden}
+.scard .mres .qb span{display:block;height:100%}
+.scard .mres .t{font-family:var(--mono);text-align:right;color:var(--faint);font-size:11.5px}
+.scard .more{font-size:11.5px;color:var(--faint);margin:-2px 0 4px}
+.scard .l3{display:flex;flex-wrap:wrap;gap:4px 10px;font-family:var(--mono);font-size:11.5px;color:var(--faint)}
+.scard .l3 .pp{color:var(--cyan)}
 .srow:hover{background:var(--panel2)}
 .srow.sel{background:var(--panel2);box-shadow:inset 2px 0 0 var(--cyan)}
 .srow.live{border-top:1px solid var(--line)}
@@ -972,6 +1046,8 @@ tr:hover .gd{opacity:1}
 .dh{color:var(--cyan);font-size:12px;letter-spacing:.08em;text-transform:uppercase;margin:16px 0 6px}
 .sym{font-family:var(--mono);width:14px;display:inline-block;text-align:center}
 footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);font-size:12px;font-family:var(--mono)}
+@media (max-width:640px){#bench-result .ph .right .hint{display:none}}
+#bench-result .kpis{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}
 @media (max-width:640px){.charts{grid-template-columns:repeat(2,minmax(0,1fr))}.chart{padding:10px}.chart .xa span:nth-child(2){display:none}main{padding:12px}.bar{padding:8px 12px;gap:10px}.status{margin-left:0}.meta{padding-left:0}}
 </style>
 </head>
@@ -1065,11 +1141,14 @@ footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);f
       <div class="field"><span>Judge</span><select id="bench-judge"><option value="">ohne</option></select></div>
       <div class="field"><span>Code</span><label class="chk"><input type="checkbox" id="bench-exec" checked>ausführen</label></div>
      </section>
-     <section>
-      <h3>Modellparameter <button class="iconbtn" id="param-reset" style="float:right;font-size:11.5px;padding:1px 8px">Standard</button></h3>
-      <div id="bench-params"></div>
-     </section>
     </div>
+    <details class="adv" id="adv">
+     <summary><span class="tw" aria-hidden="true">›</span><b>Erweiterte Einstellungen</b><span class="s" id="adv-sum">Modellparameter</span></summary>
+     <div class="advbody">
+      <div class="pgrid" id="bench-params"></div>
+      <div class="advfoot"><button class="iconbtn" id="param-reset">Standardwerte</button><span class="hint">Gleiche Parameter für alle Modelle eines Laufs. Leeres Feld = Wert des Modells.</span></div>
+     </div>
+    </details>
     <div class="cfgfoot">
      <div class="hint" id="param-note"></div>
      <div class="err" id="bench-error"></div>
@@ -1566,7 +1645,13 @@ function updateParamState() {
     if (ctx < 8192 && catList().includes("langkontext")) notes.push("Langkontext-Aufgaben sind für num_ctx 8192 ausgelegt.");
   }
   $("#param-note").textContent = notes.join(" ");
+  const sum = $("#adv-sum");
+  sum.textContent = ch.length ? `${ch.length} angepasst · ${ch.map(k => `${k} ${String(S.bench.params[k]).trim() || "Modell"}`).join(" · ")}`
+    : "Modellparameter · Standardwerte";
+  sum.classList.toggle("on", ch.length > 0);
 }
+$("#adv").addEventListener("toggle", () => { try { localStorage.setItem("llmtop-adv", $("#adv").open ? "1" : "0"); } catch (e) {} });
+try { if (localStorage.getItem("llmtop-adv") === "1") $("#adv").open = true; } catch (e) {}
 $("#param-reset").onclick = () => { S.bench.params = paramDefaults(); renderParams(); };
 function renderModelTable() {
   const ms = (S.bench.options || {}).models || [];
@@ -1634,10 +1719,36 @@ async function loadSessions() {
   try { S.bench.sessions = (await api("/api/bench/sessions")).sessions || []; } catch (e) { return; }
   const ss = S.bench.sessions;
   $("#session-count").textContent = ss.length ? String(ss.length) : "";
-  $("#sessions").innerHTML = ss.length ? ss.map(s => `<div class="srow${s.bench_id === S.bench.current && S.bench.view === "result" ? " sel" : ""}" data-id="${esc(s.bench_id)}">
-     <div class="l1"><span>${esc(when(s.started_at))}</span><span class="c-dim">${esc(s.profile || "?")}</span>${s.custom_settings ? `<span class="cap" title="angepasste Modellparameter">Param.</span>` : ""}<span class="st c-${BSTATUS_CLS[s.status] || "dim"}">${esc(BSTATUS[s.status] || s.status)}</span></div>
-     <div class="l2">${s.best_model ? `<span class="c-${qualCls(s.best_quality)}">${fx(s.best_quality, 1)}</span> ${esc(s.best_model)}` : ""}${s.model_count > 1 ? ` <span class="c-dim">+${s.model_count - 1}</span>` : ""}</div></div>`).join("")
-    : `<div class="empty">Noch keine Sitzungen gespeichert.</div>`;
+  const dayKey = iso => { const d = new Date(iso); return isNaN(d) ? "?" : d.toDateString(); };
+  const dayLabel = iso => {
+    const d = new Date(iso); if (isNaN(d)) return "Unbekannt";
+    const t = new Date(); const y = new Date(t); y.setDate(t.getDate() - 1);
+    return d.toDateString() === t.toDateString() ? "Heute" : d.toDateString() === y.toDateString() ? "Gestern"
+      : d.toLocaleDateString("de-DE", {weekday: "short", day: "2-digit", month: "2-digit", year: "numeric"});
+  };
+  let lastDay = null;
+  const card = s => {
+    const res = s.results || [], top = res.slice(0, 3);
+    const rows = top.map((m, i) => `<span class="mn${i === 0 && isNum(m.quality) ? " best" : ""}" title="${esc(m.model)}${m.params ? " · " + esc(m.params) : ""}${m.quant ? " " + esc(m.quant) : ""}">${esc(m.model)}</span>
+        <span class="qb"><span class="bg-${qualCls(m.quality)}" style="width:${isNum(m.quality) ? m.quality : 0}%"></span></span>
+        <span class="q c-${qualCls(m.quality)}">${fx(m.quality, 1)}</span>
+        <span class="t" title="Median Decode-Rate">${isNum(m.tps) ? m.tps.toFixed(0) + " t/s" : "–"}</span>`).join("");
+    const params = Object.entries(s.changed_settings || {}).map(([k, v]) => `${k} ${v ?? "Modell"}`).join(", ");
+    const meta = [`${s.task_count} Aufg.${s.repeat > 1 ? " × " + s.repeat : ""}`, `${s.model_count} ${s.model_count === 1 ? "Modell" : "Modelle"}`,
+      isNum(s.duration_s) ? dur(s.duration_s) : null, s.judge ? "Judge " + s.judge : null, s.warnings ? `${s.warnings} Hinweis${s.warnings > 1 ? "e" : ""}` : null]
+      .filter(Boolean).map(x => `<span>${esc(x)}</span>`).join("");
+    return `<div class="srow scard${s.bench_id === S.bench.current && S.bench.view === "result" ? " sel" : ""}" data-id="${esc(s.bench_id)}">
+      <div class="l1"><span class="tm">${esc(new Date(s.started_at).toLocaleTimeString("de-DE", {hour: "2-digit", minute: "2-digit"}))}</span>
+        <span class="c-dim">${esc(s.profile || "?")}</span><span class="hint" title="Suite-ID">${esc(String(s.suite_id || "").slice(0, 6))}</span>
+        <span class="st c-${BSTATUS_CLS[s.status] || "dim"}">${esc(BSTATUS[s.status] || s.status)}</span></div>
+      ${rows ? `<div class="mres">${rows}</div>` : `<div class="more">keine Modellergebnisse</div>`}
+      ${res.length > 3 ? `<div class="more">+ ${res.length - 3} weitere${res.length - 3 === 1 ? "s Modell" : " Modelle"}</div>` : ""}
+      <div class="l3">${meta}${params ? `<span class="pp" title="angepasste Modellparameter">${esc(params)}</span>` : ""}</div></div>`;
+  };
+  $("#sessions").innerHTML = ss.length ? ss.map(s => {
+    const k = dayKey(s.started_at), head = k !== lastDay ? `<div class="sday">${esc(dayLabel(s.started_at))}</div>` : "";
+    lastDay = k; return head + card(s);
+  }).join("") : `<div class="empty">Noch keine Sitzungen gespeichert.</div>`;
   $$("#sessions .srow").forEach(r => r.onclick = () => showSession(r.dataset.id));
   if (!S.bench.view) {
     if (S.bench.state && S.bench.state.running) setView("run");
@@ -1670,7 +1781,9 @@ async function applySession(s, catalog) {
     else if (k === "num_predict") S.bench.params[k] = op.num_predict ?? "";
     else S.bench.params[k] = modern ? (op[k] ?? "") : (op[k] ?? d[k]);
   });
-  renderParams(); renderBenchForm(); setView("new");
+  renderParams(); renderBenchForm();
+  if (changedParams().length) $("#adv").open = true;
+  setView("new");
 }
 function settingsText(op) {
   const parts = [["temp", op.temperature], ["top_p", op.top_p], ["top_k", op.top_k], ["min_p", op.min_p], ["rep", op.repeat_penalty],
@@ -1717,13 +1830,13 @@ function renderResult() {
      </tbody></table></div></div>` : "";
   const warn = (s.warnings || []).map(w => `<div class="note">${esc(w)}</div>`).join("");
   const prev = D.previous ? `Vergleich mit ${esc(whenLong(D.previous.started_at))}` : "keine frühere Sitzung mit gleicher Suite";
-  const meta = [["Gestartet", whenLong(s.started_at)], ["Status", BSTATUS[s.status] || s.status], ["Profil", `${suite.profile || "?"} · ${(suite.tasks || []).length} Aufgaben × ${opt.repeat || 1}`],
+  const meta = [["Gestartet", when(s.started_at)], ["Dauer", dur((S.bench.sessions.find(x => x.bench_id === s.bench_id) || {}).duration_s)], ["Status", BSTATUS[s.status] || s.status], ["Profil", `${suite.profile || "?"} · ${(suite.tasks || []).length} × ${opt.repeat || 1}`],
     ["Suite", String(suite.id || "").slice(0, 12)], ["Ollama", hw.ollama_version || "–"], ["Judge", (s.judge || {}).model || "–"]];
   const custom = (S.bench.sessions.find(x => x.bench_id === s.bench_id) || {}).custom_settings;
   $("#bench-result").innerHTML = `<div class="grid">
    <div class="panel"><div class="ph"><h2>Ergebnis</h2><span class="sub">${esc(String(s.bench_id).slice(0, 8))}</span>
      <span class="right"><span class="hint">${prev}</span><button class="iconbtn" id="apply-session" title="Modelle, Aufgaben und Parameter in einen neuen Lauf übernehmen">Einstellungen übernehmen</button></span></div>
-    <div class="kpis">${meta.map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v" style="font-size:14px">${esc(v)}</div></div>`).join("")}</div>
+    <div class="kpis">${meta.map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v" style="font-size:13px">${esc(v)}</div></div>`).join("")}</div>
     <div class="pb hint mono" style="border-bottom:1px solid var(--line)">Modellparameter: ${esc(settingsText(opt)) || "–"}${custom ? ` <span class="cap" style="color:var(--cyan)">angepasst</span>` : ""}</div>
     ${warn ? `<div class="pb">${warn}</div>` : ""}
     <div class="tbl-wrap"><table id="lead"><thead><tr>${head}</tr></thead><tbody>${sorted.map((m, i) => `<tr class="click${m.model === S.bench.model ? " sel" : ""}" data-m="${esc(m.model)}">${cells(m)}</tr>`).join("") || `<tr><td class="empty" colspan="${cols.length}">Keine Modellergebnisse.</td></tr>`}</tbody></table></div>

@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.7** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.8** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.7_all.deb
+sudo apt install ./llmtop_2.5.8_all.deb
 llmtop --version
 ```
 
@@ -363,7 +363,7 @@ Grün/Gelb/Rot für Temperatur und Status) in einem hellen und dunklen Modus.
 |---|---|
 | Monitor (`1`) | nur aktuelle Daten, keine vergangenen Runs: Panel **Status** mit den aktuellen Werten als Balken (CPU, CPU-Power, Temperatur, RAM, jede GPU mit Last, VRAM, Temperatur und Power); Panel **Aktueller Run** mit Kennzahlen (Laufzeit, TTFT, Prompt, Ausgabe, Tok/s, Kontext, Energie) und Liniendiagrammen über die Laufzeit des Runs (Ausgabe-Tokens, Tok/s, GPU-Last, Leistung GPU+CPU), bei mehreren aktiven Runs umschaltbar; geladene Ollama-Modelle mit VRAM-/RAM-Aufteilung und Entladezeit; Panel **Verlauf** über die volle Breite mit Liniendiagrammen der letzten zwei Minuten (CPU-Last, RAM, GPU-Last, VRAM, CPU-/GPU-Power, CPU-/GPU-Temperatur; nur vorhandene Quellen, feste Skalen) |
 | Runs (`2`) | sortier- und filterbare Run-History (bis 500 Runs) mit Kennzahlen zu Tokens, Kontext, Tok/s, Prefill, TTFT, Dauer und Energie, gruppiert wie in der TUI; Klick auf einen Run öffnet alle Details |
-| Benchmark (`3`, `b`) | kompakte Sitzungsleiste links (mit „+ Neuer Lauf“ und laufendem Benchmark), Hauptbereich mit drei Ansichten: **Neuer Lauf** (Modelltabelle mit Parametergröße, Quantisierung, Größe, maximalem Kontext, Fähigkeiten und VRAM-Hinweis; Aufgaben, Ablauf und einstellbare Modellparameter; Laufzeitschätzung), **Laufender Benchmark** (Fortschritt, Aufgabenprotokoll, Sensoren, Abbrechen) und **Ergebnis** (sortierbare Rangliste, Vergleich zur vorherigen Sitzung gleicher Suite, verwendete Modellparameter, Kategorie-Matrix, Aufgabendetails samt gespeicherter Antwort; „Einstellungen übernehmen“ lädt Modelle, Aufgaben und Parameter in einen neuen Lauf) |
+| Benchmark (`3`, `b`) | Ergebnisliste links (mit „+ Neuer Lauf“ und laufendem Benchmark; Sitzungen nach Tagen gruppiert, je Sitzung Uhrzeit, Profil, Suite-ID, Status, die besten drei Modelle mit Qualitätsbalken, Qualität und Tok/s, Aufgaben, Modellzahl, Dauer, Judge, Hinweise und angepasste Parameter), Hauptbereich mit drei Ansichten: **Neuer Lauf** (Modelltabelle mit Parametergröße, Quantisierung, Größe, maximalem Kontext, Fähigkeiten und VRAM-Hinweis; Aufgaben und Ablauf; Modellparameter eingeklappt unter **Erweiterte Einstellungen**, die Kopfzeile nennt geänderte Werte auch im geschlossenen Zustand; Laufzeitschätzung), **Laufender Benchmark** (Fortschritt, Aufgabenprotokoll, Sensoren, Abbrechen) und **Ergebnis** (sortierbare Rangliste, Vergleich zur vorherigen Sitzung gleicher Suite, verwendete Modellparameter, Kategorie-Matrix, Aufgabendetails samt gespeicherter Antwort; „Einstellungen übernehmen“ lädt Modelle, Aufgaben und Parameter in einen neuen Lauf) |
 
 Sensoren werden jede Sekunde, Ollama alle zwei Sekunden in eigenen Threads
 gelesen. Wie die TUI startet `--web` bei Bedarf den lokalen Collector, damit
