@@ -17,6 +17,15 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.7 — 01.12.2026
+
+- Weboberfläche, Monitor: zeigt nur noch aktuelle Daten. „Letzte Runs“ entfällt (bleibt im Bereich Runs). Neu angeordnet: Status links, rechts **Aktueller Run** und Ollama, darunter **Verlauf** über die volle Breite.
+- Neu: Panel **Aktueller Run** mit Kennzahlen (Laufzeit, TTFT, Prompt, Ausgabe, Tok/s, Kontext mit Balken, Energie) und vier Liniendiagrammen über die Laufzeit des Runs: Ausgabe-Tokens, Tok/s, GPU-Last, Leistung GPU+CPU. Mehrere aktive Runs sind umschaltbar. Der Server führt dafür je Live-Run eine Zeitreihe (`RunTracker`, bis 30 min); Tokens nur aus Meldungen der Quelle, Energie bis zum eigenen Messwert aus gemessener Leistung aufsummiert (`~`).
+- Neu: einstellbare Modellparameter für Benchmarks aus der Weboberfläche (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`, `num_ctx`, `num_predict`, `keep_alive`) mit Validierung (`llmtop_bench.run_settings`). Standardwerte ergeben die bisherige Suite-ID; abweichende Werte eine eigene. Gespeichert in `options` der Sitzung; die Sitzungsliste markiert angepasste Läufe, das Ergebnis zeigt die Parameter, „Einstellungen übernehmen“ lädt sie in einen neuen Lauf. Hinweise bei `num_ctx` über der Modellgrenze und unter 8192 mit Langkontext-Aufgaben.
+- Benchmark-Ansicht neu angeordnet: kompakte, mitlaufende Sitzungsleiste (passt in die Fensterhöhe, scrollt intern) und Hauptbereich mit den Ansichten Neuer Lauf, Laufender Benchmark und Ergebnis. „Neuer Lauf“ zeigt die Modelle als Tabelle mit Details aus `/api/show` (maximaler Kontext, Fähigkeiten) und passt bei 1280×720 ohne Scrollen ins Bild.
+- Fehlerkorrektur: `0.0` und `0` (bzw. `1.0`/`1`) gelten als gleicher Parameterwert und ändern die Suite-ID nicht. Unerwartete Fehler bei POST-Anfragen liefern HTTP 500 statt eines Verbindungsabbruchs. Mobil kein horizontaler Überlauf durch die Kontext-Kachel.
+- Tests: 94 Tests, neu für Parametervalidierung und unveränderte Suite-ID, Parameter in Ollama-Payload und Sitzung über die Web-API, Run-Zeitreihen sowie eine statische Prüfung, dass alle aufgerufenen Funktionen der Seite definiert sind.
+
 ### 2.5.6 — 30.11.2026
 
 - Weboberfläche, Monitor: Hardware-Metriken getrennt in **Status** (nur Balken und aktuelle Werte; System- und GPU-Abschnitt in einem Panel) und **Verlauf** (nur Liniendiagramme). Balken und Linien werden nicht mehr gemischt; auch die Sensorspalte des laufenden Benchmarks zeigt nur noch Balken.

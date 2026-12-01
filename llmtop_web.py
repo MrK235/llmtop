@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.parse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import llmtop_bench
@@ -34,6 +35,8 @@ SPARK_POINTS = 120
 MAX_BODY = 16 * 1024
 MAX_BENCH_LOG = 400
 HISTORY_LIMIT = 500
+RUN_TRACK_POINTS = 1800   # 30 Minuten bei 1 s
+RUN_SEND_POINTS = 300
 
 
 def _json_copy(value):
@@ -63,6 +66,7 @@ class LiveSampler:
         self.state = {"sensors": None, "ollama": {"ok": False, "version": None, "models": [],
                                                    "error": "Messung"},
                       "runs": [], "updated": None}
+        self.tracker = RunTracker()
 
     def start(self):
         for name, target in (("llmtop-web-sensors", self._sensor_loop),
@@ -119,6 +123,7 @@ class LiveSampler:
                  and g.get("power_scope") != "cpu"]
         temps = [g["temp_c"] for g in gpus if isinstance(g.get("temp_c"), (int, float))]
         with self._lock:
+            self.tracker.update(runs, sensors, time.time())
             self.state.update(sensors=sensors, runs=runs, updated=time.time())
             point = {"t": round(time.time(), 1), "cpu": sensors["cpu"]["pct"],
                      "ram": sensors["ram"]["pct"], "cpu_w": sensors["cpu"]["power_w"],
@@ -132,7 +137,85 @@ class LiveSampler:
         with self._lock:
             state = _json_copy(self.state)
             state["series"] = {key: list(values) for key, values in self.series.items()}
+            state["run_series"] = self.tracker.export()
         return state
+
+
+def _sensor_totals(sensors):
+    """Verdichtet GPU- und CPU-Werte eines Sensordurchlaufs für die Run-Verläufe."""
+    gpus = sensors.get("gpus") or []
+    utils = [g["util"] for g in gpus if isinstance(g.get("util"), (int, float))]
+    vram = [g["vram_pct"] for g in gpus if isinstance(g.get("vram_pct"), (int, float))]
+    gpu_w = [g["power_watt"] for g in gpus if isinstance(g.get("power_watt"), (int, float))
+             and g.get("power_scope") != "cpu"]
+    cpu = sensors.get("cpu") or {}
+    return {"gpu": max(utils) if utils else None, "vram": max(vram) if vram else None,
+            "gpu_w": sum(gpu_w) if gpu_w else None, "cpu_w": cpu.get("power_w"),
+            "cpu": cpu.get("pct")}
+
+
+class RunTracker:
+    """Zeitreihen je aktivem Run (Laufzeit, gemeldete Tokens, Hardware, Energie).
+
+    Nur solange ein Run in der Live-Datei steht; danach verschwindet die Reihe.
+    Tokens stammen ausschließlich aus den Meldungen der Quelle (Adapter melden sie
+    teils live, direkte Runs erst am Ende); es wird nichts geschätzt.
+    """
+
+    def __init__(self, maxlen=RUN_TRACK_POINTS):
+        self.maxlen = maxlen
+        self.tracks = {}
+
+    @staticmethod
+    def key(run):
+        return f"{run.get('source')}|{run.get('run_id')}"
+
+    def update(self, runs, sensors, now):
+        seen = set()
+        totals = _sensor_totals(sensors)
+        for run in runs or []:
+            key = self.key(run)
+            seen.add(key)
+            started = llmtop_metrics._parse_time(run.get("started_at"))
+            elapsed = max(0.0, now - started.timestamp()) if started else None
+            track = self.tracks.setdefault(key, {"points": deque(maxlen=self.maxlen),
+                                                 "energy_wh": 0.0, "last": None})
+            if run.get("status") != "running" and track["points"]:
+                # Abgeschlossen: Reihe einfrieren, keine Hardwarewerte nach dem Ende.
+                continue
+            t = elapsed if elapsed is not None else (track["points"][-1]["t"] + 1 if track["points"] else 0.0)
+            watts = sum(v for v in (totals["gpu_w"], totals["cpu_w"]) if isinstance(v, (int, float)))
+            if track["last"] is not None and watts:
+                track["energy_wh"] += watts * max(0.0, now - track["last"]) / 3600.0
+            track["last"] = now
+            out = run.get("output_tokens") if isinstance(run.get("output_tokens"), (int, float)) else None
+            rate = None
+            previous = next((p for p in reversed(track["points"]) if p["out"] is not None), None)
+            if out is not None and previous is not None and t - previous["t"] > 0 and out >= previous["out"]:
+                # Rate über das letzte Fenster mit Tokenzuwachs (geglättet über ≥ 2 s).
+                base = next((p for p in reversed(track["points"]) if p["out"] is not None
+                             and t - p["t"] >= 2.0), previous)
+                if t - base["t"] > 0:
+                    rate = (out - base["out"]) / (t - base["t"])
+            track["points"].append({
+                "t": round(t, 1), "out": out, "rate": None if rate is None else round(rate, 2),
+                "ctx": run.get("context_tokens") if isinstance(run.get("context_tokens"), (int, float)) else None,
+                "gpu": totals["gpu"], "vram": totals["vram"], "cpu": totals["cpu"],
+                "gpu_w": totals["gpu_w"], "cpu_w": totals["cpu_w"],
+                "wh": round(track["energy_wh"], 5)})
+        for key in list(self.tracks):
+            if key not in seen:
+                del self.tracks[key]
+
+    def export(self, limit=RUN_SEND_POINTS):
+        result = {}
+        for key, track in self.tracks.items():
+            points = list(track["points"])
+            if len(points) > limit:
+                step = len(points) / limit
+                points = [points[int(i * step)] for i in range(limit - 1)] + [points[-1]]
+            result[key] = {"points": points, "energy_wh": round(track["energy_wh"], 5)}
+        return result
 
 
 def _display_runs():
@@ -157,6 +240,7 @@ def enrich_run(run, models=()):
         "context_used": used, "context_limit": limit, "context_pct": pct,
         "energy_j": energy.get("energy_j"),
         "j_per_1k_out": energy.get("joule_per_1000_output_tokens"),
+        "track_key": RunTracker.key(run),
     })
     return item
 
@@ -213,7 +297,17 @@ def session_summary(session):
             "task_count": len(suite.get("tasks") or []), "model_count": len(models),
             "models": [m.get("model") for m in models],
             "best_model": best[1] if best else None, "best_quality": best[0] if best else None,
-            "judge": (session.get("judge") or {}).get("model")}
+            "judge": (session.get("judge") or {}).get("model"),
+            "custom_settings": _custom_settings(session.get("options") or {})}
+
+
+def _custom_settings(stored):
+    """True, wenn eine Sitzung mit abweichenden Modellparametern lief."""
+    defaults = dict(llmtop_bench.OPTIONS, keep_alive=llmtop_bench.KEEP_ALIVE, num_predict=None)
+    keys = set(llmtop_bench.PARAM_LIMITS) | {"keep_alive", "num_predict"}
+    if "keep_alive" not in stored:
+        return False  # Sitzungen vor 2.5.7 liefen immer mit den Standardwerten
+    return any(stored.get(k) != defaults.get(k) for k in keys)
 
 
 def session_detail(session, sessions):
@@ -253,6 +347,15 @@ class WebBench:
     def options(self):
         """Modelle, Kategorien und Profile für das Auswahlformular."""
         installed = llmtop_bench.scan_models(self.host, self.use_nvidia)
+        tags = {t["name"]: t for t in llmtop_bench.list_models(self.host)}
+        names = [m["model"] for m in installed if m["model"] in tags]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            details = dict(zip(names, pool.map(lambda n: llmtop_bench.model_info(self.host, tags[n]), names)))
+        for entry in installed:
+            info = details.get(entry["model"]) or {}
+            entry.update(context_length=info.get("context_length"),
+                         capabilities=info.get("capabilities"), family=info.get("family"),
+                         digest=info.get("digest"))
         sessions = llmtop_bench.load_sessions(self.store_path)
         profiles = {}
         for profile in ("quick", "full"):
@@ -267,7 +370,12 @@ class WebBench:
         return {"models": installed, "categories": llmtop_bench.CATEGORIES, "profiles": profiles,
                 "seconds_per_task": per_task,
                 "seconds_per_model": llmtop_bench.SECONDS_PER_MODEL_OVERHEAD,
-                "baseline_s": self.baseline_s, "vram_mb": llmtop_bench._total_vram_mb(self.use_nvidia)}
+                "baseline_s": self.baseline_s, "vram_mb": llmtop_bench._total_vram_mb(self.use_nvidia),
+                "defaults": {"options": dict(llmtop_bench.OPTIONS), "keep_alive": llmtop_bench.KEEP_ALIVE},
+                "limits": {k: [low, high, kind.__name__]
+                           for k, (kind, low, high) in llmtop_bench.PARAM_LIMITS.items()},
+                "num_predict_limits": list(llmtop_bench.NUM_PREDICT_LIMITS),
+                "task_num_predict": sorted({t["num_predict"] for t in llmtop_bench.SUITE})}
 
     def validate(self, config):
         """Prüft eine Startanfrage und liefert (Modelle, Aufgaben, normierte Konfiguration)."""
@@ -299,13 +407,18 @@ class WebBench:
             raise ValueError("Wiederholungen müssen zwischen 1 und 10 liegen")
         if not 0 <= cooldown <= 3600:
             raise ValueError("Pause muss zwischen 0 und 3600 Sekunden liegen")
+        settings = config.get("settings") or {}
+        if not isinstance(settings, dict):
+            raise ValueError("Modellparameter müssen ein Objekt sein")
+        options, keep_alive, num_predict = llmtop_bench.run_settings(settings)
         judge = config.get("judge") or None
         if judge is not None and judge not in installed:
             raise ValueError(f"Judge-Modell {judge} ist nicht installiert")
         normalized = {"models": models, "profile": profile,
                       "categories": categories or list(llmtop_bench.CATEGORIES),
                       "repeat": repeat, "cooldown": cooldown,
-                      "execute": bool(config.get("execute", True)), "judge": judge}
+                      "execute": bool(config.get("execute", True)), "judge": judge,
+                      "settings": dict(options, keep_alive=keep_alive, num_predict=num_predict)}
         return models, tasks, normalized
 
     def start(self, config):
@@ -326,7 +439,7 @@ class WebBench:
                 execute=normalized["execute"], cooldown=normalized["cooldown"],
                 baseline_s=self.baseline_s, cancel_event=self.cancel, on_event=self._on_event,
                 store_path=self.store_path, profile=normalized["profile"],
-                judge_model=normalized["judge"])
+                judge_model=normalized["judge"], settings=config.get("settings") or {})
             self.thread = threading.Thread(target=self._run, name="llmtop-web-bench", daemon=True)
             self.thread.start()
         return normalized
@@ -561,6 +674,13 @@ def make_handler(app):
                 self._json(400, {"error": "ungültiges JSON"})
                 return
             path = urllib.parse.urlsplit(self.path).path
+            try:
+                self._post(path, body)
+            except Exception as exc:  # pragma: no cover - Schutz des Serverthreads
+                log.warning("Web-Anfrage %s fehlgeschlagen: %s", path, exc, exc_info=True)
+                self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+        def _post(self, path, body):
             if path == "/api/bench/start":
                 try:
                     config = app.bench.start(body)
@@ -644,6 +764,7 @@ PAGE = r"""<!doctype html>
   --green:#23924a;--amber:#b7800f;--orange:#c4621a;--red:#cf3a3a;--yellow:#9a8a12;color-scheme:light;}
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 var(--sans)}
+html{overflow-x:clip}
 body{min-height:100vh}
 .mono,td.n,.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
 button,input,select{font:inherit;color:inherit}
@@ -670,7 +791,7 @@ nav kbd{font-family:var(--mono);font-size:11px;color:var(--faint);margin-left:6p
 main{max-width:1440px;margin:0 auto;padding:20px}
 /* Panels */
 .grid{display:grid;gap:16px}
-.g-mon{grid-template-columns:minmax(0,5fr) minmax(0,7fr)}
+.g-mon{grid-template-columns:minmax(0,4fr) minmax(0,8fr)}
 @media (max-width:1000px){.g-mon{grid-template-columns:1fr}}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:6px}
 .ph{display:flex;align-items:baseline;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line)}
@@ -695,8 +816,8 @@ main{max-width:1440px;margin:0 auto;padding:20px}
 .charts{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
 .chart{padding:12px 14px 10px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);margin:0 -1px -1px 0}
 .chart .ch{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
-.chart .ch .t{font-size:12.5px;color:var(--dim)}
-.chart .ch .v{margin-left:auto;font-family:var(--mono);font-size:15px}
+.chart .ch .t{font-size:12.5px;color:var(--dim);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chart .ch .v{margin-left:auto;font-family:var(--mono);font-size:15px;white-space:nowrap}
 .chart .plot{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px}
 .chart svg{display:block;width:100%;height:64px}
 .chart .ya{display:flex;flex-direction:column;justify-content:space-between;font-family:var(--mono);font-size:10.5px;color:var(--faint);text-align:right;height:64px;line-height:1}
@@ -766,24 +887,59 @@ input[type=checkbox]{accent-color:var(--cyan);width:14px;height:14px;margin:0}
 .hint{color:var(--faint);font-size:12px}
 .err{color:var(--red);font-size:13px}
 /* Benchmark */
-.g-bench{grid-template-columns:360px minmax(0,1fr)}
+.g-bench{grid-template-columns:270px minmax(0,1fr);align-items:start}
 .grid>*{min-width:0}
-@media (max-width:1000px){.g-bench{grid-template-columns:1fr}}
-.mlist{max-height:330px;overflow:auto}
-.mrow{display:grid;grid-template-columns:18px 1fr auto;gap:8px;align-items:center;padding:6px 14px;border-bottom:1px solid var(--line);cursor:pointer}
-.mrow:hover{background:var(--panel2)}
-.mrow .mn{font-family:var(--mono);font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mrow .md{grid-column:2/4;color:var(--faint);font-size:11.5px;font-family:var(--mono);margin-top:-3px}
-.cats{display:grid;grid-template-columns:1fr;gap:0}
-.cats label.chk{padding:2px 0}
+@media (max-width:1000px){.g-bench{grid-template-columns:1fr}.side{position:static!important;max-height:none!important}.sessions{max-height:260px}}
+.side{position:sticky;top:72px;max-height:calc(100vh - 92px);display:flex;flex-direction:column;overflow:hidden}
+.side .sessions{flex:1;overflow:auto;min-height:0}
+.btn.sm{padding:3px 10px;font-size:12.5px}
+.mtable{max-height:min(300px,34vh);overflow:auto;border-bottom:1px solid var(--line)}
+.mtable td,.mtable th{padding:5px 10px}
+.mtable tr.off td{color:var(--dim)}
+.cap{font-family:var(--mono);font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:3px;padding:0 4px;margin-right:3px}
+.cfg{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.9fr) minmax(0,1.1fr)}
+.cfg section{padding:10px 14px 12px;border-right:1px solid var(--line)}
+.cfg section:last-child{border-right:0}
+.cfg h3{margin:0 0 6px;font-size:11.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
+.cfg .field{grid-template-columns:112px minmax(0,1fr);padding:2px 0}
+.cfg input[type=number],.cfg input[type=text],.cfg select{width:100%}
+.cfg .field.changed>span{color:var(--cyan)}
+.cfg .field.changed>span::before{content:"● ";font-size:9px;vertical-align:1px}
+.cfg .field .unit{font-family:var(--mono);font-size:11px;color:var(--faint)}
+input[type=text]{background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:4px 8px;min-width:0}
+@media (max-width:1100px){.cfg{grid-template-columns:1fr 1fr}.cfg section:last-child{grid-column:1/3;border-top:1px solid var(--line)}}
+@media (max-width:640px){.cfg{grid-template-columns:1fr}.cfg section{border-right:0;border-top:1px solid var(--line)}.cfg section:last-child{grid-column:auto}}
+.cfgfoot{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--line)}
+.cfgfoot .err:empty,.cfgfoot .hint:empty{display:none}
+.cfgfoot #param-note,.cfgfoot #bench-error{flex:1 1 300px;min-width:0}
+.cfgfoot #bench-estimate,.cfgfoot #bench-start{white-space:nowrap;flex:none}
+.cats{display:grid;grid-template-columns:1fr 1fr;gap:0 14px;margin-top:4px}
+.cats label.chk{padding:2px 0;font-size:13px}
 .cats .cnt{color:var(--faint);font-family:var(--mono);font-size:11px;margin-left:auto}
-.sessions{max-height:520px;overflow:auto}
 .srow{padding:8px 14px;border-bottom:1px solid var(--line);cursor:pointer}
 .srow:hover{background:var(--panel2)}
 .srow.sel{background:var(--panel2);box-shadow:inset 2px 0 0 var(--cyan)}
-.srow .l1{display:flex;gap:8px;font-family:var(--mono);font-size:12.5px}
+.srow.live{border-top:1px solid var(--line)}
+.srow .l1{display:flex;gap:8px;font-family:var(--mono);font-size:12px}
 .srow .l1 .st{margin-left:auto;font-size:11.5px}
 .srow .l2{color:var(--faint);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.runsplit{grid-template-columns:minmax(0,1fr) 250px;gap:0;border-top:1px solid var(--line)}
+.runsplit #run-sensors{border-left:1px solid var(--line)}
+@media (max-width:800px){.runsplit{grid-template-columns:1fr}.runsplit #run-sensors{border-left:0;border-top:1px solid var(--line)}}
+/* Aktueller Run */
+.crhead{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;padding:10px 14px 0}
+.crhead .name{font-family:var(--mono);font-weight:600}
+.crkpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));margin-top:8px;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.crkpis>div{padding:9px 14px;border-right:1px solid var(--line);min-width:0}
+.crkpis>div:last-child{border-right:0}
+.crkpis .k{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.05em}
+.crkpis .v{font-family:var(--mono);font-size:16px;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.crkpis .bar1{display:block;height:4px;margin-top:5px;background:var(--panel2);border-radius:1px;overflow:hidden}
+.crkpis .bar1 span{display:block;height:100%}
+.crkpis .v small{font-size:11px;color:var(--faint);margin-left:3px}
+.crempty{padding:22px 14px;color:var(--faint);font-size:13px}
+.crempty b{display:block;color:var(--dim);font-weight:500;margin-bottom:4px}
+.chart .nodata{height:64px;display:grid;place-items:center;font-size:12px;color:var(--faint);border:1px dashed var(--line);border-radius:3px}
 .progress{height:8px;background:var(--panel2);border-radius:1px;overflow:hidden}
 .progress span{display:block;height:100%;background:var(--cyan);transition:width .4s ease}
 .runhead{display:flex;gap:28px;flex-wrap:wrap;margin:12px 0 4px}
@@ -840,33 +996,28 @@ footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);f
 
 <main>
 <!-- ======================= Monitor ======================= -->
+<!-- Nur aktuelle Daten: Status, aktueller Run, geladene Modelle, Verlauf der letzten zwei Minuten. -->
 <section id="tab-monitor">
  <div class="grid g-mon">
-  <div class="grid" style="align-content:start">
-   <div class="panel">
-    <div class="ph"><h2>Status</h2><span class="sub">aktuelle Werte</span></div>
-    <div class="sec"><div class="sh"><span>System</span><span class="sub" id="cpu-name"></span></div><div class="pb" id="sys"></div></div>
-    <div class="sec"><div class="sh"><span>GPU</span><span class="sub" id="gpu-count"></span></div><div class="pb" id="gpus"></div></div>
-   </div>
-   <div class="panel">
-    <div class="ph"><h2>Verlauf</h2><span class="sub">letzte 2 Minuten · 1 s</span></div>
-    <div class="charts" id="charts"></div>
-   </div>
+  <div class="panel" style="align-self:start">
+   <div class="ph"><h2>Status</h2><span class="sub">aktuelle Werte</span></div>
+   <div class="sec"><div class="sh"><span>System</span><span class="sub" id="cpu-name"></span></div><div class="pb" id="sys"></div></div>
+   <div class="sec"><div class="sh"><span>GPU</span><span class="sub" id="gpu-count"></span></div><div class="pb" id="gpus"></div></div>
   </div>
   <div class="grid" style="align-content:start">
+   <div class="panel">
+    <div class="ph"><h2>Aktueller Run</h2><span class="sub" id="cr-sub"></span><span class="right" id="cr-pick"></span></div>
+    <div id="cr-body"></div>
+   </div>
    <div class="panel">
     <div class="ph"><h2>Ollama</h2><span class="sub" id="ollama-host"></span><span class="right sub" id="ollama-count"></span></div>
     <div id="models"></div>
    </div>
-   <div class="panel">
-    <div class="ph"><h2>Aktuelle Runs</h2><span class="sub">live über Collector</span></div>
-    <div class="tbl-wrap" id="live-runs"></div>
-   </div>
-   <div class="panel">
-    <div class="ph"><h2>Letzte Runs</h2><span class="right"><button class="iconbtn" data-goto="runs">alle anzeigen →</button></span></div>
-    <div class="tbl-wrap" id="recent-runs"></div>
-   </div>
   </div>
+ </div>
+ <div class="panel" style="margin-top:16px">
+  <div class="ph"><h2>Verlauf</h2><span class="sub">System · letzte 2 Minuten · 1 s</span></div>
+  <div class="charts" id="charts"></div>
  </div>
 </section>
 
@@ -887,49 +1038,60 @@ footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);f
 <!-- ======================= Benchmark ======================= -->
 <section id="tab-bench" class="hidden">
  <div class="grid g-bench">
-  <div class="grid" style="align-content:start">
-   <div class="panel">
-    <div class="ph"><h2>Neuer Lauf</h2><span class="right"><button class="iconbtn" id="bench-rescan" title="Modelle neu einlesen">neu einlesen</button></span></div>
-    <div class="toolbar" style="padding:8px 14px">
-     <span class="hint" id="model-hint">Modelle</span>
-     <span style="margin-left:auto"></span>
-     <button class="iconbtn" id="sel-all">alle</button><button class="iconbtn" id="sel-none">keine</button>
+  <aside class="panel side">
+   <div class="ph"><h2>Benchmark</h2><span class="right"><button class="btn primary sm" id="nav-new">+ Neuer Lauf</button></span></div>
+   <div id="side-run" class="srow live hidden"></div>
+   <div class="sh" style="padding-bottom:8px"><span>Sitzungen</span><span class="sub" id="session-count"></span></div>
+   <div class="sessions" id="sessions"><div class="empty">Keine Sitzungen.</div></div>
+  </aside>
+  <div class="bench-main">
+   <!-- Neuer Lauf -->
+   <div class="panel hidden" id="view-new">
+    <div class="ph"><h2>Neuer Lauf</h2><span class="sub" id="model-hint">Modelle</span>
+     <span class="right"><button class="iconbtn" id="sel-all">alle</button><button class="iconbtn" id="sel-none">keine</button>
+      <button class="iconbtn" id="bench-rescan" title="Modelle neu einlesen">neu einlesen</button></span></div>
+    <div class="tbl-wrap mtable" id="bench-models"><div class="empty">Lade Modelle …</div></div>
+    <div class="cfg">
+     <section>
+      <h3>Aufgaben</h3>
+      <div class="field"><span>Profil</span><div class="seg" id="bench-profile">
+       <button data-v="quick" aria-pressed="true">quick</button><button data-v="full" aria-pressed="false">full</button></div></div>
+      <div class="cats" id="bench-cats"></div>
+     </section>
+     <section>
+      <h3>Ablauf</h3>
+      <div class="field"><span>Wiederholungen</span><input type="number" id="bench-repeat" min="1" max="10" value="1"></div>
+      <div class="field"><span>Pause (s)</span><input type="number" id="bench-cooldown" min="0" max="3600" value="0"></div>
+      <div class="field"><span>Judge</span><select id="bench-judge"><option value="">ohne</option></select></div>
+      <div class="field"><span>Code</span><label class="chk"><input type="checkbox" id="bench-exec" checked>ausführen</label></div>
+     </section>
+     <section>
+      <h3>Modellparameter <button class="iconbtn" id="param-reset" style="float:right;font-size:11.5px;padding:1px 8px">Standard</button></h3>
+      <div id="bench-params"></div>
+     </section>
     </div>
-    <div class="mlist" id="bench-models"><div class="empty">Lade Modelle …</div></div>
-    <div class="pb" style="border-top:1px solid var(--line)">
-     <div class="field"><span>Profil</span><div class="seg" id="bench-profile">
-      <button data-v="quick" aria-pressed="true">quick</button><button data-v="full" aria-pressed="false">full</button></div></div>
-     <div class="field" style="align-items:start"><span style="padding-top:3px">Kategorien</span><div class="cats" id="bench-cats"></div></div>
-     <div class="field"><span>Wiederholungen</span><input type="number" id="bench-repeat" min="1" max="10" value="1" style="width:70px"></div>
-     <div class="field"><span>Pause (s)</span><input type="number" id="bench-cooldown" min="0" max="3600" value="0" style="width:70px"></div>
-     <div class="field"><span>Judge</span><select id="bench-judge"><option value="">ohne</option></select></div>
-     <div class="field"><span>Code</span><label class="chk"><input type="checkbox" id="bench-exec" checked>Code-Aufgaben ausführen</label></div>
-     <div style="display:flex;align-items:center;gap:10px;margin-top:12px">
-      <button class="btn primary" id="bench-start" disabled>Benchmark starten</button>
-      <span class="hint mono" id="bench-estimate"></span>
-     </div>
-     <div class="err" id="bench-error" style="margin-top:8px"></div>
+    <div class="cfgfoot">
+     <div class="hint" id="param-note"></div>
+     <div class="err" id="bench-error"></div>
+     <span class="hint mono" id="bench-estimate" style="margin-left:auto"></span>
+     <button class="btn primary" id="bench-start" disabled>Benchmark starten</button>
     </div>
    </div>
-   <div class="panel">
-    <div class="ph"><h2>Sitzungen</h2><span class="sub" id="session-count"></span></div>
-    <div class="sessions" id="sessions"><div class="empty">Keine Sitzungen.</div></div>
-   </div>
-  </div>
-  <div class="grid" style="align-content:start">
-   <div class="panel hidden" id="bench-run">
+   <!-- Laufender Benchmark -->
+   <div class="panel hidden" id="view-run">
     <div class="ph"><h2>Laufender Benchmark</h2><span class="sub" id="run-phase"></span>
      <span class="right"><button class="btn danger" id="bench-cancel">Abbrechen</button></span></div>
     <div class="pb">
      <div class="progress"><span id="run-bar" style="width:0"></span></div>
      <div class="runhead" id="run-head"></div>
     </div>
-    <div class="grid" style="grid-template-columns:minmax(0,1fr) 260px;gap:0;border-top:1px solid var(--line)">
+    <div class="grid runsplit">
      <div class="log" id="run-log"></div>
-     <div class="pb" id="run-sensors" style="border-left:1px solid var(--line)"></div>
+     <div class="pb" id="run-sensors"></div>
     </div>
    </div>
-   <div id="bench-result"><div class="panel"><div class="empty">Sitzung links auswählen oder einen neuen Lauf starten.</div></div></div>
+   <!-- Ergebnis -->
+   <div class="hidden" id="view-result"><div id="bench-result"></div></div>
   </div>
  </div>
 </section>
@@ -984,31 +1146,37 @@ function meter(label, pct, valText, cls, title) {
     <span class="track">[<span class="in"><span class="fill bg-${cls}" style="width:${w}%"></span></span>]</span>
     <span class="val c-${isNum(pct) ? cls : "dim"}">${esc(valText)}</span></div>`;
 }
-// Verlaufsdiagramm: feste Zeitachse (rechts = jetzt), feste Y-Skala, nur Linie.
+// Liniendiagramm: feste Y-Skala, Raster, Lücken unterbrechen die Linie, keine Balken.
 const SERIES_LEN = 120;
-function chart(title, values, opts) {
-  const unit = opts.unit, max = opts.max, vals = values || [];
-  const last = [...vals].reverse().find(isNum);
-  const valid = vals.filter(isNum).length;
-  const n = vals.length, off = SERIES_LEN - n;
-  const W = 240, H = 64;
-  const X = i => ((off + i) / (SERIES_LEN - 1) * W).toFixed(1), Y = v => (H - 1 - Math.max(0, Math.min(v / max, 1)) * (H - 2)).toFixed(1);
-  // Lücken (null) unterbrechen die Linie statt sie zu verbinden.
+const fmtUnit = (v, unit) => unit === "%" ? v.toFixed(0) + " %" : unit === "tok" ? tok(v) : unit === "tok/s" ? v.toFixed(1) + " tok/s"
+  : unit === "Wh" ? v.toFixed(v < 1 ? 3 : 2) + " Wh" : v.toFixed(0) + " " + unit;
+const axisVal = (v, unit) => unit === "tok" || unit === "tok/s" ? tok(v) : String(+v.toFixed(1));
+function lineChart(title, pts, o) {
+  // pts: [[x, y|null], …] mit x in [0, o.xmax]
+  const W = 240, H = 64, ymax = o.ymax || 1;
+  const valid = pts.filter(p => isNum(p[1]));
+  const last = valid.length ? valid[valid.length - 1][1] : null;
+  const X = x => (Math.max(0, Math.min(x / (o.xmax || 1), 1)) * W).toFixed(1), Y = v => (H - 1 - Math.max(0, Math.min(v / ymax, 1)) * (H - 2)).toFixed(1);
   const segs = []; let cur = [];
-  vals.forEach((v, i) => { if (isNum(v)) cur.push(X(i) + "," + Y(v)); else if (cur.length) { segs.push(cur); cur = []; } });
+  pts.forEach(([x, v]) => { if (isNum(v)) cur.push(X(x) + "," + Y(v)); else if (cur.length) { segs.push(cur); cur = []; } });
   if (cur.length) segs.push(cur);
-  const grid = [0.25, 0.5, 0.75].map(f => `<line x1="0" x2="${W}" y1="${(H - 1 - f * (H - 2)).toFixed(1)}" y2="${(H - 1 - f * (H - 2)).toFixed(1)}" stroke="var(--line)" stroke-width="1" vector-effect="non-scaling-stroke"${f === 0.5 ? "" : ' stroke-dasharray="2 3"'}/>`).join("");
-  const lines = segs.map(sg => sg.length === 1 ? `<circle cx="${sg[0].split(",")[0]}" cy="${sg[0].split(",")[1]}" r="1.2" fill="var(--cyan)"/>`
+  const grid = [0.25, 0.5, 0.75].map(f => `<line x1="0" x2="${W}" y1="${(H - 1 - f * (H - 2)).toFixed(1)}" y2="${(H - 1 - f * (H - 2)).toFixed(1)}" stroke="var(--line)" vector-effect="non-scaling-stroke"${f === 0.5 ? "" : ' stroke-dasharray="2 3"'}/>`).join("");
+  const lines = segs.map(sg => sg.length === 1 ? `<circle cx="${sg[0].split(",")[0]}" cy="${sg[0].split(",")[1]}" r="1.4" fill="var(--cyan)"/>`
     : `<polyline points="${sg.join(" ")}" fill="none" stroke="var(--cyan)" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`).join("");
-  const fmt = v => unit === "%" ? v.toFixed(0) + " %" : v.toFixed(unit === "°C" ? 0 : 0) + " " + unit;
-  const cls = isNum(last) ? (opts.cls ? opts.cls(last) : "cyan") : "dim";
-  return `<div class="chart${valid ? "" : " na"}"><div class="ch"><span class="t">${esc(title)}</span><span class="v c-${cls}">${isNum(last) ? fmt(last) : "n/a"}</span></div>
-    <div class="plot"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(title)} Verlauf">
+  const cls = isNum(last) ? (o.cls ? o.cls(last) : "cyan") : "dim";
+  const value = isNum(last) ? fmtUnit(last, o.unit) : (o.emptyValue || "n/a");
+  const plot = !valid.length && o.empty ? `<div class="nodata">${esc(o.empty)}</div>` : `<div class="plot"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(title)} Verlauf">
       ${grid}<line x1="0" x2="${W}" y1="${H - 0.5}" y2="${H - 0.5}" stroke="var(--line2)" vector-effect="non-scaling-stroke"/>${lines}</svg>
-      <div class="ya"><span>${max}</span><span>${max / 2}</span><span>0</span></div></div>
-    <div class="xa"><span>−2 min</span><span>−1 min</span><span>jetzt</span></div></div>`;
+      <div class="ya"><span>${axisVal(ymax, o.unit)}</span><span>${axisVal(ymax / 2, o.unit)}</span><span>0</span></div></div>`;
+  return `<div class="chart${valid.length ? "" : " na"}"><div class="ch"><span class="t">${esc(title)}</span><span class="v c-${cls}">${esc(value)}</span></div>
+    ${plot}<div class="xa">${o.xlabels.map(l => `<span>${esc(l)}</span>`).join("")}</div></div>`;
 }
-const niceMax = v => { const steps = [10, 20, 50, 100, 150, 200, 300, 400, 500, 750, 1000]; return steps.find(s => s >= v) || Math.ceil(v / 500) * 500; };
+const SYS_X = ["−2 min", "−1 min", "jetzt"];
+function chart(title, values, opts) {
+  const vals = values || [], off = SERIES_LEN - vals.length;
+  return lineChart(title, vals.map((v, i) => [off + i, v]), Object.assign({xmax: SERIES_LEN - 1, ymax: opts.max, xlabels: SYS_X}, opts));
+}
+const niceMax = v => { const steps = [1, 2, 5, 10, 20, 50, 100, 150, 200, 300, 400, 500, 750, 1000, 2000, 5000, 10000, 20000, 50000, 100000]; return steps.find(x => x >= v) || Math.ceil(v / 50000) * 50000; };
 function renderCharts(st) {
   const s = st.sensors, ser = st.series || {};
   if (!s) { $("#charts").innerHTML = `<div class="empty">Erste Messung läuft …</div>`; return; }
@@ -1026,8 +1194,8 @@ function renderCharts(st) {
 }
 
 /* ---------------- Zustand ---------------- */
-const S = {tab: "monitor", status: null, history: [], groups: [], expanded: new Set(), runSort: {col: "finished_at", desc: true}, runSource: "", runFilter: "",
-  bench: {options: null, selected: new Set(), profile: "quick", cats: null, sessions: [], current: null, detail: null,
+const S = {tab: "monitor", status: null, runKey: null, history: [], groups: [], expanded: new Set(), runSort: {col: "finished_at", desc: true}, runSource: "", runFilter: "",
+  bench: {options: null, selected: new Set(), profile: "quick", cats: null, view: null, params: null, paramsRendered: false, judge: null, sessions: [], current: null, detail: null,
           sort: {col: "quality", desc: true}, model: null, state: null, lastRunning: false}};
 
 /* ---------------- Tabs ---------------- */
@@ -1136,28 +1304,50 @@ function ctxCell(r) {
   const p = r.context_pct;
   return `${tok(r.context_used)}<span class="c-dim">/${tok(r.context_limit)}</span><span class="mini"><span class="bg-${utilCls(p)}" style="width:${Math.min(100, p)}%"></span></span>`;
 }
-function runRow(r, i, live) {
-  const st = r.status || "?";
-  const durS = live && st === "running" && r.started_at ? (Date.now() - new Date(r.started_at)) / 1000 : r.total_duration_s;
-  return `<tr class="click" data-i="${i}" data-live="${live ? 1 : 0}">
-    <td class="mono c-dim">${esc(when(r.finished_at || r.updated_at || r.started_at))}</td>
-    <td>${esc(r.source_label)}</td><td class="trunc mono">${esc(r.model)}</td>
-    <td><span class="c-${STATUS_CLS[st] || "dim"}">${esc(STATUS[st] || st)}</span></td>
-    <td class="n">${tok(r.total_tokens)}</td><td class="n">${ctxCell(r)}</td>
-    <td class="n c-${rateCls(r.rate)}">${fx(r.rate, 1)}</td><td class="n">${secs(r.first_token_duration_s)}</td>
-    <td class="n">${dur(durS)}</td></tr>`;
+/* ---------------- Aktueller Run ---------------- */
+// Zeigt nur laufende bzw. gerade beendete Runs (Live-Datei); keine History.
+function liveSeconds(r) {
+  if (r.status === "running" && r.started_at) return Math.max(0, (Date.now() - new Date(r.started_at)) / 1000);
+  return r.total_duration_s;
 }
-const RUN_HEAD = `<thead><tr><th>Zeit</th><th>Quelle</th><th>Modell</th><th>Status</th><th class="n">Tokens</th><th class="n">Kontext</th><th class="n">Tok/s</th><th class="n">TTFT</th><th class="n">Dauer</th></tr></thead>`;
-function renderLive(st) {
-  const runs = st.runs || [];
-  $("#live-runs").innerHTML = runs.length ? `<table>${RUN_HEAD}<tbody>${runs.map((r, i) => runRow(r, i, true)).join("")}</tbody></table>`
-    : `<div class="empty">Keine instrumentierten Requests aktiv.</div>`;
-  bindRunRows("#live-runs", runs);
-}
-function renderRecent() {
-  const groups = S.groups.slice(0, 8);
-  renderGroupTable("#recent-runs", groups, RECENT_COLS, null, false);
-  if (!groups.length) $("#recent-runs").innerHTML = `<div class="empty">Noch keine Runs in der History.</div>`;
+function renderCurrentRun(st) {
+  const runs = (st.runs || []).slice().sort((a, b) => (a.status === "running" ? 0 : 1) - (b.status === "running" ? 0 : 1));
+  const body = $("#cr-body"), pick = $("#cr-pick");
+  if (!runs.length) {
+    $("#cr-sub").textContent = ""; pick.innerHTML = "";
+    body.innerHTML = `<div class="crempty"><b>Kein aktiver Run</b>Runs erscheinen hier live, sobald Open WebUI, Pi, Hermes, <span class="mono">--chat</span>/<span class="mono">--generate</span> oder der Benchmark eine Anfrage stellt.</div>`;
+    return;
+  }
+  if (!runs.some(r => r.track_key === S.runKey)) S.runKey = runs[0].track_key;
+  const r = runs.find(x => x.track_key === S.runKey);
+  const nRun = runs.filter(x => x.status === "running").length;
+  $("#cr-sub").textContent = nRun ? (nRun === 1 ? "1 aktiv" : nRun + " aktiv") : "beendet";
+  pick.innerHTML = runs.length > 1 ? `<div class="seg">${runs.map((x, i) => `<button data-k="${esc(x.track_key)}" aria-pressed="${x.track_key === S.runKey}" title="${esc(x.model)}">${esc(({"open-webui": "WebUI", "ollama-cli": "CLI"})[x.source] || x.source_label.split(/[ /·]/)[0])} ${i + 1}</button>`).join("")}</div>` : "";
+  $$("#cr-pick button").forEach(b => b.onclick = () => { S.runKey = b.dataset.k; renderCurrentRun(S.status); });
+  const tr = (st.run_series || {})[r.track_key] || {points: []}, P = tr.points || [];
+  const t = liveSeconds(r), xmax = Math.max(30, isNum(t) ? t : 0, P.length ? P[P.length - 1].t : 0);
+  const rate = isNum(r.rate) ? r.rate : [...P].reverse().map(p => p.rate).find(isNum);
+  const energyWh = isNum(r.energy_j) ? r.energy_j / 3600 : tr.energy_wh;
+  const ctx = isNum(r.context_pct) ? `${tok(r.context_used)}<small>/ ${tok(r.context_limit)}</small>` : isNum(r.context_used) ? tok(r.context_used) : "–";
+  const kp = [["Laufzeit", dur(t)], ["TTFT", secs(r.first_token_duration_s)], ["Prompt", tok(r.prompt_tokens)], ["Ausgabe", tok(r.output_tokens)],
+    ["Tok/s", `<span class="c-${rateCls(rate)}">${fx(rate, 1)}</span>`], ["Kontext", ctx + (isNum(r.context_pct) ? `<span class="bar1" title="${r.context_pct.toFixed(0)} %"><span class="bg-${utilCls(r.context_pct)}" style="width:${Math.min(100, r.context_pct)}%"></span></span>` : "")],
+    ["Energie", isNum(energyWh) && energyWh > 0 ? energyWh.toFixed(energyWh < 1 ? 3 : 2) + "<small>Wh" + (isNum(r.energy_j) ? "" : " ~") + "</small>" : "–"]];
+  const xl = ["0 s", dur(xmax / 2), dur(xmax)];
+  const series = k => P.map(p => [p.t, p[k]]);
+  const outMax = niceMax(Math.max(1, ...P.map(p => p.out).filter(isNum), r.output_tokens || 0));
+  const rateMax = niceMax(Math.max(10, ...P.map(p => p.rate).filter(isNum)));
+  const pw = P.map(p => [p.t, isNum(p.gpu_w) || isNum(p.cpu_w) ? (p.gpu_w || 0) + (p.cpu_w || 0) : null]);
+  const noTok = "Quelle meldet Tokens erst am Ende";
+  const charts = [
+    lineChart("Ausgabe-Tokens", series("out"), {xmax, ymax: outMax, unit: "tok", xlabels: xl, empty: noTok}),
+    lineChart("Tok/s", series("rate"), {xmax, ymax: rateMax, unit: "tok/s", xlabels: xl, cls: rateCls, empty: noTok, emptyValue: isNum(rate) ? fmtUnit(rate, "tok/s") : "n/a"}),
+    lineChart("GPU-Last", series("gpu"), {xmax, ymax: 100, unit: "%", xlabels: xl, cls: utilCls, empty: "keine GPU-Quelle"}),
+    lineChart("Leistung GPU+CPU", pw, {xmax, ymax: niceMax(Math.max(10, ...pw.map(p => p[1]).filter(isNum))), unit: "W", xlabels: xl, empty: "keine Powerquelle"}),
+  ];
+  body.innerHTML = `<div class="crhead"><span class="name">${esc(r.model)}</span><span class="c-dim">${esc(r.source_label)}${r.identity ? " · " + esc(r.identity) : ""}</span>
+      <span class="pill c-${STATUS_CLS[r.status] || "dim"}" style="margin-left:auto">${esc(STATUS[r.status] || r.status)}</span></div>
+    <div class="crkpis">${kp.map(([k, v]) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`).join("")}</div>
+    <div class="charts">${charts.join("")}</div>`;
 }
 function bindRunRows(sel, runs) { $$(sel + " tr.click").forEach(tr => tr.onclick = () => showRun(runs[+tr.dataset.i])); }
 const RUN_FIELDS = [["source_label", "Quelle"], ["model", "Modell"], ["provider", "Provider"], ["status", "Status", v => STATUS[v] || v], ["identity", "Kennung"],
@@ -1199,7 +1389,6 @@ const C = {
   dur: ["total_duration_s", "Dauer", 1, r => dur(r.total_duration_s)],
   energy: ["energy_j", "Energie", 1, r => energyCell(r)],
 };
-const RECENT_COLS = [C.time, C.source, C.model, C.status, C.total, C.ctx, C.rate, C.dur];
 const RCOLS = [C.time, C.source, C.model, C.status, C.prompt, C.output, C.ctx, C.rate, C.prefill, C.ttft, C.dur, C.energy];
 
 function renderGroupTable(sel, groups, cols, sort, details = true) {
@@ -1228,7 +1417,7 @@ function renderGroupTable(sel, groups, cols, sort, details = true) {
     if (ref.r) return showRun(ref.r);
     if (e.target.closest(".gd")) return showGroup(ref.g);
     S.expanded.has(ref.g.id) ? S.expanded.delete(ref.g.id) : S.expanded.add(ref.g.id);
-    renderRecent(); if (S.tab === "runs") renderRuns();
+    if (S.tab === "runs") renderRuns();
   });
   if (sort) $$(sel + " th.sort").forEach(th => th.onclick = () => { const k = th.dataset.k; S.runSort = {col: k, desc: S.runSort.col === k ? !S.runSort.desc : true}; renderRuns(); });
 }
@@ -1309,54 +1498,123 @@ $("#run-filter").oninput = e => { S.runFilter = e.target.value; renderRuns(); };
 $("#grp-toggle").onclick = () => {
   const gs = filteredGroups().filter(g => g.grouped);
   if (gs.some(g => S.expanded.has(g.id))) gs.forEach(g => S.expanded.delete(g.id)); else gs.forEach(g => S.expanded.add(g.id));
-  renderRuns(); renderRecent();
+  renderRuns();
 };
 async function loadHistory() {
   try { S.groups = (await api("/api/history?limit=500&group=1")).groups || []; } catch (e) { return; }
   S.history = S.groups.flatMap(g => g.runs);
-  renderRecent(); if (S.tab === "runs") renderRuns();
+  if (S.tab === "runs") renderRuns();
 }
 
 /* ---------------- Benchmark ---------------- */
+// Drei Ansichten im Hauptbereich: Neuer Lauf, laufender Benchmark, Ergebnis.
+const PARAMS = [["temperature", "temperature", "0.05"], ["top_p", "top_p", "0.05"], ["top_k", "top_k", "1"], ["min_p", "min_p", "0.01"],
+  ["repeat_penalty", "repeat_penalty", "0.05"], ["seed", "seed", "1"], ["num_ctx", "num_ctx", "256"],
+  ["num_predict", "num_predict", "1"], ["keep_alive", "keep_alive", null]];
+const PARAM_HELP = {temperature: "Zufälligkeit der Ausgabe", top_p: "Nucleus-Sampling", top_k: "Kandidaten je Schritt", min_p: "Mindestwahrscheinlichkeit",
+  repeat_penalty: "Strafe für Wiederholungen", seed: "Startwert für reproduzierbare Ausgaben", num_ctx: "Kontextfenster in Token",
+  num_predict: "Ausgabe-Limit für alle Aufgaben; leer = Wert je Aufgabe", keep_alive: "Verweildauer im Speicher, z. B. 10m, 1h, 0, -1"};
+function setView(v) {
+  S.bench.view = v;
+  ["new", "run", "result"].forEach(x => $("#view-" + x).classList.toggle("hidden", x !== v));
+  $$("#sessions .srow").forEach(r => r.classList.toggle("sel", v === "result" && r.dataset.id === S.bench.current));
+  $("#side-run").classList.toggle("sel", v === "run");
+  $("#nav-new").disabled = v === "new";
+}
+$("#nav-new").onclick = async () => { setView("new"); if (!S.bench.options) await loadBenchOptions(); };
 function catList() { return S.bench.cats ?? Object.keys((S.bench.options || {}).categories || {}); }
 function benchTasks() {
   const o = S.bench.options; if (!o) return 0;
   const per = o.profiles[S.bench.profile].per_category;
   return catList().reduce((a, c) => a + (per[c] || 0), 0);
 }
-function renderBenchForm() {
-  const o = S.bench.options;
-  if (!o) return;
-  const ms = o.models || [];
-  $("#model-hint").textContent = ms.length ? `${S.bench.selected.size} / ${ms.length} Modelle` + (isNum(o.vram_mb) ? ` · VRAM ${(o.vram_mb / 1024).toFixed(1)} GiB` : "") : "Modelle";
-  $("#bench-models").innerHTML = ms.length ? ms.map((m, i) => `<label class="mrow" data-i="${i}">
-      <input type="checkbox" ${S.bench.selected.has(m.model) ? "checked" : ""}><span class="mn" title="${esc(m.model)}">${esc(m.model)}</span>
-      <span class="hint mono">${bytes(m.size_bytes)}</span>
-      <span class="md">${esc([m.params, m.quant].filter(Boolean).join(" · "))}${m.hint ? ` · <span class="${/passt/.test(m.hint) ? "c-green" : "c-amber"}">${esc(m.hint)}</span>` : ""}</span></label>`).join("")
-    : `<div class="empty">Keine Modelle gefunden. Läuft Ollama?</div>`;
-  $$("#bench-models .mrow input").forEach(inp => inp.onchange = () => {
-    const m = ms[+inp.closest(".mrow").dataset.i].model; inp.checked ? S.bench.selected.add(m) : S.bench.selected.delete(m); renderBenchForm();
+function paramDefaults() {
+  const d = S.bench.options.defaults, o = {};
+  PARAMS.forEach(([k]) => o[k] = k === "keep_alive" ? d.keep_alive : (d.options[k] ?? ""));
+  o.num_predict = "";
+  return o;
+}
+function renderParams() {
+  const o = S.bench.options, lim = o.limits, d = paramDefaults();
+  if (!S.bench.params) S.bench.params = paramDefaults();
+  $("#bench-params").innerHTML = PARAMS.map(([k, l, step]) => {
+    const L = k === "num_predict" ? o.num_predict_limits : lim[k];
+    const ph = k === "num_predict" ? "je Aufgabe" : k === "keep_alive" ? d.keep_alive : "Modellstandard";
+    const attrs = k === "keep_alive" ? `type="text" placeholder="${esc(ph)}" spellcheck="false"` : `type="number" step="${step}" min="${L[0]}" max="${L[1]}" placeholder="${esc(ph)}"`;
+    const help = PARAM_HELP[k] + (L ? ` · ${L[0]}–${L[1]}` : "") + (k === "num_predict" ? ` · Katalog: ${o.task_num_predict.join("/")}` : "");
+    return `<label class="field" data-k="${k}" title="${esc(help)}"><span class="mono" style="font-size:12px">${esc(l)}</span><input ${attrs} data-k="${k}" value="${esc(S.bench.params[k] ?? "")}"></label>`;
+  }).join("");
+  $$("#bench-params input").forEach(i => i.oninput = () => { S.bench.params[i.dataset.k] = i.value; updateParamState(); });
+  updateParamState();
+}
+function paramPayload() {
+  const out = {};
+  PARAMS.forEach(([k]) => { const v = String(S.bench.params[k] ?? "").trim(); out[k] = v === "" ? null : (k === "keep_alive" ? v : Number(v)); });
+  return out;
+}
+function changedParams() { const d = paramDefaults(); return PARAMS.map(([k]) => k).filter(k => String(S.bench.params[k] ?? "").trim() !== String(d[k] ?? "")); }
+function updateParamState() {
+  if (!S.bench.options || !S.bench.params) return;
+  const ch = changedParams();
+  $$("#bench-params .field").forEach(f => f.classList.toggle("changed", ch.includes(f.dataset.k)));
+  const notes = [];
+  if (ch.length) notes.push("Angepasste Parameter ergeben eine eigene Suite-ID – verglichen wird nur mit Sitzungen gleicher Einstellungen.");
+  const ctx = Number(S.bench.params.num_ctx);
+  if (ctx) {
+    const small = (S.bench.options.models || []).filter(m => S.bench.selected.has(m.model) && isNum(m.context_length) && m.context_length < ctx);
+    if (small.length) notes.push(`num_ctx ${ctx} überschreitet die Kontextlänge von ${small.map(m => m.model).join(", ")}.`);
+    if (ctx < 8192 && catList().includes("langkontext")) notes.push("Langkontext-Aufgaben sind für num_ctx 8192 ausgelegt.");
+  }
+  $("#param-note").textContent = notes.join(" ");
+}
+$("#param-reset").onclick = () => { S.bench.params = paramDefaults(); renderParams(); };
+function renderModelTable() {
+  const ms = (S.bench.options || {}).models || [];
+  if (!ms.length) { $("#bench-models").innerHTML = `<div class="empty">Keine Modelle gefunden. Läuft Ollama?</div>`; return; }
+  const caps = m => (m.capabilities || []).filter(c => c !== "completion").map(c => `<span class="cap">${esc(c)}</span>`).join("") || `<span class="c-dim">–</span>`;
+  $("#bench-models").innerHTML = `<table><thead><tr><th style="width:30px"></th><th>Modell</th><th>Parameter</th><th>Quant.</th><th class="n">Größe</th><th class="n">Kontext max.</th><th>Fähigkeiten</th><th>VRAM</th></tr></thead><tbody>` +
+    ms.map((m, i) => `<tr class="click${S.bench.selected.has(m.model) ? " sel" : " off"}" data-i="${i}"><td><input type="checkbox" tabindex="-1" ${S.bench.selected.has(m.model) ? "checked" : ""}></td>
+      <td class="mono">${esc(m.model)}</td><td class="mono">${esc(m.params || "–")}</td><td class="mono">${esc(m.quant || "–")}</td>
+      <td class="n">${bytes(m.size_bytes)}</td><td class="n">${isNum(m.context_length) ? tok(m.context_length) : "–"}</td><td>${caps(m)}</td>
+      <td class="${/passt/.test(m.hint || "") ? "c-green" : m.hint ? "c-amber" : "c-dim"}">${esc(m.hint || "–")}</td></tr>`).join("") + `</tbody></table>`;
+  $$("#bench-models tbody tr").forEach(tr => tr.onclick = () => {
+    const m = ms[+tr.dataset.i].model;
+    S.bench.selected.has(m) ? S.bench.selected.delete(m) : S.bench.selected.add(m);
+    renderBenchForm();
   });
+}
+function renderBenchForm() {
+  const o = S.bench.options; if (!o) return;
+  renderModelTable();
   const per = o.profiles[S.bench.profile].per_category, cats = catList();
   $("#bench-cats").innerHTML = Object.entries(o.categories).map(([k, l]) => `<label class="chk"><input type="checkbox" data-k="${k}" ${cats.includes(k) ? "checked" : ""}>${esc(l)}<span class="cnt">${per[k] || 0}</span></label>`).join("");
   $$("#bench-cats input").forEach(inp => inp.onchange = () => { S.bench.cats = $$("#bench-cats input").filter(x => x.checked).map(x => x.dataset.k); renderBenchForm(); });
   $$("#bench-profile button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === S.bench.profile)));
-  const judge = $("#bench-judge"), jv = judge.value;
-  judge.innerHTML = `<option value="">ohne</option>` + ms.map(m => `<option value="${esc(m.model)}">${esc(m.model)}${S.bench.selected.has(m.model) ? " (bewertet sich selbst)" : ""}</option>`).join("");
-  judge.value = ms.some(m => m.model === jv) ? jv : "";
+  const judge = $("#bench-judge"), jv = S.bench.judge ?? judge.value;
+  judge.innerHTML = `<option value="">ohne</option>` + o.models.map(m => `<option value="${esc(m.model)}">${esc(m.model)}${S.bench.selected.has(m.model) ? " (bewertet sich selbst)" : ""}</option>`).join("");
+  judge.value = o.models.some(m => m.model === jv) ? jv : "";
+  if (!S.bench.paramsRendered) { renderParams(); S.bench.paramsRendered = true; } else updateParamState();
+  updateBenchSummary();
+}
+function updateBenchSummary() {
+  const o = S.bench.options; if (!o) return;
+  const ms = o.models || [];
+  $("#model-hint").textContent = ms.length ? `${S.bench.selected.size} von ${ms.length} gewählt` + (isNum(o.vram_mb) ? ` · VRAM ${(o.vram_mb / 1024).toFixed(1)} GiB` : "") : "";
   const n = benchTasks(), rep = Math.max(1, Math.min(10, +$("#bench-repeat").value || 1)), k = S.bench.selected.size;
   const est = o.baseline_s + k * (n * rep * o.seconds_per_task + o.seconds_per_model);
-  $("#bench-estimate").textContent = k && n ? `${n * rep} Aufgaben × ${k} · ca. ${dur(est)}` : `${n} Aufgaben`;
+  $("#bench-estimate").textContent = k && n ? `${n * rep} Aufgaben × ${k} ${k === 1 ? "Modell" : "Modelle"} · ca. ${dur(est)}` : `${n} Aufgaben · kein Modell gewählt`;
   const running = S.bench.state && S.bench.state.running;
   $("#bench-start").disabled = !k || !n || running;
   $("#bench-start").textContent = running ? "Benchmark läuft" : "Benchmark starten";
 }
 $$("#bench-profile button").forEach(b => b.onclick = () => { S.bench.profile = b.dataset.v; renderBenchForm(); });
-$("#bench-repeat").oninput = renderBenchForm;
+$("#bench-repeat").oninput = updateBenchSummary;
+$("#bench-judge").onchange = e => { S.bench.judge = e.target.value; };
 $("#sel-all").onclick = () => { (S.bench.options?.models || []).forEach(m => S.bench.selected.add(m.model)); renderBenchForm(); };
 $("#sel-none").onclick = () => { S.bench.selected.clear(); renderBenchForm(); };
 $("#bench-rescan").onclick = () => loadBenchOptions();
 async function loadBenchOptions() {
+  $("#bench-models").innerHTML = `<div class="empty">Lade Modelle und Modelldetails …</div>`;
   try { S.bench.options = await api("/api/bench/options"); } catch (e) { $("#bench-models").innerHTML = `<div class="empty c-red">${esc(e.message)}</div>`; return; }
   const names = new Set(S.bench.options.models.map(m => m.model));
   S.bench.selected = new Set([...S.bench.selected].filter(m => names.has(m)));
@@ -1366,8 +1624,8 @@ $("#bench-start").onclick = async () => {
   $("#bench-error").textContent = "";
   const body = {models: [...S.bench.selected], profile: S.bench.profile, categories: catList(),
     repeat: +$("#bench-repeat").value || 1, cooldown: +$("#bench-cooldown").value || 0,
-    judge: $("#bench-judge").value || null, execute: $("#bench-exec").checked};
-  try { await api("/api/bench/start", {body}); S.bench.current = null; pollBench(); }
+    judge: $("#bench-judge").value || null, execute: $("#bench-exec").checked, settings: paramPayload()};
+  try { await api("/api/bench/start", {body}); S.bench.current = null; setView("run"); pollBench(); }
   catch (e) { $("#bench-error").textContent = e.message; }
 };
 $("#bench-cancel").onclick = async () => { $("#bench-cancel").disabled = true; try { await api("/api/bench/cancel", {body: {}}); } catch (e) {} };
@@ -1375,19 +1633,49 @@ $("#bench-cancel").onclick = async () => { $("#bench-cancel").disabled = true; t
 async function loadSessions() {
   try { S.bench.sessions = (await api("/api/bench/sessions")).sessions || []; } catch (e) { return; }
   const ss = S.bench.sessions;
-  $("#session-count").textContent = ss.length ? ss.length + " gespeichert" : "";
-  $("#sessions").innerHTML = ss.length ? ss.map(s => `<div class="srow${s.bench_id === S.bench.current ? " sel" : ""}" data-id="${esc(s.bench_id)}">
-     <div class="l1"><span>${esc(whenLong(s.started_at))}</span><span class="c-dim">${esc(s.profile || "?")}</span><span class="st c-${BSTATUS_CLS[s.status] || "dim"}">${esc(BSTATUS[s.status] || s.status)}</span></div>
-     <div class="l2">${s.model_count} ${s.model_count === 1 ? "Modell" : "Modelle"}${s.best_model ? ` · <span class="c-${qualCls(s.best_quality)}">${esc(s.best_model)} ${fx(s.best_quality, 1)}</span>` : ""}</div></div>`).join("")
+  $("#session-count").textContent = ss.length ? String(ss.length) : "";
+  $("#sessions").innerHTML = ss.length ? ss.map(s => `<div class="srow${s.bench_id === S.bench.current && S.bench.view === "result" ? " sel" : ""}" data-id="${esc(s.bench_id)}">
+     <div class="l1"><span>${esc(when(s.started_at))}</span><span class="c-dim">${esc(s.profile || "?")}</span>${s.custom_settings ? `<span class="cap" title="angepasste Modellparameter">Param.</span>` : ""}<span class="st c-${BSTATUS_CLS[s.status] || "dim"}">${esc(BSTATUS[s.status] || s.status)}</span></div>
+     <div class="l2">${s.best_model ? `<span class="c-${qualCls(s.best_quality)}">${fx(s.best_quality, 1)}</span> ${esc(s.best_model)}` : ""}${s.model_count > 1 ? ` <span class="c-dim">+${s.model_count - 1}</span>` : ""}</div></div>`).join("")
     : `<div class="empty">Noch keine Sitzungen gespeichert.</div>`;
   $$("#sessions .srow").forEach(r => r.onclick = () => showSession(r.dataset.id));
-  if (!S.bench.current && ss.length && !(S.bench.state && S.bench.state.running)) showSession(ss[0].bench_id);
+  if (!S.bench.view) {
+    if (S.bench.state && S.bench.state.running) setView("run");
+    else if (ss.length) showSession(ss[0].bench_id);
+    else { setView("new"); if (!S.bench.options) loadBenchOptions(); }
+  }
 }
 async function showSession(id) {
   S.bench.current = id;
-  $$("#sessions .srow").forEach(r => r.classList.toggle("sel", r.dataset.id === id));
+  setView("result");
   try { S.bench.detail = await api("/api/bench/sessions/" + encodeURIComponent(id)); } catch (e) { $("#bench-result").innerHTML = `<div class="panel"><div class="empty c-red">${esc(e.message)}</div></div>`; return; }
   S.bench.model = null; renderResult();
+}
+async function applySession(s, catalog) {
+  if (!S.bench.options) await loadBenchOptions();
+  const o = S.bench.options; if (!o) return;
+  const names = new Set(o.models.map(m => m.model));
+  S.bench.selected = new Set((s.models || []).map(m => m.model).filter(n => names.has(n)));
+  const suite = s.suite || {}, op = s.options || {};
+  S.bench.profile = suite.profile || "quick";
+  const cs = [...new Set((suite.tasks || []).map(id => ((catalog || {})[id] || {}).category).filter(Boolean))];
+  S.bench.cats = cs.length ? cs : null;
+  $("#bench-repeat").value = op.repeat || 1;
+  $("#bench-exec").checked = op.execute !== false;
+  S.bench.judge = (s.judge || {}).model || "";
+  const d = paramDefaults(), modern = "keep_alive" in op;
+  S.bench.params = {};
+  PARAMS.forEach(([k]) => {
+    if (k === "keep_alive") S.bench.params[k] = op.keep_alive || d.keep_alive;
+    else if (k === "num_predict") S.bench.params[k] = op.num_predict ?? "";
+    else S.bench.params[k] = modern ? (op[k] ?? "") : (op[k] ?? d[k]);
+  });
+  renderParams(); renderBenchForm(); setView("new");
+}
+function settingsText(op) {
+  const parts = [["temp", op.temperature], ["top_p", op.top_p], ["top_k", op.top_k], ["min_p", op.min_p], ["rep", op.repeat_penalty],
+    ["seed", op.seed], ["ctx", op.num_ctx], ["predict", op.num_predict], ["keep", op.keep_alive]];
+  return parts.filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => `${k} ${v}`).join(" · ");
 }
 const BCOLS = [["model", "Modell"], ["quality", "Qualität", 1], ["judge", "Judge", 1], ["tps", "Tok/s", 1], ["ttft", "TTFT", 1], ["prefill", "Prefill/s", 1],
   ["load", "Laden", 1], ["j1k", "J/1k", 1], ["vram", "VRAM", 1], ["gpu", "GPU %", 1], ["qwh", "Q/Wh", 1]];
@@ -1431,13 +1719,17 @@ function renderResult() {
   const prev = D.previous ? `Vergleich mit ${esc(whenLong(D.previous.started_at))}` : "keine frühere Sitzung mit gleicher Suite";
   const meta = [["Gestartet", whenLong(s.started_at)], ["Status", BSTATUS[s.status] || s.status], ["Profil", `${suite.profile || "?"} · ${(suite.tasks || []).length} Aufgaben × ${opt.repeat || 1}`],
     ["Suite", String(suite.id || "").slice(0, 12)], ["Ollama", hw.ollama_version || "–"], ["Judge", (s.judge || {}).model || "–"]];
+  const custom = (S.bench.sessions.find(x => x.bench_id === s.bench_id) || {}).custom_settings;
   $("#bench-result").innerHTML = `<div class="grid">
-   <div class="panel"><div class="ph"><h2>Ergebnis</h2><span class="sub">${esc(String(s.bench_id).slice(0, 8))}</span><span class="right hint">${prev}</span></div>
+   <div class="panel"><div class="ph"><h2>Ergebnis</h2><span class="sub">${esc(String(s.bench_id).slice(0, 8))}</span>
+     <span class="right"><span class="hint">${prev}</span><button class="iconbtn" id="apply-session" title="Modelle, Aufgaben und Parameter in einen neuen Lauf übernehmen">Einstellungen übernehmen</button></span></div>
     <div class="kpis">${meta.map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v" style="font-size:14px">${esc(v)}</div></div>`).join("")}</div>
+    <div class="pb hint mono" style="border-bottom:1px solid var(--line)">Modellparameter: ${esc(settingsText(opt)) || "–"}${custom ? ` <span class="cap" style="color:var(--cyan)">angepasst</span>` : ""}</div>
     ${warn ? `<div class="pb">${warn}</div>` : ""}
     <div class="tbl-wrap"><table id="lead"><thead><tr>${head}</tr></thead><tbody>${sorted.map((m, i) => `<tr class="click${m.model === S.bench.model ? " sel" : ""}" data-m="${esc(m.model)}">${cells(m)}</tr>`).join("") || `<tr><td class="empty" colspan="${cols.length}">Keine Modellergebnisse.</td></tr>`}</tbody></table></div>
     <div class="pb hint">${esc(hw.cpu || "")}${hw.gpus && hw.gpus.length ? " · " + esc(hw.gpus.join(", ")) : ""}${isNum(hw.ram_gb) ? " · " + hw.ram_gb + " GB RAM" : ""} · Median je Aufgabe; Qualität = Mittel der Kategorien.</div>
    </div>${heat}<div id="task-panel"></div></div>`;
+  $("#apply-session").onclick = () => applySession(s, D.catalog);
   $$("#lead th.sort").forEach(th => th.onclick = () => { const k = th.dataset.k; S.bench.sort = {col: k, desc: S.bench.sort.col === k ? !S.bench.sort.desc : k !== "model" && k !== "ttft" && k !== "load" && k !== "j1k"}; renderResult(); });
   $$("#lead tr.click").forEach(tr => tr.onclick = () => { S.bench.model = tr.dataset.m === S.bench.model ? null : tr.dataset.m; renderResult(); });
   renderTasks();
@@ -1475,8 +1767,8 @@ function showTask(m, t) {
 
 const PHASE = {start: "Start", baseline: "Leerlauf-Messung", model: "Kaltstart", task: "Aufgaben", judge: "Judge-Bewertung", cancelling: "Abbruch angefordert …", done: "beendet"};
 function renderRun(b, st) {
-  const box = $("#bench-run");
-  box.classList.toggle("hidden", !b.running);
+  const side = $("#side-run");
+  side.classList.toggle("hidden", !b.running);
   if (!b.running) return;
   $("#bench-cancel").disabled = b.phase === "cancelling";
   $("#run-phase").textContent = PHASE[b.phase] || b.phase;
@@ -1484,11 +1776,15 @@ function renderRun(b, st) {
   const perModel = p.total || null, done = b.log.length;
   const totalAll = perModel ? perModel * nm : null;
   const frac = totalAll ? Math.min(1, done / totalAll) : 0;
+  side.innerHTML = `<div class="l1"><span><span class="dot live"></span>läuft</span><span class="st c-cyan">${totalAll ? `${done}/${totalAll}` : PHASE[b.phase] || ""}</span></div>
+    <div class="l2">${esc(p.model || "Vorbereitung …")}</div>`;
+  side.onclick = () => setView("run");
   $("#run-bar").style.width = (frac * 100).toFixed(1) + "%";
   const remain = isNum(b.estimate_s) && isNum(b.elapsed_s) ? Math.max(0, b.estimate_s - b.elapsed_s) : null;
   const mi = Math.min(nm, (b.models_done || 0) + (b.phase === "judge" ? 0 : 1));
   $("#run-head").innerHTML = [["Modell", `${esc(p.model || "–")} <span class="c-dim">${mi}/${nm}</span>`], ["Aufgabe", `${esc(p.task_id || "–")}${p.number ? ` <span class="c-dim">${p.number}/${p.total}</span>` : ""}`],
-    ["Verstrichen", dur(b.elapsed_s)], ["Rest ca.", remain !== null ? dur(remain) : "–"], ["Fortschritt", totalAll ? `${done}/${totalAll}` : "–"]]
+    ["Verstrichen", dur(b.elapsed_s)], ["Rest ca.", remain !== null ? dur(remain) : "–"], ["Fortschritt", totalAll ? `${done}/${totalAll}` : "–"],
+    ["Parameter", `<span class="hint">${esc(settingsText(cfg.settings || {}))}</span>`]]
     .map(([k, v]) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
   $("#run-log").innerHTML = b.log.slice().reverse().map(e => `<div><span class="c-${scoreCls(e.score)}">${sym(e.score)}</span><span class="mono" style="overflow:hidden;text-overflow:ellipsis">${esc(e.model)}</span>
     <span>${esc(e.task_id)}</span><span class="c-${scoreCls(e.score)}">${isNum(e.score) ? (e.score * 100).toFixed(0) : "–"}</span><span class="c-${rateCls(e.decode_tps)}">${fx(e.decode_tps, 1)} t/s</span><span title="${esc(e.check)}">${esc(e.check)}</span></div>`).join("")
@@ -1507,12 +1803,13 @@ async function pollBench() {
   const was = S.bench.lastRunning;
   S.bench.state = b; S.bench.lastRunning = b.running;
   renderRun(b, S.status);
-  if (b.running && !was) $("#bench-result").innerHTML = "";
+  if (b.running && !was && S.bench.view !== "run") setView("run");
+  if (!b.running && S.bench.view === "run" && !was) { if (S.bench.sessions.length) showSession(S.bench.sessions[0].bench_id); else setView("new"); }
   if (was && !b.running) {
     if (b.error) $("#bench-error").textContent = b.error;
     await loadSessions(); if (b.bench_id) showSession(b.bench_id);
   }
-  if (S.bench.options) renderBenchForm();
+  updateBenchSummary();
 }
 
 /* ---------------- Schleifen ---------------- */
@@ -1520,7 +1817,7 @@ async function tick() {
   try { S.status = await api("/api/status"); } catch (e) { $("#st-ollama").innerHTML = `<span class="dot err"></span>llmtop-Server nicht erreichbar`; return; }
   const st = S.status;
   renderHeader(st);
-  if (S.tab === "monitor") { renderSystem(st); renderCharts(st); renderModels(st); renderLive(st); }
+  if (S.tab === "monitor") { renderSystem(st); renderCurrentRun(st); renderModels(st); renderCharts(st); }
   if (S.tab === "bench" || st.bench_running || S.bench.lastRunning) pollBench();
 }
 setInterval(tick, 1000);

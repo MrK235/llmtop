@@ -2294,6 +2294,84 @@ def test_web_history_groups_like_tui():
         assert len(web['call']('/api/history')[1]['runs']) == 5
 
 
+def test_bench_run_settings_defaults_keep_suite_id():
+    tasks = llmtop_bench.select_tasks('quick')
+    assert llmtop_bench.suite_id(tasks) == llmtop_bench.suite_id(tasks, *llmtop_bench.run_settings({}))
+    assert llmtop_bench.suite_id(tasks) == llmtop_bench.suite_id(
+        tasks, *llmtop_bench.run_settings({'temperature': 0, 'keep_alive': '10m', 'num_predict': ''}))
+    assert llmtop_bench.suite_id(tasks) != llmtop_bench.suite_id(tasks, *llmtop_bench.run_settings({'top_k': 40}))
+    assert llmtop_bench.suite_id(tasks) != llmtop_bench.suite_id(tasks, *llmtop_bench.run_settings({'num_predict': 256}))
+    options, keep, predict = llmtop_bench.run_settings({'seed': None, 'top_k': '40', 'keep_alive': '1h'})
+    assert 'seed' not in options and options['top_k'] == 40 and keep == '1h' and predict is None
+    for bad in ({'temperature': 3}, {'top_k': 1.5}, {'num_ctx': 'x'}, {'keep_alive': '10 min'},
+                {'num_predict': 0}, {'mirostat': 1}):
+        try:
+            llmtop_bench.run_settings(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f'{bad} muss abgelehnt werden')
+    payload = llmtop_bench.build_payload('m', tasks[0], *llmtop_bench.run_settings({'temperature': 0.7, 'num_predict': 64}))
+    assert payload['options']['temperature'] == 0.7 and payload['options']['num_predict'] == 64
+    assert llmtop_bench.build_payload('m', tasks[0]) == llmtop_bench.build_payload('m', tasks[0], *llmtop_bench.run_settings({}))
+
+
+def test_web_bench_settings_reach_ollama_and_session():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        call = web['call']
+        options = call('/api/bench/options')[1]
+        assert options['models'][0]['context_length'] == 32768 and 'tools' in options['models'][0]['capabilities']
+        assert options['defaults']['options'] == llmtop_bench.OPTIONS and options['limits']['temperature'][1] == 2.0
+        assert call('/api/bench/start', {'models': ['gut:1b'], 'settings': {'temperature': 9}})[0] == 400
+        status, body = call('/api/bench/start', {'models': ['gut:1b'], 'categories': ['rechnen'],
+                                                 'settings': {'temperature': 0.5, 'top_k': 20, 'seed': None,
+                                                              'num_predict': 300, 'keep_alive': '2m'}})
+        assert status == 202 and body['config']['settings']['top_k'] == 20
+        deadline = time.time() + 30
+        while time.time() < deadline and call('/api/bench/state')[1]['running']:
+            time.sleep(0.1)
+        chats = [b for path, b in mock.requests if path == '/api/chat']
+        task_chats = [b for b in chats if b['options']['num_predict'] != 16]
+        cold = [b for b in chats if b['options']['num_predict'] == 16]
+        assert cold and task_chats and all(b['keep_alive'] == '2m' for b in chats)
+        assert all(b['options']['temperature'] == 0.5 and b['options']['top_k'] == 20
+                   and 'seed' not in b['options'] and b['options']['num_predict'] == 300 for b in task_chats)
+        summary = call('/api/bench/sessions')[1]['sessions'][0]
+        assert summary['custom_settings'] is True
+        stored = llmtop_bench.load_sessions()[-1]
+        assert stored['options']['keep_alive'] == '2m' and stored['options']['num_predict'] == 300
+        assert stored['suite']['id'] != llmtop_bench.suite_id(llmtop_bench.select_tasks('quick', ['rechnen']))
+
+
+def test_web_run_tracker_series():
+    tracker = llmtop_web.RunTracker()
+    started = datetime.now(timezone.utc).timestamp() - 10
+    run = {'source': 'open-webui', 'run_id': 'x', 'status': 'running',
+           'started_at': datetime.fromtimestamp(started, timezone.utc).isoformat().replace('+00:00', 'Z')}
+    sensors = {'cpu': {'pct': 10.0, 'power_w': 20.0}, 'gpus': [{'util': 80, 'vram_pct': 50.0, 'power_watt': 100.0}]}
+    for step, tokens in enumerate((None, 10, 40, 70)):
+        tracker.update([dict(run, output_tokens=tokens)], sensors, started + 10 + step)
+    points = tracker.export()['open-webui|x']['points']
+    assert [p['out'] for p in points] == [None, 10, 40, 70]
+    assert points[-1]['rate'] == 30.0 and points[-1]['gpu'] == 80 and points[-1]['gpu_w'] == 100.0
+    assert abs(points[-1]['t'] - 13.0) < 0.5 and points[-1]['wh'] > 0
+    tracker.update([dict(run, status='completed', output_tokens=90)], sensors, started + 20)
+    assert len(tracker.export()['open-webui|x']['points']) == 4  # nach Abschluss eingefroren
+    tracker.update([], sensors, started + 21)
+    assert tracker.export() == {}
+
+
+def test_web_page_functions_are_defined():
+    import re
+    page = llmtop_web.PAGE
+    defined = set(re.findall(r'(?:async\s+)?function\s+(\w+)\s*\(', page))
+    called = set(re.findall(r'\b((?:render|load|show|update|apply|poll|set(?:Tab|View))\w*)\(', page))
+    missing = sorted(called - defined)
+    assert not missing, missing
+    # Monitor zeigt nur aktuelle Daten: kein History-Block mehr
+    monitor = page[page.index('id="tab-monitor"'):page.index('id="tab-runs"')]
+    assert 'Letzte Runs' not in monitor and 'id="cr-body"' in monitor and 'id="charts"' in monitor
+
+
 def test_web_cli_options_require_web():
     for argv in (['--web-port', '1'], ['--web-bind', '0.0.0.0']):
         try:

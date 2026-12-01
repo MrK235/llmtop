@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.6** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.7** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.6_all.deb
+sudo apt install ./llmtop_2.5.7_all.deb
 llmtop --version
 ```
 
@@ -361,9 +361,9 @@ Grün/Gelb/Rot für Temperatur und Status) in einem hellen und dunklen Modus.
 
 | Bereich | Inhalt |
 |---|---|
-| Monitor (`1`) | Panel **Status** mit den aktuellen Werten als Balken (CPU, CPU-Power, Temperatur, RAM, jede GPU mit Last, VRAM, Temperatur und Power); getrenntes Panel **Verlauf** mit Liniendiagrammen der letzten zwei Minuten (CPU-Last, RAM, GPU-Last, VRAM, CPU-/GPU-Power, CPU-/GPU-Temperatur; nur vorhandene Quellen, feste Skalen 0–100 % bzw. 0–100 °C, Power bis zur Grenze); geladene Ollama-Modelle mit VRAM-/RAM-Aufteilung und Entladezeit; aktuelle und letzte Runs |
+| Monitor (`1`) | nur aktuelle Daten, keine vergangenen Runs: Panel **Status** mit den aktuellen Werten als Balken (CPU, CPU-Power, Temperatur, RAM, jede GPU mit Last, VRAM, Temperatur und Power); Panel **Aktueller Run** mit Kennzahlen (Laufzeit, TTFT, Prompt, Ausgabe, Tok/s, Kontext, Energie) und Liniendiagrammen über die Laufzeit des Runs (Ausgabe-Tokens, Tok/s, GPU-Last, Leistung GPU+CPU), bei mehreren aktiven Runs umschaltbar; geladene Ollama-Modelle mit VRAM-/RAM-Aufteilung und Entladezeit; Panel **Verlauf** über die volle Breite mit Liniendiagrammen der letzten zwei Minuten (CPU-Last, RAM, GPU-Last, VRAM, CPU-/GPU-Power, CPU-/GPU-Temperatur; nur vorhandene Quellen, feste Skalen) |
 | Runs (`2`) | sortier- und filterbare Run-History (bis 500 Runs) mit Kennzahlen zu Tokens, Kontext, Tok/s, Prefill, TTFT, Dauer und Energie, gruppiert wie in der TUI; Klick auf einen Run öffnet alle Details |
-| Benchmark (`3`, `b`) | Modell-, Profil-, Kategorie-, Wiederholungs-, Pausen- und Judge-Auswahl mit Laufzeitschätzung; Live-Fortschritt mit Aufgabenprotokoll und Sensoren, Abbrechen; gespeicherte Sitzungen mit sortierbarer Rangliste, Vergleich zur vorherigen Sitzung gleicher Suite, Kategorie-Matrix und Aufgabendetails samt gespeicherter Antwort |
+| Benchmark (`3`, `b`) | kompakte Sitzungsleiste links (mit „+ Neuer Lauf“ und laufendem Benchmark), Hauptbereich mit drei Ansichten: **Neuer Lauf** (Modelltabelle mit Parametergröße, Quantisierung, Größe, maximalem Kontext, Fähigkeiten und VRAM-Hinweis; Aufgaben, Ablauf und einstellbare Modellparameter; Laufzeitschätzung), **Laufender Benchmark** (Fortschritt, Aufgabenprotokoll, Sensoren, Abbrechen) und **Ergebnis** (sortierbare Rangliste, Vergleich zur vorherigen Sitzung gleicher Suite, verwendete Modellparameter, Kategorie-Matrix, Aufgabendetails samt gespeicherter Antwort; „Einstellungen übernehmen“ lädt Modelle, Aufgaben und Parameter in einen neuen Lauf) |
 
 Sensoren werden jede Sekunde, Ollama alle zwei Sekunden in eigenen Threads
 gelesen. Wie die TUI startet `--web` bei Bedarf den lokalen Collector, damit
@@ -371,7 +371,26 @@ Adapter-Runs live erscheinen. Ein Benchmark läuft über denselben Runner wie
 `--bench` und wird in `bench.jsonl` gespeichert; je Server läuft höchstens ein
 Benchmark gleichzeitig. Esc schließt das Detailfenster.
 
-Die Run-History (Bereich Runs und „Letzte Runs“ im Monitor) gruppiert mit
+Die Graphen zum aktuellen Run verwenden nur gemeldete und gemessene Werte:
+Laufzeit, GPU-Last und Leistung werden während des Runs jede Sekunde erfasst,
+die Energie daraus aufsummiert (mit `~` gekennzeichnet, bis der Run einen
+eigenen Messwert liefert). Ausgabe-Tokens und Tok/s erscheinen als Verlauf, wenn
+die Quelle sie live meldet (Adapter von Open WebUI, Pi und Hermes); direkte
+Runs (`--chat`, `--generate`, Benchmark) melden Tokens erst am Ende.
+
+Modellparameter im Benchmark (Weboberfläche): `temperature` (0–2), `top_p`
+(0–1), `top_k` (1–1000), `min_p` (0–1), `repeat_penalty` (0,5–2), `seed`,
+`num_ctx` (256–1048576), `num_predict` (überschreibt das Ausgabelimit aller
+Aufgaben; leer = Wert je Aufgabe) und `keep_alive` (z. B. `10m`, `1h`, `0`,
+`-1`). Standard sind die festen Werte des Katalogs (`temperature 0`, `top_p 1`,
+`seed 42`, `num_ctx 8192`, `keep_alive 10m`); ein geleertes Feld überlässt den
+Wert dem Modell. Alle Modelle eines Laufs erhalten dieselben Parameter.
+Abweichende Werte ergeben eine eigene Suite-ID, sodass nur Sitzungen mit
+gleichen Einstellungen verglichen werden; die Standardwerte behalten die
+bisherige Suite-ID. Die Sitzung speichert die verwendeten Parameter; die
+Sitzungsliste markiert angepasste Läufe mit „Param.“.
+
+Die Run-History im Bereich Runs gruppiert mit
 derselben Logik wie die TUI: Open WebUI nach Chat-ID, Pi nach Session, Hermes
 nach Lineage beziehungsweise Session, Benchmark-Runs nach Sitzung; Runs ohne
 solche Kennung bleiben einzeln. Die Gruppenzeile (`▸`, `Modell ×N`) zeigt die
