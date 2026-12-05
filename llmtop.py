@@ -10,7 +10,7 @@ import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.5.8"  # Single Source of Truth; History in version.md
+VERSION = "2.5.10"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -232,6 +232,13 @@ def main(argv=None):
     ap.add_argument("--bench-repeat", type=int, metavar="N", help="Wiederholungen je Aufgabe (1-10); Standard 1")
     ap.add_argument("--bench-no-exec", action="store_true", help="Code-Aufgaben nicht ausführen, nur Syntax prüfen")
     ap.add_argument("--bench-cooldown", type=float, metavar="S", help="Pause in Sekunden zwischen Modellen")
+    ap.add_argument("--bench-think", choices=("an", "aus", "auto"), metavar="{an,aus,auto}",
+                    help="Denkmodus der Modelle: an, aus oder auto = Modellstandard (Default)")
+    ap.add_argument("--bench-num-predict", type=int, metavar="N",
+                    help="Ausgabelimit in Tokens für alle Aufgaben (1-131072); Standard je Aufgabe")
+    ap.add_argument("--bench-preset", metavar="NAME",
+                    help="Vorbelegung für --bench: standard, ohne-denken, mit-denken, belastbar, "
+                         "streuung, schnelltest; ausdrückliche --bench-*-Optionen haben Vorrang")
     ap.add_argument("--web-bind", metavar="ADRESSE", help="Bind-Adresse der Weboberfläche (Default 127.0.0.1)")
     ap.add_argument("--web-port", type=int, metavar="PORT", help="Port der Weboberfläche (Default 11436)")
     ap.add_argument("--collector-bind", help="Collector-Bind-Adresse (Default 127.0.0.1)")
@@ -255,12 +262,21 @@ def main(argv=None):
     if args.web_port is not None and not 0 <= args.web_port <= 65535:
         ap.error("--web-port muss zwischen 0 und 65535 liegen")
     bench_options = (args.bench_models, args.bench_categories, args.bench_profile, args.bench_repeat,
-                     args.bench_no_exec or None, args.bench_cooldown)
+                     args.bench_no_exec or None, args.bench_cooldown, args.bench_think,
+                     args.bench_num_predict, args.bench_preset)
     if args.bench_judge is not None and not (args.bench or args.bench_rejudge):
         ap.error("--bench-judge ist nur mit --bench oder --bench-rejudge möglich")
     if any(option is not None for option in bench_options) and not args.bench:
         ap.error("--bench-models, --bench-categories, --bench-profile, --bench-repeat, "
-                 "--bench-no-exec und --bench-cooldown sind nur mit --bench möglich")
+                 "--bench-no-exec, --bench-cooldown, --bench-think, --bench-num-predict "
+                 "und --bench-preset sind nur mit --bench möglich")
+    if args.bench_preset is not None:
+        import llmtop_bench
+        if args.bench_preset not in llmtop_bench.PRESETS:
+            ap.error(f"--bench-preset: unbekanntes Preset {args.bench_preset!r} "
+                     f"(verfügbar: {', '.join(llmtop_bench.PRESETS)})")
+    if args.bench_num_predict is not None and not 1 <= args.bench_num_predict <= 131072:
+        ap.error("--bench-num-predict muss zwischen 1 und 131072 liegen")
     if args.bench_repeat is not None and not 1 <= args.bench_repeat <= 10:
         ap.error("--bench-repeat muss zwischen 1 und 10 liegen")
     if not math.isfinite(args.interval):
@@ -378,23 +394,31 @@ def main(argv=None):
             return llmtop_bench.cli_rejudge(host, args.bench_rejudge, args.bench_judge)
         categories = ([c.strip() for c in args.bench_categories.split(",") if c.strip()]
                       if args.bench_categories else None)
+        bench_settings = {}
+        if args.bench_think is not None:
+            bench_settings["think"] = args.bench_think
+        if args.bench_num_predict is not None:
+            bench_settings["num_predict"] = args.bench_num_predict
+        plan = llmtop_bench.apply_preset(
+            args.bench_preset, args.bench_profile, args.bench_repeat, args.bench_cooldown,
+            categories, bench_settings)
         rapl_reader = None
         try:
             if args.energy_rapl_sudo:
                 from llmtop_sources import PrivilegedRaplReader
                 rapl_reader = PrivilegedRaplReader.start(os.path.abspath(__file__))
             if bench_interactive:
-                preset = {"models": args.bench_models, "categories": categories,
-                          "profile": args.bench_profile, "repeat": args.bench_repeat,
-                          "execute": not args.bench_no_exec, "cooldown": args.bench_cooldown,
-                          "judge": args.bench_judge}
+                preset = {"models": args.bench_models, "categories": plan["categories"],
+                          "profile": plan["profile"], "repeat": plan["repeat"],
+                          "execute": not args.bench_no_exec, "cooldown": plan["cooldown"],
+                          "judge": args.bench_judge, "settings": plan["settings"]}
                 return llmtop_bench.run_tui(host, preset, use_nvidia=not args.no_nvidia,
                                             rapl_reader=rapl_reader, version=VERSION)
             return llmtop_bench.cli_run(
-                host, args.bench_models, categories, args.bench_profile or "quick",
-                args.bench_repeat or 1, not args.bench_no_exec, args.bench_cooldown or 0.0,
+                host, args.bench_models, plan["categories"], plan["profile"],
+                plan["repeat"], not args.bench_no_exec, plan["cooldown"],
                 use_nvidia=not args.no_nvidia, rapl_reader=rapl_reader,
-                judge=args.bench_judge)
+                judge=args.bench_judge, settings=plan["settings"])
         except (OSError, PermissionError) as exc:
             sys.stderr.write(f"Benchmark fehlgeschlagen: {type(exc).__name__}: {exc}\n")
             return 1

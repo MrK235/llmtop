@@ -2303,10 +2303,10 @@ def test_bench_run_settings_defaults_keep_suite_id():
         tasks, *llmtop_bench.run_settings({'temperature': 0, 'keep_alive': '10m', 'num_predict': ''}))
     assert llmtop_bench.suite_id(tasks) != llmtop_bench.suite_id(tasks, *llmtop_bench.run_settings({'top_k': 40}))
     assert llmtop_bench.suite_id(tasks) != llmtop_bench.suite_id(tasks, *llmtop_bench.run_settings({'num_predict': 256}))
-    options, keep, predict = llmtop_bench.run_settings({'seed': None, 'top_k': '40', 'keep_alive': '1h'})
-    assert 'seed' not in options and options['top_k'] == 40 and keep == '1h' and predict is None
+    options, keep, predict, think = llmtop_bench.run_settings({'seed': None, 'top_k': '40', 'keep_alive': '1h'})
+    assert 'seed' not in options and options['top_k'] == 40 and keep == '1h' and predict is None and think is None
     for bad in ({'temperature': 3}, {'top_k': 1.5}, {'num_ctx': 'x'}, {'keep_alive': '10 min'},
-                {'num_predict': 0}, {'mirostat': 1}):
+                {'num_predict': 0}, {'mirostat': 1}, {'think': 'vielleicht'}):
         try:
             llmtop_bench.run_settings(bad)
         except ValueError:
@@ -2317,16 +2317,128 @@ def test_bench_run_settings_defaults_keep_suite_id():
     assert llmtop_bench.build_payload('m', tasks[0]) == llmtop_bench.build_payload('m', tasks[0], *llmtop_bench.run_settings({}))
 
 
+def test_bench_think_setting_is_normalized_and_sent():
+    tasks = llmtop_bench.select_tasks('quick')
+    for value, expected in ((True, True), ('an', True), ('on', True), (False, False), ('aus', False),
+                            ('off', False), (None, None), ('', None), ('auto', None)):
+        assert llmtop_bench.run_settings({'think': value})[3] is expected, value
+    # Standard (Modellstandard) lässt Suite-ID und Payload unverändert, an/aus nicht.
+    assert llmtop_bench.suite_id(tasks) == llmtop_bench.suite_id(tasks, *llmtop_bench.run_settings({'think': 'auto'}))
+    on = llmtop_bench.suite_id(tasks, *llmtop_bench.run_settings({'think': 'an'}))
+    off = llmtop_bench.suite_id(tasks, *llmtop_bench.run_settings({'think': 'aus'}))
+    assert len({llmtop_bench.suite_id(tasks), on, off}) == 3
+    assert 'think' not in llmtop_bench.build_payload('m', tasks[0])
+    assert llmtop_bench.build_payload('m', tasks[0], *llmtop_bench.run_settings({'think': 'aus'}))['think'] is False
+    assert llmtop_bench.build_payload('m', tasks[0], *llmtop_bench.run_settings({'think': 'an'}))['think'] is True
+
+
+def test_bench_presets_are_valid_and_overridable():
+    assert list(llmtop_bench.PRESETS) == ['standard', 'ohne-denken', 'mit-denken', 'belastbar',
+                                          'streuung', 'schnelltest']
+    tasks = llmtop_bench.select_tasks('quick')
+    for name, preset in llmtop_bench.PRESETS.items():
+        plan = llmtop_bench.apply_preset(name)
+        llmtop_bench.run_settings(plan['settings'])  # gültige Werte
+        assert 1 <= plan['repeat'] <= 10 and 0 <= plan['cooldown'] <= 3600, name
+        assert plan['profile'] in ('quick', 'full') and preset['label'] and preset['info'], name
+        for category in plan['categories'] or ():
+            assert category in llmtop_bench.CATEGORIES, name
+    # standard ändert weder Suite-ID noch Payload.
+    standard = llmtop_bench.apply_preset('standard')
+    assert llmtop_bench.suite_id(tasks) == llmtop_bench.suite_id(
+        tasks, *llmtop_bench.run_settings(standard['settings']))
+    assert llmtop_bench.apply_preset(None) == standard
+    # streuung entfernt den festen Seed (sonst wären Wiederholungen bei Temperatur > 0 identisch).
+    options = llmtop_bench.run_settings(llmtop_bench.apply_preset('streuung')['settings'])[0]
+    assert 'seed' not in options and options['temperature'] == 0.7
+    # Ausdrücklich übergebene Werte haben Vorrang vor dem Preset.
+    plan = llmtop_bench.apply_preset('mit-denken', profile='full', repeat=2, cooldown=0.0,
+                                     categories=['code'], settings={'num_predict': 1000, 'think': False})
+    assert plan == {'profile': 'full', 'repeat': 2, 'cooldown': 0.0, 'categories': ['code'],
+                    'settings': {'think': False, 'num_predict': 1000, 'num_ctx': 16384}}
+    for bad in ('gibtsnicht', ''):
+        try:
+            llmtop_bench.apply_preset(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f'{bad!r} muss abgelehnt werden')
+    # Jedes Preset steht in der CLI-Hilfe.
+    code, help_text, _err = _bench_cli(['--help'])
+    assert code == 0 and all(name in ''.join(help_text.split()) for name in llmtop_bench.PRESETS)  # Umbruch an Bindestrichen
+
+
+def test_bench_cli_preset_selects_settings_and_yields_to_options():
+    code, _out, err = _bench_cli(['--bench-preset', 'standard'])
+    assert code == 2 and '--bench' in err
+    code, _out, err = _bench_cli(['--bench', '--bench-preset', 'gibtsnicht'])
+    assert code == 2 and 'unbekanntes Preset' in err
+    original = llmtop_bench.BASELINE_SECONDS
+    llmtop_bench.BASELINE_SECONDS = 0
+    try:
+        with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock:
+            # schnelltest wählt Kategorien aus; ohne-denken setzt think, --bench-num-predict überschreibt.
+            code, _out, err = _bench_cli(['--bench', '--host', mock.url, '--no-nvidia',
+                                          '--bench-models', 'gut:1b', '--bench-preset', 'schnelltest',
+                                          '--bench-think', 'an', '--bench-num-predict', '777'])
+            assert code == 0, err
+            session = llmtop_bench.load_sessions()[0]
+            assert sorted({t['category'] for m in session['models'] for t in m['tasks']}) == \
+                ['json', 'rechnen', 'werkzeug']
+            assert session['options']['think'] is True and session['options']['num_predict'] == 777
+            assert 'Denken an, Ausgabelimit 777' in '\n'.join(llmtop_bench.format_results(session))
+            task_chats = [b for path, b in mock.requests
+                          if path == '/api/chat' and b['options']['num_predict'] != 16]
+            assert task_chats and all(b['think'] is True for b in task_chats)
+        with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock:
+            code, _out, err = _bench_cli(['--bench', '--host', mock.url, '--no-nvidia',
+                                          '--bench-models', 'gut:1b', '--bench-preset', 'ohne-denken',
+                                          '--bench-categories', 'rechnen'])
+            assert code == 0, err
+            task_chats = [b for path, b in mock.requests
+                          if path == '/api/chat' and b['options']['num_predict'] != 16]
+            assert task_chats and all(b['think'] is False for b in task_chats)
+    finally:
+        llmtop_bench.BASELINE_SECONDS = original
+
+
+def test_bench_cli_think_and_num_predict_reach_ollama():
+    for argv in (['--bench-think', 'an'], ['--bench-num-predict', '100'],
+                 ['--bench', '--bench-num-predict', '0'], ['--bench', '--bench-num-predict', '200000'],
+                 ['--bench', '--bench-think', 'vielleicht']):
+        code, _out, _err = _bench_cli(argv)
+        assert code == 2, argv
+    original = llmtop_bench.BASELINE_SECONDS
+    llmtop_bench.BASELINE_SECONDS = 0
+    try:
+        with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock:
+            code, _out, err = _bench_cli(['--bench', '--host', mock.url, '--no-nvidia',
+                                          '--bench-models', 'gut:1b', '--bench-categories', 'rechnen',
+                                          '--bench-think', 'aus', '--bench-num-predict', '4096'])
+            assert code == 0, err
+            chats = [b for path, b in mock.requests if path == '/api/chat']
+            task_chats = [b for b in chats if b['options']['num_predict'] != 16]
+            assert task_chats and all(b['think'] is False and b['options']['num_predict'] == 4096
+                                      for b in task_chats)
+            assert all('think' not in b for b in chats if b['options']['num_predict'] == 16)
+            session = llmtop_bench.load_sessions()[0]
+            assert session['options']['think'] is False and session['options']['num_predict'] == 4096
+    finally:
+        llmtop_bench.BASELINE_SECONDS = original
+
+
 def test_web_bench_settings_reach_ollama_and_session():
     with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
         call = web['call']
         options = call('/api/bench/options')[1]
         assert options['models'][0]['context_length'] == 32768 and 'tools' in options['models'][0]['capabilities']
         assert options['defaults']['options'] == llmtop_bench.OPTIONS and options['limits']['temperature'][1] == 2.0
+        assert list(options['presets']) == list(llmtop_bench.PRESETS)
+        assert options['presets']['ohne-denken']['settings'] == {'think': False}
         assert call('/api/bench/start', {'models': ['gut:1b'], 'settings': {'temperature': 9}})[0] == 400
         status, body = call('/api/bench/start', {'models': ['gut:1b'], 'categories': ['rechnen'],
                                                  'settings': {'temperature': 0.5, 'top_k': 20, 'seed': None,
-                                                              'num_predict': 300, 'keep_alive': '2m'}})
+                                                              'num_predict': 300, 'keep_alive': '2m',
+                                                              'think': 'aus'}})
         assert status == 202 and body['config']['settings']['top_k'] == 20
         deadline = time.time() + 30
         while time.time() < deadline and call('/api/bench/state')[1]['running']:
@@ -2336,11 +2448,12 @@ def test_web_bench_settings_reach_ollama_and_session():
         cold = [b for b in chats if b['options']['num_predict'] == 16]
         assert cold and task_chats and all(b['keep_alive'] == '2m' for b in chats)
         assert all(b['options']['temperature'] == 0.5 and b['options']['top_k'] == 20
-                   and 'seed' not in b['options'] and b['options']['num_predict'] == 300 for b in task_chats)
+                   and 'seed' not in b['options'] and b['options']['num_predict'] == 300
+                   and b['think'] is False for b in task_chats)
         summary = call('/api/bench/sessions')[1]['sessions'][0]
         assert summary['custom_settings'] is True
         assert summary['changed_settings'] == {'temperature': 0.5, 'top_k': 20, 'seed': None,
-                                               'num_predict': 300, 'keep_alive': '2m'}
+                                               'num_predict': 300, 'keep_alive': '2m', 'think': False}
         assert summary['results'][0]['model'] == 'gut:1b' and summary['results'][0]['quality'] == 100.0
         assert summary['results'][0]['tps'] == 100.0 and summary['duration_s'] is not None
         stored = llmtop_bench.load_sessions()[-1]
@@ -2398,12 +2511,18 @@ def run_all():
     tests = [(name, fn) for name, fn in sorted(globals().items())
              if name.startswith('test_') and callable(fn)]
     for name, fn in tests:
+        # Umgebung pro Test sichern: load_dotenv liest sonst die echte .env des
+        # Projektstamms in os.environ und verfälscht spätere Tests.
+        saved_env = dict(os.environ)
         try:
             fn()
         except Exception:
             failed += 1
             print(f'FAIL {name}')
             traceback.print_exc()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
     print(f'{len(tests) - failed}/{len(tests)} Tests bestanden')
     return 1 if failed else 0
 

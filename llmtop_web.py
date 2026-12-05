@@ -314,7 +314,7 @@ def _duration(start, end):
 
 
 def _settings_view(stored):
-    keys = list(llmtop_bench.PARAM_LIMITS) + ["num_predict", "keep_alive"]
+    keys = list(llmtop_bench.PARAM_LIMITS) + ["num_predict", "keep_alive", "think"]
     return {k: stored.get(k) for k in keys if stored.get(k) not in (None, "")}
 
 
@@ -323,7 +323,7 @@ def _changed_settings(stored):
     if "keep_alive" not in stored:
         return {}
     defaults = dict(llmtop_bench.OPTIONS, keep_alive=llmtop_bench.KEEP_ALIVE, num_predict=None)
-    keys = list(llmtop_bench.PARAM_LIMITS) + ["num_predict", "keep_alive"]
+    keys = list(llmtop_bench.PARAM_LIMITS) + ["num_predict", "keep_alive", "think"]
     return {k: stored.get(k) for k in keys if stored.get(k) != defaults.get(k)}
 
 
@@ -343,7 +343,7 @@ def _model_results(models):
 def _custom_settings(stored):
     """True, wenn eine Sitzung mit abweichenden Modellparametern lief."""
     defaults = dict(llmtop_bench.OPTIONS, keep_alive=llmtop_bench.KEEP_ALIVE, num_predict=None)
-    keys = set(llmtop_bench.PARAM_LIMITS) | {"keep_alive", "num_predict"}
+    keys = set(llmtop_bench.PARAM_LIMITS) | {"keep_alive", "num_predict", "think"}
     if "keep_alive" not in stored:
         return False  # Sitzungen vor 2.5.7 liefen immer mit den Standardwerten
     return any(stored.get(k) != defaults.get(k) for k in keys)
@@ -414,6 +414,7 @@ class WebBench:
                 "limits": {k: [low, high, kind.__name__]
                            for k, (kind, low, high) in llmtop_bench.PARAM_LIMITS.items()},
                 "num_predict_limits": list(llmtop_bench.NUM_PREDICT_LIMITS),
+                "presets": llmtop_bench.PRESETS,
                 "task_num_predict": sorted({t["num_predict"] for t in llmtop_bench.SUITE})}
 
     def validate(self, config):
@@ -449,7 +450,7 @@ class WebBench:
         settings = config.get("settings") or {}
         if not isinstance(settings, dict):
             raise ValueError("Modellparameter müssen ein Objekt sein")
-        options, keep_alive, num_predict = llmtop_bench.run_settings(settings)
+        options, keep_alive, num_predict, think = llmtop_bench.run_settings(settings)
         judge = config.get("judge") or None
         if judge is not None and judge not in installed:
             raise ValueError(f"Judge-Modell {judge} ist nicht installiert")
@@ -457,7 +458,8 @@ class WebBench:
                       "categories": categories or list(llmtop_bench.CATEGORIES),
                       "repeat": repeat, "cooldown": cooldown,
                       "execute": bool(config.get("execute", True)), "judge": judge,
-                      "settings": dict(options, keep_alive=keep_alive, num_predict=num_predict)}
+                      "settings": dict(options, keep_alive=keep_alive, num_predict=num_predict,
+                                       think=think)}
         return models, tasks, normalized
 
     def start(self, config):
@@ -1136,6 +1138,8 @@ footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);f
      </section>
      <section>
       <h3>Ablauf</h3>
+      <div class="field"><span>Preset</span><select id="bench-preset" title="Belegt Profil, Aufgaben, Ablauf und Modellparameter vor"></select></div>
+      <div class="hint" id="preset-info"></div>
       <div class="field"><span>Wiederholungen</span><input type="number" id="bench-repeat" min="1" max="10" value="1"></div>
       <div class="field"><span>Pause (s)</span><input type="number" id="bench-cooldown" min="0" max="3600" value="0"></div>
       <div class="field"><span>Judge</span><select id="bench-judge"><option value="">ohne</option></select></div>
@@ -1589,10 +1593,11 @@ async function loadHistory() {
 // Drei Ansichten im Hauptbereich: Neuer Lauf, laufender Benchmark, Ergebnis.
 const PARAMS = [["temperature", "temperature", "0.05"], ["top_p", "top_p", "0.05"], ["top_k", "top_k", "1"], ["min_p", "min_p", "0.01"],
   ["repeat_penalty", "repeat_penalty", "0.05"], ["seed", "seed", "1"], ["num_ctx", "num_ctx", "256"],
-  ["num_predict", "num_predict", "1"], ["keep_alive", "keep_alive", null]];
+  ["num_predict", "num_predict", "1"], ["keep_alive", "keep_alive", null], ["think", "think", null]];
 const PARAM_HELP = {temperature: "Zufälligkeit der Ausgabe", top_p: "Nucleus-Sampling", top_k: "Kandidaten je Schritt", min_p: "Mindestwahrscheinlichkeit",
   repeat_penalty: "Strafe für Wiederholungen", seed: "Startwert für reproduzierbare Ausgaben", num_ctx: "Kontextfenster in Token",
-  num_predict: "Ausgabe-Limit für alle Aufgaben; leer = Wert je Aufgabe", keep_alive: "Verweildauer im Speicher, z. B. 10m, 1h, 0, -1"};
+  num_predict: "Ausgabe-Limit für alle Aufgaben; leer = Wert je Aufgabe", keep_alive: "Verweildauer im Speicher, z. B. 10m, 1h, 0, -1",
+  think: "Denkmodus: auto = Modellstandard, aus unterdrückt den Denkblock (spart Ausgabe-Limit), an erzwingt ihn; bei Denkmodellen zusammen mit einem höheren num_predict nutzen"};
 function setView(v) {
   S.bench.view = v;
   ["new", "run", "result"].forEach(x => $("#view-" + x).classList.toggle("hidden", x !== v));
@@ -1617,18 +1622,24 @@ function renderParams() {
   const o = S.bench.options, lim = o.limits, d = paramDefaults();
   if (!S.bench.params) S.bench.params = paramDefaults();
   $("#bench-params").innerHTML = PARAMS.map(([k, l, step]) => {
+    if (k === "think") {
+      const v = String(S.bench.params.think ?? "");
+      const opts = [["", "auto (Modellstandard)"], ["an", "an"], ["aus", "aus"]]
+        .map(([val, t]) => `<option value="${val}"${v === val ? " selected" : ""}>${t}</option>`).join("");
+      return `<label class="field" data-k="think" title="${esc(PARAM_HELP.think)}"><span class="mono" style="font-size:12px">think</span><select data-k="think">${opts}</select></label>`;
+    }
     const L = k === "num_predict" ? o.num_predict_limits : lim[k];
     const ph = k === "num_predict" ? "je Aufgabe" : k === "keep_alive" ? d.keep_alive : "Modellstandard";
     const attrs = k === "keep_alive" ? `type="text" placeholder="${esc(ph)}" spellcheck="false"` : `type="number" step="${step}" min="${L[0]}" max="${L[1]}" placeholder="${esc(ph)}"`;
     const help = PARAM_HELP[k] + (L ? ` · ${L[0]}–${L[1]}` : "") + (k === "num_predict" ? ` · Katalog: ${o.task_num_predict.join("/")}` : "");
     return `<label class="field" data-k="${k}" title="${esc(help)}"><span class="mono" style="font-size:12px">${esc(l)}</span><input ${attrs} data-k="${k}" value="${esc(S.bench.params[k] ?? "")}"></label>`;
   }).join("");
-  $$("#bench-params input").forEach(i => i.oninput = () => { S.bench.params[i.dataset.k] = i.value; updateParamState(); });
+  $$("#bench-params input, #bench-params select").forEach(i => i.oninput = () => { S.bench.params[i.dataset.k] = i.value; updateParamState(); });
   updateParamState();
 }
 function paramPayload() {
   const out = {};
-  PARAMS.forEach(([k]) => { const v = String(S.bench.params[k] ?? "").trim(); out[k] = v === "" ? null : (k === "keep_alive" ? v : Number(v)); });
+  PARAMS.forEach(([k]) => { const v = String(S.bench.params[k] ?? "").trim(); out[k] = v === "" ? null : (k === "keep_alive" || k === "think" ? v : Number(v)); });
   return out;
 }
 function changedParams() { const d = paramDefaults(); return PARAMS.map(([k]) => k).filter(k => String(S.bench.params[k] ?? "").trim() !== String(d[k] ?? "")); }
@@ -1668,9 +1679,27 @@ function renderModelTable() {
     renderBenchForm();
   });
 }
+function applyPreset(name) {
+  const o = S.bench.options, p = ((o || {}).presets || {})[name]; if (!p) return;
+  S.bench.profile = p.profile;
+  S.bench.cats = p.categories && p.categories.length ? [...p.categories] : null;
+  $("#bench-repeat").value = p.repeat; $("#bench-cooldown").value = p.cooldown;
+  const params = paramDefaults();
+  Object.entries(p.settings || {}).forEach(([k, v]) => { params[k] = v === null ? "" : v === true ? "an" : v === false ? "aus" : String(v); });
+  S.bench.params = params;
+  renderParams(); renderBenchForm();
+  $("#preset-info").textContent = `${p.label}: ${p.info}`;
+  if (changedParams().length) $("#adv").open = true;
+}
+function renderPresetSelect() {
+  const sel = $("#bench-preset"), presets = (S.bench.options || {}).presets || {};
+  sel.innerHTML = `<option value="">Preset laden …</option>` + Object.entries(presets).map(([k, p]) => `<option value="${esc(k)}">${esc(p.label)}</option>`).join("");
+}
+$("#bench-preset").onchange = e => { const v = e.target.value; e.target.value = ""; if (v) applyPreset(v); };
 function renderBenchForm() {
   const o = S.bench.options; if (!o) return;
   renderModelTable();
+  if (!$("#bench-preset").options.length || $("#bench-preset").options.length - 1 !== Object.keys(o.presets || {}).length) renderPresetSelect();
   const per = o.profiles[S.bench.profile].per_category, cats = catList();
   $("#bench-cats").innerHTML = Object.entries(o.categories).map(([k, l]) => `<label class="chk"><input type="checkbox" data-k="${k}" ${cats.includes(k) ? "checked" : ""}>${esc(l)}<span class="cnt">${per[k] || 0}</span></label>`).join("");
   $$("#bench-cats input").forEach(inp => inp.onchange = () => { S.bench.cats = $$("#bench-cats input").filter(x => x.checked).map(x => x.dataset.k); renderBenchForm(); });
@@ -1779,6 +1808,7 @@ async function applySession(s, catalog) {
   PARAMS.forEach(([k]) => {
     if (k === "keep_alive") S.bench.params[k] = op.keep_alive || d.keep_alive;
     else if (k === "num_predict") S.bench.params[k] = op.num_predict ?? "";
+    else if (k === "think") S.bench.params[k] = op.think === true ? "an" : op.think === false ? "aus" : "";
     else S.bench.params[k] = modern ? (op[k] ?? "") : (op[k] ?? d[k]);
   });
   renderParams(); renderBenchForm();
@@ -1787,7 +1817,8 @@ async function applySession(s, catalog) {
 }
 function settingsText(op) {
   const parts = [["temp", op.temperature], ["top_p", op.top_p], ["top_k", op.top_k], ["min_p", op.min_p], ["rep", op.repeat_penalty],
-    ["seed", op.seed], ["ctx", op.num_ctx], ["predict", op.num_predict], ["keep", op.keep_alive]];
+    ["seed", op.seed], ["ctx", op.num_ctx], ["predict", op.num_predict], ["keep", op.keep_alive],
+    ["think", op.think === true ? "an" : op.think === false ? "aus" : null]];
   return parts.filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => `${k} ${v}`).join(" · ");
 }
 const BCOLS = [["model", "Modell"], ["quality", "Qualität", 1], ["judge", "Judge", 1], ["tps", "Tok/s", 1], ["ttft", "TTFT", 1], ["prefill", "Prefill/s", 1],

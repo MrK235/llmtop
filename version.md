@@ -17,6 +17,22 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.10 — 06.12.2026
+
+- Benchmark: **Presets** für typische Ziele – `standard`, `ohne-denken`, `mit-denken`, `belastbar`, `streuung`, `schnelltest`. Sie belegen Profil, Kategorien, Wiederholungen, Pause und Modellparameter vor (Konstante `PRESETS`, Funktion `apply_preset()` in `llmtop_bench.py`); es gibt keine neue Konfigurationsdatei und keine eigene Speicherung, Suite-ID und Sitzungsdaten ergeben sich wie bei manuell gewählten Werten.
+- Kommandozeile: `--bench-preset NAME` (nur mit `--bench`, auch für die interaktive Ansicht); ausdrücklich gesetzte `--bench-*`-Optionen haben Vorrang vor dem Preset, unbekannte Namen werden mit Exit 2 abgelehnt.
+- Weboberfläche: Auswahl „Preset laden …“ im Bereich *Ablauf*, die Profil, Aufgaben, Wiederholungen, Pause und Parameter setzt und eine Kurzbeschreibung zeigt; `/api/bench/options` liefert die Presets.
+- `streuung` entfernt den festen Seed, weil Wiederholungen bei Temperatur > 0 mit Seed 42 sonst identische Antworten ergäben.
+- Tests: Preset-Katalog (gültige Werte, `standard` = unveränderte Suite-ID, Vorrang ausdrücklicher Werte, Hilfetext) und CLI-Läufe gegen Mock-Ollama.
+
+### 2.5.9 — 06.12.2026
+
+- Benchmark: neue Einstellung **think** (`auto` = Modellstandard, `an`, `aus`). Sie wird als `think` im `/api/chat`-Request an Ollama übergeben und löst das Problem, dass Denkmodelle ihr Ausgabelimit beim Nachdenken aufbrauchen und wegen leerer Antworten 0 Punkte erhalten. Der Kaltstart-Request bleibt unverändert.
+- Kommandozeile: `--bench-think {an,aus,auto}` und `--bench-num-predict N` (1–131072); beide nur mit `--bench`, auch für die interaktive Benchmark-Ansicht (Anzeige in der Auswahlzeile).
+- Weboberfläche: Auswahlfeld `think` unter „Erweiterte Einstellungen“; die Sitzung speichert und zeigt den Wert, „Einstellungen übernehmen“ stellt ihn wieder her.
+- `run_settings()` liefert jetzt `(options, keep_alive, num_predict, think)`; `suite_id()` und `build_payload()` nehmen `think` als letztes Argument. Ohne `think` bleiben Suite-ID und Payload unverändert, gespeicherte Sitzungen bleiben vergleichbar; `think an`/`aus` ergibt eine eigene Suite-ID.
+- Tests: neue Fälle für `think` (Normalisierung, Suite-ID, Payload, CLI-Lauf gegen Mock-Ollama, Web-Lauf); die Testumgebung wird pro Test gesichert, damit `load_dotenv` die echte `.env` nicht in spätere Tests trägt.
+
 ### 2.5.8 — 01.12.2026
 
 - Weboberfläche, Benchmark „Neuer Lauf“: Die Modellparameter liegen eingeklappt unter **Erweiterte Einstellungen**. Die Kopfzeile zeigt auch geschlossen, welche Werte angepasst sind („2 angepasst · temperature 0.7 · seed Modell“); der Zustand bleibt im Browser gespeichert, „Einstellungen übernehmen“ öffnet den Bereich bei angepassten Parametern. Aufgaben und Ablauf teilen sich die frei gewordene Breite.

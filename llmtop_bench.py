@@ -313,19 +313,40 @@ PARAM_LIMITS = {
 }
 NUM_PREDICT_LIMITS = (1, 131072)
 _KEEP_ALIVE_RE = re.compile(r"^(-1|0|\d{1,5}(s|m|h))$")
+_THINK_ON = frozenset(("1", "true", "on", "an", "ein", "ja", "yes"))
+_THINK_OFF = frozenset(("0", "false", "off", "aus", "nein", "no"))
+_THINK_DEFAULT = frozenset(("", "none", "auto", "default", "standard", "modell"))
+
+
+def parse_think(value):
+    """Denkmodus: True (an), False (aus) oder None (Modellstandard); sonst ValueError."""
+    if value is None or isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in _THINK_DEFAULT:
+        return None
+    if text in _THINK_ON:
+        return True
+    if text in _THINK_OFF:
+        return False
+    raise ValueError("think muss an, aus oder auto (Modellstandard) sein")
 
 
 def run_settings(overrides=None):
-    """Normiert Modellparameter; liefert (options, keep_alive, num_predict) oder ValueError.
+    """Normiert Modellparameter; liefert (options, keep_alive, num_predict, think) oder ValueError.
 
-    `overrides` enthält Optionsfelder (siehe PARAM_LIMITS), `keep_alive` und optional
-    `num_predict` (überschreibt das Ausgabelimit aller Aufgaben). `None` beziehungsweise
+    `overrides` enthält Optionsfelder (siehe PARAM_LIMITS), `keep_alive`, optional
+    `num_predict` (überschreibt das Ausgabelimit aller Aufgaben) und `think` (True/False
+    schaltet das Denken ein oder aus, None lässt den Modellstandard). `None` beziehungsweise
     ein leerer Wert entfernt einen Standardparameter, damit das Modell seinen eigenen
     Wert verwendet.
     """
     options = dict(OPTIONS)
-    keep_alive, num_predict = KEEP_ALIVE, None
+    keep_alive, num_predict, think = KEEP_ALIVE, None, None
     for key, value in (overrides or {}).items():
+        if key == "think":
+            think = parse_think(value)
+            continue
         if key == "keep_alive":
             text = str(value).strip() if value not in (None, "") else KEEP_ALIVE
             if not _KEEP_ALIVE_RE.match(text):
@@ -360,16 +381,76 @@ def run_settings(overrides=None):
         if isinstance(number, float) and number.is_integer():
             number = int(number)  # 0.0 == 0: gleiche Werte ergeben dieselbe Suite-ID
         options[key] = number
-    return options, keep_alive, num_predict
+    return options, keep_alive, num_predict, think
 
 
-def suite_id(tasks, options=None, keep_alive=None, num_predict=None):
+# Vorbelegungen für typische Ziele. Ein Preset setzt nur Werte vor; Suite-ID und
+# Speicherung ergeben sich wie bei manuell gewählten Einstellungen aus `run_settings`.
+# `settings` verwendet dieselben Schlüssel wie run_settings (None entfernt einen Wert).
+PRESETS = {
+    "standard": {
+        "label": "Standard",
+        "info": "Katalogwerte, quick, 1 Wiederholung; vergleichbar mit allen bisherigen Sitzungen.",
+        "profile": "quick", "repeat": 1, "cooldown": 0.0, "categories": None, "settings": {}},
+    "ohne-denken": {
+        "label": "Ohne Denken",
+        "info": "think aus: Antwortqualität ohne Denkaufwand, auch für Denkmodelle fair und schnell.",
+        "profile": "quick", "repeat": 1, "cooldown": 0.0, "categories": None,
+        "settings": {"think": False}},
+    "mit-denken": {
+        "label": "Mit Denken",
+        "info": "think an, Ausgabelimit 6144, Kontext 16384: Qualität von Denkmodellen mit vollem Nachdenken.",
+        "profile": "quick", "repeat": 1, "cooldown": 0.0, "categories": None,
+        "settings": {"think": True, "num_predict": 6144, "num_ctx": 16384}},
+    "belastbar": {
+        "label": "Belastbar",
+        "info": "full, 3 Wiederholungen, 30 s Pause: verlässliche Tok/s- und Energiewerte (dauert lange).",
+        "profile": "full", "repeat": 3, "cooldown": 30.0, "categories": None, "settings": {}},
+    "streuung": {
+        "label": "Streuung",
+        "info": "Temperatur 0,7 ohne festen Seed, 5 Wiederholungen: wie zuverlässig löst ein Modell dieselbe Aufgabe.",
+        "profile": "quick", "repeat": 5, "cooldown": 0.0, "categories": None,
+        "settings": {"temperature": 0.7, "seed": None}},
+    "schnelltest": {
+        "label": "Schnelltest",
+        "info": "Nur Rechnen, JSON und Werkzeug: Funktionsprüfung in unter einer Minute je Modell.",
+        "profile": "quick", "repeat": 1, "cooldown": 0.0,
+        "categories": ["rechnen", "json", "werkzeug"], "settings": {}},
+}
+
+
+def apply_preset(name, profile=None, repeat=None, cooldown=None, categories=None, settings=None):
+    """Liefert die Laufwerte eines Presets; ausdrücklich übergebene Werte haben Vorrang.
+
+    Rückgabe: dict mit profile, repeat, cooldown, categories (None = alle) und settings.
+    Unbekannte Namen ergeben ValueError.
+    """
+    if name is None:
+        preset = PRESETS["standard"]
+    elif name in PRESETS:
+        preset = PRESETS[name]
+    else:
+        raise ValueError(f"Unbekanntes Preset: {name} (verfügbar: {', '.join(PRESETS)})")
+    merged = dict(preset["settings"])
+    merged.update(settings or {})
+    run_settings(merged)  # Werte früh prüfen
+    return {"profile": profile or preset["profile"],
+            "repeat": repeat if repeat is not None else preset["repeat"],
+            "cooldown": cooldown if cooldown is not None else preset["cooldown"],
+            "categories": categories if categories is not None else
+            (list(preset["categories"]) if preset["categories"] else None),
+            "settings": merged}
+
+
+def suite_id(tasks, options=None, keep_alive=None, num_predict=None, think=None):
     """Inhaltshash über Katalogversion, Optionen und die gewählten Aufgaben."""
     material = {"version": SUITE_VERSION, "system": SYSTEM_PROMPT,
                 "options": OPTIONS if options is None else options,
                 "keep_alive": keep_alive or KEEP_ALIVE, "tasks": tasks}
     if num_predict is not None:
         material["num_predict"] = num_predict
+    if think is not None:
+        material["think"] = think
     data = json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(data).hexdigest()
 
@@ -379,12 +460,14 @@ def build_messages(task):
             {"role": "user", "content": task["prompt"]}]
 
 
-def build_payload(model, task, options=None, keep_alive=None, num_predict=None):
+def build_payload(model, task, options=None, keep_alive=None, num_predict=None, think=None):
     """Identischer /api/chat-Payload für alle Modelle."""
     payload = {"model": model, "messages": build_messages(task), "stream": True,
                "keep_alive": keep_alive or KEEP_ALIVE,
                "options": dict(OPTIONS if options is None else options,
                                num_predict=num_predict or task["num_predict"])}
+    if think is not None:
+        payload["think"] = think  # Ollama: false unterdrückt den Denkblock, true erzwingt ihn
     if task.get("tools"):
         payload["tools"] = task["tools"]
     return payload
@@ -1169,7 +1252,7 @@ class BenchRunner:
         self.sampler_interval = sampler_interval
         self.task_timeout = task_timeout
         self.judge_model = judge_model
-        self.options, self.keep_alive, self.num_predict = run_settings(settings)
+        self.options, self.keep_alive, self.num_predict, self.think = run_settings(settings)
         self.session = None
         self.sampler = None
 
@@ -1205,11 +1288,13 @@ class BenchRunner:
             "schema": BENCH_SCHEMA, "bench_id": str(uuid.uuid4()),
             "started_at": llmtop_metrics._utc_now(), "finished_at": None, "status": "running",
             "llmtop_version": VERSION,
-            "suite": {"id": suite_id(self.tasks, self.options, self.keep_alive, self.num_predict),
+            "suite": {"id": suite_id(self.tasks, self.options, self.keep_alive, self.num_predict,
+                                       self.think),
                       "version": SUITE_VERSION,
                       "profile": self.profile, "tasks": [t["id"] for t in self.tasks]},
             "options": dict(self.options, repeat=self.repeat, execute=self.execute,
-                            keep_alive=self.keep_alive, num_predict=self.num_predict),
+                            keep_alive=self.keep_alive, num_predict=self.num_predict,
+                            **({} if self.think is None else {"think": self.think})),
             "host": self.host,
             "hardware": {"cpu": llmtop_sources.cpu_name(), "cores": llmtop_sources.cpu_count(),
                          "gpus": gpus, "ram_gb": _ram_gb(), "ollama_version": version},
@@ -1231,7 +1316,8 @@ class BenchRunner:
             run = llmtop_metrics.run_ollama_request(
                 self.host, "/api/chat",
                 build_payload(model, task, self.options, self.keep_alive,
-                              None if task["id"] == "cold" else self.num_predict),
+                              None if task["id"] == "cold" else self.num_predict,
+                              None if task["id"] == "cold" else self.think),
                 use_nvidia=self.use_nvidia,
                 rapl_reader=self.rapl_reader, echo=False, source="bench",
                 extra={"session_id": bench_id}, collector=collector, cancel_event=self.cancel,
@@ -1570,8 +1656,12 @@ def format_results(session, detail=False):
         lines.append(f"Judge: {session['judge'].get('model')} (Raster v{session['judge'].get('rubric_version')}; "
                      "getrennt von Qualität)")
     options = session.get("options") or {}
-    lines.append(f"Optionen: Temperatur {options.get('temperature')}, Seed {options.get('seed')}, "
+    seed = options.get("seed")
+    lines.append(f"Optionen: Temperatur {options.get('temperature')}, "
+                 f"Seed {'Modell' if seed is None else seed}, "
                  f"Kontext {options.get('num_ctx')}, Wiederholungen {options.get('repeat', 1)}"
+                 + ("" if options.get("think") is None else f", Denken {'an' if options['think'] else 'aus'}")
+                 + ("" if options.get("num_predict") is None else f", Ausgabelimit {options['num_predict']}")
                  + ("" if options.get("execute", True) else ", Code nicht ausgeführt"))
     for warning in session.get("warnings") or []:
         lines.append(f"Warnung: {warning}")
@@ -1736,7 +1826,7 @@ def cli_rejudge(host, ref, judge, out=None, err=None, store_path=None):
 
 def cli_run(host, models=None, categories=None, profile="quick", repeat=1, execute=True,
             cooldown=0.0, use_nvidia=True, rapl_reader=None, out=None, err=None,
-            baseline_s=None, store_path=None, judge=None):
+            baseline_s=None, store_path=None, judge=None, settings=None):
     """Textmodus: führt den Benchmark aus; Exit 0 Erfolg, 1 Fehler, 130 Abbruch."""
     out, err = out or sys.stdout, err or sys.stderr
     host = llmtop_sources.normalize_host(host)
@@ -1748,6 +1838,7 @@ def cli_run(host, models=None, categories=None, profile="quick", repeat=1, execu
         names = resolve_models(models, installed)
         if judge and judge not in [m["name"] for m in installed]:
             raise ValueError(f"Judge-Modell {judge} ist nicht installiert")
+        run_settings(settings)
     except ValueError as exc:
         print(f"Benchmark nicht gestartet: {exc}", file=err)
         return 1
@@ -1756,7 +1847,8 @@ def cli_run(host, models=None, categories=None, profile="quick", repeat=1, execu
                          rapl_reader=rapl_reader, execute=execute, cooldown=cooldown,
                          baseline_s=BASELINE_SECONDS if baseline_s is None else baseline_s,
                          cancel_event=cancel, on_event=progress_printer(err),
-                         store_path=store_path, profile=profile, judge_model=judge)
+                         store_path=store_path, profile=profile, judge_model=judge,
+                         settings=settings)
     result = {}
     worker = threading.Thread(target=lambda: result.update(session=runner.run()),
                               name="llmtop-bench", daemon=True)
@@ -1861,6 +1953,7 @@ def new_state(host, use_nvidia=True, preset=None, installed=None, version=None):
         "profile": preset.get("profile") or "quick", "repeat": preset.get("repeat") or 1,
         "execute": preset.get("execute", True), "cooldown": preset.get("cooldown") or 0.0,
         "judge": preset.get("judge") if preset.get("judge") in names else None,
+        "settings": dict(preset.get("settings") or {}),
         "message": "", "sessions": [], "session": None, "runner": None, "thread": None,
         "progress": {}, "last_entry": None, "started_mono": None, "cancelling": False,
         "result_cursor": 0, "result_offset": 0, "sort": "qualitaet", "descending": True,
@@ -1869,6 +1962,21 @@ def new_state(host, use_nvidia=True, preset=None, installed=None, version=None):
         # Aus der Haupt-TUI geöffnet, führt q zurück statt zu beenden.
         "quit_label": preset.get("quit_label") or "Ende",
     }
+
+
+def _settings_label(settings):
+    """Kurzhinweis auf abweichende Denk- und Ausgabeeinstellungen für die Auswahlansicht."""
+    settings = settings or {}
+    parts = []
+    try:
+        think = parse_think(settings.get("think"))
+    except ValueError:
+        think = None
+    if think is not None:
+        parts.append("Denken " + ("an" if think else "aus"))
+    if settings.get("num_predict") not in (None, ""):
+        parts.append(f"Limit {settings['num_predict']}")
+    return "".join(f" · {part}" for part in parts)
 
 
 def selected_tasks(state):
@@ -2169,6 +2277,7 @@ def draw_select(scr, state, colors):
     row += 1 + len(rows)
     minutes = estimate_seconds(tasks, state["repeat"], len(state["selected"]), state["sessions"]) / 60.0
     settings = (f"Profil {state['profile']} · Wdh. {state['repeat']} · Code {'ja' if state['execute'] else 'nein'}"
+                f"{_settings_label(state.get('settings'))}"
                 f" · Judge {state['judge'] or '–'}"
                 f"{' (bewertet sich selbst)' if state['judge'] and state['judge'] in state['selected'] else ''}"
                 f" · {len(state['selected'])} {'Modell' if len(state['selected']) == 1 else 'Modelle'}"
@@ -2383,7 +2492,7 @@ def _start_run(state, rapl_reader, cooldown, lock):
                          use_nvidia=state["use_nvidia"], rapl_reader=rapl_reader,
                          execute=state["execute"], cooldown=cooldown, on_event=handler,
                          profile=state["profile"], baseline_s=BASELINE_SECONDS,
-                         judge_model=state["judge"])
+                         judge_model=state["judge"], settings=state.get("settings"))
     state.update(runner=runner, phase="run", progress={}, last_entry=None, session=None,
                  started_mono=time.monotonic(), cancelling=False, message="")
     thread = threading.Thread(target=runner.run, name="llmtop-bench", daemon=True)
