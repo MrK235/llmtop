@@ -130,6 +130,11 @@ Detail-Overlay stehen auch dort zur Verfügung.
   realer Hardware steht aus.
 - Der Hermes-Adapterstatus wird immer unter `~/.hermes/plugins/` gesucht; ein
   abweichendes Hermes-Verzeichnis wird nicht berücksichtigt.
+- Pi-Cloud-Modelle (Claude, ChatGPT) unter „Geladene Modelle“ stammen aus den
+  Pi-Runs in `run.jsonl`: Ein Modell erscheint erst nach dem ersten Agentenlauf
+  und verschwindet, sobald der letzte Abschluss abläuft. Ein reiner
+  Modellwechsel in Pi ohne Anfrage wird nicht gemeldet. Ein Ollama-Provider mit
+  eigenem Namen gilt nur als lokal, wenn sein Modell gerade in `/api/ps` steht.
 - GPU-Auslastung ist geräteweit und nicht exklusiv Ollama zurechenbar.
 - NVIDIA-SMI und sysfs werden nacheinander als ergänzende Quellen abgefragt und über
   PCI-Bus-ID beziehungsweise Hersteller-Reihenfolge zusammengeführt. Sehr alte

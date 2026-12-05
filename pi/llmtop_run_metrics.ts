@@ -1,4 +1,4 @@
-/* llmtop 2.2.22 – globale Pi-Erweiterung für datensparsame Run-Metriken.
+/* llmtop 2.5.4 – globale Pi-Erweiterung für datensparsame Run-Metriken.
  * Installation: nach ~/.pi/agent/extensions/ kopieren und Pi neu starten oder /reload.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -167,11 +167,17 @@ function usageMetrics(message: any): Record<string, number> {
     return undefined;
   };
   const input = first("input", "inputTokens", "input_tokens", "promptTokens", "prompt_tokens") || 0;
-  const cacheRead = first("cacheRead", "cache_read", "cacheReadTokens", "cache_read_tokens") || 0;
+  const cacheRead = first("cacheRead", "cache_read", "cacheReadTokens", "cache_read_tokens",
+    "cache_read_input_tokens") || 0;
+  // Claude/Anthropic zählt neu geschriebene Cache-Blöcke nicht im Input; sie
+  // gehören trotzdem zum Prompt und zum Kontext. OpenAI meldet hier 0.
+  const cacheWrite = first("cacheWrite", "cache_write", "cacheWriteTokens", "cache_write_tokens",
+    "cache_creation_input_tokens") || 0;
   const output = first("output", "outputTokens", "output_tokens", "completionTokens", "completion_tokens") || 0;
-  if (input || cacheRead || output || first("input", "inputTokens", "input_tokens", "promptTokens", "prompt_tokens") === 0) {
-    // Pi trennt normalen Input und Cache-Reads; für den Kontextverbrauch zählen beide.
-    result.prompt_tokens = input + cacheRead;
+  if (input || cacheRead || cacheWrite || output || first("input", "inputTokens", "input_tokens", "promptTokens", "prompt_tokens") === 0) {
+    // Pi trennt normalen Input, Cache-Reads und Cache-Writes; für den
+    // Kontextverbrauch zählen alle drei.
+    result.prompt_tokens = input + cacheRead + cacheWrite;
   }
   if (output || first("output", "outputTokens", "output_tokens", "completionTokens", "completion_tokens") === 0) {
     result.output_tokens = output;

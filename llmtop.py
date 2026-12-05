@@ -62,7 +62,8 @@ def snapshot_lines(host, use_nvidia, cpu_measure=1.0):
     """Erstellt einen einmaligen, vollstaendigen Snapshot ohne curses."""
     from llmtop_metrics import (backfill_context_limits, collector_config, context_text,
                               format_run_line, load_run_events, load_run_history,
-                              model_for_run, run_metric_detail, run_timing_detail, snapshot_record,
+                              model_for_run, pi_cloud_models, cloud_model_text,
+                              run_metric_detail, run_timing_detail, snapshot_record,
                               run_source_label, write_history, _parse_time)
     from llmtop_sources import (CPU_POWER_DISPLAY_SCALE_W, GPU_POWER_DISPLAY_SCALE_W,
                               bar, collect_gpus,
@@ -145,6 +146,8 @@ def snapshot_lines(host, use_nvidia, cpu_measure=1.0):
                 lines.extend(model_lines(m))
         else:
             lines.append("Kein Modell geladen (/api/ps ist leer)")
+    for entry in pi_cloud_models(active_runs, st.get("models", [])):
+        lines.append(cloud_model_text(entry))
     history_ok = write_history(snapshot_record(
         host, st, cpu, ram_data or (None, None, None), gpus, gerr, run, cpu_power))
     if active_runs:
