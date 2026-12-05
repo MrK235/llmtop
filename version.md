@@ -17,6 +17,14 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.11 — 06.12.2026
+
+- Benchmark-Judge: Der Aufruf schaltet das Denken aus (`think: false`) und erlaubt 1024 statt 400 Ausgabe-Tokens. Denkmodelle (etwa `gemma4:12b`) verbrauchten das alte Limit beim Nachdenken, lieferten eine leere Antwort und fielen als Judge komplett aus.
+- Judge-Fehler sind sichtbar: Je Aufgabe speichert die Sitzung den Grund (`judge_error`), `session["judge"]` zählt `rated`, `failed` und `total`. Der Bericht zeigt „n von m bewertet“, die Spalte `Judge` bleibt bei Ausfall mit `n/a` stehen, die Aufgabendetails nennen den Grund, und ein Hinweis fasst die häufigste Ursache zusammen. Nach wiederholten Fehlern abgebrochene Bewertungen gelten als „nicht versucht“.
+- Ein Rejudge ersetzt Hinweise früherer Judge-Läufe, statt sie anzuhängen („Judge wegen wiederholter Fehler abgebrochen“ blieb zuvor stehen).
+- Weboberfläche: Judge-Kachel mit „n/m bewertet“, Fehlermarkierung in der Aufgabentabelle und im Detail, Sitzungsliste nennt unvollständige Bewertungen; der Fortschrittszähler zählt Fehlschläge getrennt.
+- Tests: Mock-Denkmodell als Judge, Fehlergründe, Zählung, Anzeige und Ersetzen alter Hinweise.
+
 ### 2.5.10 — 06.12.2026
 
 - Benchmark: **Presets** für typische Ziele – `standard`, `ohne-denken`, `mit-denken`, `belastbar`, `streuung`, `schnelltest`. Sie belegen Profil, Kategorien, Wiederholungen, Pause und Modellparameter vor (Konstante `PRESETS`, Funktion `apply_preset()` in `llmtop_bench.py`); es gibt keine neue Konfigurationsdatei und keine eigene Speicherung, Suite-ID und Sitzungsdaten ergeben sich wie bei manuell gewählten Werten.

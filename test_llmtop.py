@@ -1098,10 +1098,17 @@ class _MockOllama:
             def _chat(self, body, behavior):
                 if body.get('stream') is False and 'format' in body:
                     outer.judge_calls.append(body)
+                    if behavior == 'judgethink' and body.get('think') is not False:
+                        self._send({'message': {'role': 'assistant', 'content': '',
+                                                'thinking': 'denkt …'},
+                                    'done': True, 'done_reason': 'length'})
+                        return
                     content = {'judge5': json.dumps({'korrektheit': 5, 'vollstaendigkeit': 5, 'format': 5,
                                                      'sprache': 5, 'begruendung': 'sehr gut'}),
                                'judge1': json.dumps({'korrektheit': 1, 'vollstaendigkeit': 1, 'format': 1,
                                                      'sprache': 1, 'begruendung': 'schlecht'}),
+                               'judgethink': json.dumps({'korrektheit': 4, 'vollstaendigkeit': 4, 'format': 4,
+                                                         'sprache': 4, 'begruendung': 'gut'}),
                                'judgebad': 'kein JSON'}.get(behavior, 'kein JSON')
                     self._send({'message': {'role': 'assistant', 'content': content}, 'done': True})
                     return
@@ -1795,6 +1802,8 @@ def test_bench_parse_judge_validates_ratings():
     assert payload['stream'] is False and payload['options']['temperature'] == 0
     assert payload['format']['required'][:4] == list(llmtop_bench.JUDGE_CRITERIA)
     assert 'Antwort' in payload['messages'][1]['content']
+    # Denkmodelle als Judge: Denken aus und ausreichendes Limit (sonst leere Antwort).
+    assert payload['think'] is False and payload['options']['num_predict'] == llmtop_bench.JUDGE_NUM_PREDICT >= 1024
 
 
 def test_bench_judge_runs_after_models_and_stays_separate_from_quality():
@@ -1804,7 +1813,9 @@ def test_bench_judge_runs_after_models_and_stays_separate_from_quality():
             mock.url, ['gut:1b'], llmtop_bench.select_tasks('full', ['zusammenfassen', 'schreiben', 'rechnen']),
             use_nvidia=False, baseline_s=0, sampler_interval=0.2, judge_model='richter:1b').run()
         model = session['models'][0]
-        assert session['judge'] == {'model': 'richter:1b', 'rubric_version': 1}
+        assert session['judge'] == {'model': 'richter:1b', 'rubric_version': 1,
+                                    'rated': 2, 'failed': 0, 'total': 2}
+        assert '2 von 2 bewertet' in '\n'.join(llmtop_bench.format_results(session))
         assert model['scores']['judge'] == 100.0 and model['summary']['judge'] == 100.0
         judged = [t for t in model['tasks'] if t.get('judge')]
         assert sorted(t['task_id'] for t in judged) == ['schreiben.1', 'zusammenfassen.1']
@@ -1833,7 +1844,14 @@ def test_bench_judge_failures_and_self_judging_are_reported():
         model = session['models'][0]
         assert session['status'] == 'completed' and model['scores']['judge'] is None
         assert all(t.get('judge') is None for t in model['tasks'])
-        assert 'Judge' not in [c[0] for c in llmtop_bench.active_columns(session['models'])]
+        # Ausfall bleibt sichtbar: Fehlergrund je Aufgabe, Zählung, Spalte und Hinweis.
+        judged = [t for t in model['tasks'] if t['task_id'] in ('zusammenfassen.1', 'schreiben.1')]
+        assert judged and all(t['judge_error'] == 'keine gültige Bewertung im Raster' for t in judged)
+        assert session['judge']['rated'] == 0 and session['judge']['total'] == len(judged)
+        assert any('0 von' in w and 'keine gültige Bewertung' in w for w in session['warnings'])
+        assert 'judge' in [c[0] for c in llmtop_bench.active_columns(session['models'])]
+        report = '\n'.join(llmtop_bench.format_results(session, detail=True))
+        assert '0 von' in report and 'Judge n/a: keine gültige Bewertung im Raster' in report
     with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock:
         tasks = llmtop_bench.select_tasks('full', ['zusammenfassen'])
         session = llmtop_bench.BenchRunner(mock.url, ['gut:1b'], tasks, use_nvidia=False, baseline_s=0,
@@ -1841,6 +1859,34 @@ def test_bench_judge_failures_and_self_judging_are_reported():
         assert session['judge'] is None
         rated = llmtop_bench.judge_session(mock.url, session, 'gut:1b')
         assert rated == 0 and any('sich selbst' in w for w in session['warnings'])
+
+
+def test_bench_judge_thinking_model_works_and_rejudge_replaces_stale_warnings():
+    behaviors = {'gut:1b': 'good', 'denker:1b': 'judgethink', 'kaputt-judge:1b': 'judgebad'}
+    with _bench_environment(), _MockOllama(behaviors) as mock:
+        tasks = llmtop_bench.select_tasks('full', ['zusammenfassen'])
+        session = llmtop_bench.BenchRunner(
+            mock.url, ['gut:1b'], tasks, use_nvidia=False, baseline_s=0, sampler_interval=0.2,
+            judge_model='kaputt-judge:1b').run()
+        assert session['judge']['rated'] == 0 and any('0 von 1' in w for w in session['warnings'])
+        # Rejudge mit Denkmodell: dank think=False gültig; alte Judge-Hinweise und Fehler verschwinden.
+        rated = llmtop_bench.judge_session(mock.url, session, 'denker:1b')
+        task = session['models'][0]['tasks'][0] if session['models'][0]['tasks'][0]['task_id'] == 'zusammenfassen.1' \
+            else next(t for t in session['models'][0]['tasks'] if t['task_id'] == 'zusammenfassen.1')
+        assert rated == 1 and task['judge']['score'] == 0.75 and 'judge_error' not in task
+        assert session['judge'] == {'model': 'denker:1b', 'rubric_version': 1, 'rated': 1, 'failed': 0, 'total': 1}
+        assert not any(w.startswith('Judge kaputt') or '0 von' in w for w in session['warnings'])
+        assert all(call.get('think') is False for call in mock.judge_calls)
+    # Nach wiederholten Fehlern werden die übrigen Antworten ausdrücklich als nicht versucht markiert.
+    session = {'models': [{'model': f'm{i}:1b', 'summary': {}, 'scores': {},
+                           'tasks': [{'task_id': 'zusammenfassen.1', 'answer': 'text'}]} for i in range(5)],
+               'warnings': []}
+    with _bench_environment(), _MockOllama({'kaputt-judge:1b': 'judgebad'}) as mock:
+        assert llmtop_bench.judge_session(mock.url, session, 'kaputt-judge:1b') == 0
+    errors = [m['tasks'][0]['judge_error'] for m in session['models']]
+    assert errors[:3] == ['keine gültige Bewertung im Raster'] * 3
+    assert all('nicht versucht' in e for e in errors[3:]) and len(mock.judge_calls) == 3
+    assert session['judge']['total'] == 5 and session['judge']['failed'] == 5
 
 
 def test_bench_cli_judge_and_rejudge():

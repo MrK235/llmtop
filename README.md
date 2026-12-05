@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.10** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.11** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.10_all.deb
+sudo apt install ./llmtop_2.5.11_all.deb
 llmtop --version
 ```
 
@@ -348,7 +348,18 @@ Sprache, je 1–5, mit strukturierter JSON-Antwort bei Temperatur 0. Der Judge
 läuft erst nach allen Modellen. Seine Werte erscheinen getrennt in der Spalte
 `Judge` (0–100) und fließen nie in `Qual.` ein. Bewertet der Judge sich selbst,
 steht eine Warnung in der Sitzung. `--bench-rejudge ID --bench-judge MODELL`
-bewertet gespeicherte Antworten nachträglich neu.
+bewertet gespeicherte Antworten nachträglich neu; Hinweise früherer Judge-Läufe
+werden dabei ersetzt.
+
+Der Judge-Aufruf schaltet das Denken aus (`think: false`) und erlaubt bis zu 1024
+Ausgabe-Tokens, damit auch Denkmodelle eine gültige Bewertung liefern. Fällt eine
+Bewertung aus, steht der Grund je Aufgabe in der Sitzung (`judge_error`, etwa
+„leere Antwort (Ausgabelimit erreicht, Denkmodell?)“ oder „keine gültige Bewertung
+im Raster“). Der Bericht nennt die Zählung („Judge: … · 3 von 5 bewertet“), die
+Spalte `Judge` zeigt `n/a` bei Ausfall, ein Hinweis fasst die Ursache zusammen,
+und die Weboberfläche markiert fehlgeschlagene Aufgaben mit „Fehler“. Nach drei
+Fehlern in Folge wird der Judge abgebrochen; die übrigen Antworten gelten dann
+als „nicht versucht“.
 
 ### Ansicht
 

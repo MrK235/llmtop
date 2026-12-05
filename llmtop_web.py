@@ -298,6 +298,8 @@ def session_summary(session):
             "models": [m.get("model") for m in models],
             "best_model": best[1] if best else None, "best_quality": best[0] if best else None,
             "judge": (session.get("judge") or {}).get("model"),
+            "judge_rated": (session.get("judge") or {}).get("rated"),
+            "judge_total": (session.get("judge") or {}).get("total"),
             "custom_settings": _custom_settings(session.get("options") or {}),
             "settings": _settings_view(session.get("options") or {}),
             "changed_settings": _changed_settings(session.get("options") or {}),
@@ -532,11 +534,11 @@ class WebBench:
                     state["session"] = _json_copy(self.runner.session)
             elif kind == "judge_start":
                 state["phase"] = "judge"
-                state["judge"] = {"model": event.get("model"), "rated": 0}
+                state["judge"] = {"model": event.get("model"), "rated": 0, "failed": 0}
                 state["progress"] = dict(state["progress"], task_id="Judge-Bewertung")
             elif kind == "judge_done":
                 if state["judge"] is not None:
-                    state["judge"]["rated"] += 1
+                    state["judge"]["failed" if event.get("error") else "rated"] += 1
             elif kind == "done":
                 state["session"] = _json_copy(event["session"])
                 state["phase"] = "done"
@@ -1764,7 +1766,7 @@ async function loadSessions() {
         <span class="t" title="Median Decode-Rate">${isNum(m.tps) ? m.tps.toFixed(0) + " t/s" : "–"}</span>`).join("");
     const params = Object.entries(s.changed_settings || {}).map(([k, v]) => `${k} ${v ?? "Modell"}`).join(", ");
     const meta = [`${s.task_count} Aufg.${s.repeat > 1 ? " × " + s.repeat : ""}`, `${s.model_count} ${s.model_count === 1 ? "Modell" : "Modelle"}`,
-      isNum(s.duration_s) ? dur(s.duration_s) : null, s.judge ? "Judge " + s.judge : null, s.warnings ? `${s.warnings} Hinweis${s.warnings > 1 ? "e" : ""}` : null]
+      isNum(s.duration_s) ? dur(s.duration_s) : null, s.judge ? "Judge " + s.judge + (isNum(s.judge_total) && s.judge_rated < s.judge_total ? ` ${s.judge_rated}/${s.judge_total}` : "") : null, s.warnings ? `${s.warnings} Hinweis${s.warnings > 1 ? "e" : ""}` : null]
       .filter(Boolean).map(x => `<span>${esc(x)}</span>`).join("");
     return `<div class="srow scard${s.bench_id === S.bench.current && S.bench.view === "result" ? " sel" : ""}" data-id="${esc(s.bench_id)}">
       <div class="l1"><span class="tm">${esc(new Date(s.started_at).toLocaleTimeString("de-DE", {hour: "2-digit", minute: "2-digit"}))}</span>
@@ -1832,7 +1834,7 @@ function renderResult() {
   const D = S.bench.detail; if (!D) return;
   const s = D.session, models = (s.models || []).filter(m => m && typeof m === "object");
   const hw = s.hardware || {}, suite = s.suite || {}, opt = s.options || {};
-  const hasJudge = models.some(m => isNum((m.summary || {}).judge));
+  const hasJudge = models.some(m => isNum((m.summary || {}).judge) || (m.tasks || []).some(t => t.judge_error));
   const cols = BCOLS.filter(c => c[0] !== "judge" || hasJudge);
   const {col, desc} = S.bench.sort;
   const has = models.filter(m => bval(m, col) != null), miss = models.filter(m => bval(m, col) == null);
@@ -1862,7 +1864,7 @@ function renderResult() {
   const warn = (s.warnings || []).map(w => `<div class="note">${esc(w)}</div>`).join("");
   const prev = D.previous ? `Vergleich mit ${esc(whenLong(D.previous.started_at))}` : "keine frühere Sitzung mit gleicher Suite";
   const meta = [["Gestartet", when(s.started_at)], ["Dauer", dur((S.bench.sessions.find(x => x.bench_id === s.bench_id) || {}).duration_s)], ["Status", BSTATUS[s.status] || s.status], ["Profil", `${suite.profile || "?"} · ${(suite.tasks || []).length} × ${opt.repeat || 1}`],
-    ["Suite", String(suite.id || "").slice(0, 12)], ["Ollama", hw.ollama_version || "–"], ["Judge", (s.judge || {}).model || "–"]];
+    ["Suite", String(suite.id || "").slice(0, 12)], ["Ollama", hw.ollama_version || "–"], ["Judge", s.judge ? `${s.judge.model}${isNum(s.judge.total) ? ` · ${s.judge.rated}/${s.judge.total} bewertet` : ""}` : "–"]];
   const custom = (S.bench.sessions.find(x => x.bench_id === s.bench_id) || {}).custom_settings;
   $("#bench-result").innerHTML = `<div class="grid">
    <div class="panel"><div class="ph"><h2>Ergebnis</h2><span class="sub">${esc(String(s.bench_id).slice(0, 8))}</span>
@@ -1886,7 +1888,7 @@ function renderTasks() {
   const cold = m.cold || {}, sm = m.summary || {};
   const rows = (m.tasks || []).map((t, i) => { const x = t.metrics || {};
     return `<tr class="click" data-i="${i}"><td><span class="sym c-${scoreCls(t.score)}">${sym(t.score)}</span></td><td class="mono">${esc(t.task_id)}${t.rep > 1 ? ` <span class="c-dim">#${t.rep}</span>` : ""}</td>
-     <td class="n c-${scoreCls(t.score)}">${isNum(t.score) ? (t.score * 100).toFixed(0) : "–"}</td><td class="n">${t.judge && isNum(t.judge.score) ? (t.judge.score * 100).toFixed(0) : "–"}</td>
+     <td class="n c-${scoreCls(t.score)}">${isNum(t.score) ? (t.score * 100).toFixed(0) : "–"}</td><td class="n">${t.judge && isNum(t.judge.score) ? (t.judge.score * 100).toFixed(0) : t.judge_error ? `<span class="c-amber" title="${esc(t.judge_error)}">Fehler</span>` : "–"}</td>
      <td class="n">${tok(x.output_tokens)}</td><td class="n c-${rateCls(x.decode_tps)}">${fx(x.decode_tps, 1)}</td><td class="n">${secs(x.first_token_duration_s)}</td><td class="n">${secs(x.wall_s)}</td>
      <td class="trunc" style="max-width:340px" title="${esc(t.check)}">${esc(t.check)}${t.truncated ? ' <span class="pill c-amber">Tokenlimit</span>' : ""}</td></tr>`; }).join("");
   el.innerHTML = `<div class="panel"><div class="ph"><h2>Aufgaben</h2><span class="sub">${esc(m.model)}</span>
@@ -1899,7 +1901,7 @@ function showTask(m, t) {
   const x = t.metrics || {};
   const kv = [["Modell", m.model], ["Aufgabe", t.task_id], ["Kategorie", ((S.bench.options || {}).categories || {})[t.category] || t.category], ["Wiederholung", t.rep],
     ["Score", isNum(t.score) ? (t.score * 100).toFixed(0) + " / 100" : "n/a"], ["Prüfung", t.check], ["Fehler", t.error],
-    ["Judge", t.judge ? `${fx(t.judge.score * 100, 0)} – ${t.judge.reason || ""}` : null], ["Prompt-Tokens", tok(x.prompt_tokens)], ["Ausgabe-Tokens", tok(x.output_tokens)],
+    ["Judge", t.judge ? `${fx(t.judge.score * 100, 0)} – ${t.judge.reason || ""}` : t.judge_error ? "Fehler: " + t.judge_error : null], ["Prompt-Tokens", tok(x.prompt_tokens)], ["Ausgabe-Tokens", tok(x.output_tokens)],
     ["Tok/s", fx(x.decode_tps, 1)], ["Prefill/s", fx(x.prefill_tps, 0)], ["TTFT", secs(x.first_token_duration_s)], ["Wandzeit", secs(x.wall_s)],
     ["Energie", isNum(x.energy_j) ? x.energy_j.toFixed(0) + " J" : null], ["CPU Ø", fx(x.cpu_mean_pct, 0, " %")], ["GPU Ø", fx(x.gpu_util_mean_pct, 0, " %")],
     ["VRAM-Spitze", isNum(x.vram_peak_mb) ? x.vram_peak_mb + " MiB" : null], ["Temp max", fx(x.temp_max_c, 1, " °C")]]

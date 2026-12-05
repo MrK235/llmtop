@@ -1468,16 +1468,19 @@ JUDGE_SCHEMA = {"type": "object",
                                     for k in JUDGE_CRITERIA}, begruendung={"type": "string"}),
                 "required": list(JUDGE_CRITERIA) + ["begruendung"]}
 MAX_JUDGE_ERRORS = 3
+JUDGE_NUM_PREDICT = 1024  # Reserve für Modelle, die `think: false` ignorieren
 
 
 def build_judge_payload(judge_model, task, answer):
     """Anfrage an das Judge-Modell: feste Optionen, strukturierte JSON-Antwort."""
     content = f"AUFGABE:\n{task['prompt']}\n\nANTWORT DES MODELLS:\n{answer}"
-    return {"model": judge_model, "stream": False, "keep_alive": KEEP_ALIVE,
+    # think=False: Denkmodelle verbrauchen sonst das Ausgabelimit beim Nachdenken und
+    # liefern eine leere Antwort (done_reason "length").
+    return {"model": judge_model, "stream": False, "keep_alive": KEEP_ALIVE, "think": False,
             "messages": [{"role": "system", "content": JUDGE_SYSTEM},
                          {"role": "user", "content": content}],
             "format": JUDGE_SCHEMA,
-            "options": dict(OPTIONS, num_predict=400)}
+            "options": dict(OPTIONS, num_predict=JUDGE_NUM_PREDICT)}
 
 
 def parse_judge(text):
@@ -1501,9 +1504,13 @@ def judge_answer(host, judge_model, task, answer, timeout=300.0):
     response = _post_json(host, "/api/chat", build_judge_payload(judge_model, task, answer),
                           timeout=timeout)
     message = response.get("message") if isinstance(response.get("message"), dict) else {}
-    result = parse_judge(message.get("content"))
+    content = message.get("content")
+    result = parse_judge(content)
     if result is None:
-        raise ValueError("Judge lieferte keine gültige Bewertung")
+        if not (isinstance(content, str) and content.strip()):
+            hint = " (Ausgabelimit erreicht, Denkmodell?)" if response.get("done_reason") == "length" else ""
+            raise ValueError("leere Antwort" + hint)
+        raise ValueError("keine gültige Bewertung im Raster")
     return result
 
 
@@ -1515,41 +1522,54 @@ def judge_session(host, session, judge_model, cancel=None, on_event=None):
     """
     cancel = cancel or threading.Event()
     catalog = {t["id"]: t for t in SUITE}
-    session["judge"] = {"model": judge_model, "rubric_version": RUBRIC_VERSION}
     warnings = session.setdefault("warnings", [])
+    # Hinweise früherer Judge-Läufe gelten nicht mehr (Rejudge ersetzt die Bewertung).
+    warnings[:] = [w for w in warnings if not w.startswith("Judge ")]
     if judge_model in [m.get("model") for m in session.get("models", [])]:
-        note = f"Judge {judge_model} bewertet auch sich selbst; Judge-Werte sind verzerrt"
-        if note not in warnings:
-            warnings.append(note)
-    rated, errors = 0, 0
+        warnings.append(f"Judge {judge_model} bewertet auch sich selbst; Judge-Werte sind verzerrt")
+    rated, errors, total, reasons = 0, 0, 0, {}
     for model in session.get("models", []):
         values = []
         for entry in model.get("tasks", []):
             task = catalog.get(entry.get("task_id"))
             if task is None or not task.get("judge") or not entry.get("answer"):
                 continue
-            if cancel.is_set() or errors >= MAX_JUDGE_ERRORS:
-                break
-            try:
-                entry["judge"] = judge_answer(host, judge_model, task, entry["answer"])
-                values.append(entry["judge"]["score"])
-                rated += 1
-                errors = 0
-            except Exception as exc:
-                entry["judge"] = None
-                errors += 1
-                log.debug("Judge-Fehler: %s", exc)
+            total += 1
+            error = None
+            if cancel.is_set():
+                error = "abgebrochen"
+            elif errors >= MAX_JUDGE_ERRORS:
+                error = "nicht versucht (Judge nach wiederholten Fehlern abgebrochen)"
+            else:
+                try:
+                    entry["judge"] = judge_answer(host, judge_model, task, entry["answer"])
+                    entry.pop("judge_error", None)
+                    values.append(entry["judge"]["score"])
+                    rated += 1
+                    errors = 0
+                except Exception as exc:
+                    errors += 1
+                    error = (str(exc) if isinstance(exc, ValueError)
+                             else f"{type(exc).__name__}: {exc}")[:120]
+                    log.debug("Judge-Fehler: %s", exc)
+            if error is not None:
+                entry["judge"], entry["judge_error"] = None, error
+                reasons[error] = reasons.get(error, 0) + 1
             if on_event is not None:
                 on_event({"type": "judge_done", "model": model.get("model"),
-                          "task_id": entry.get("task_id"), "judge": entry.get("judge")})
+                          "task_id": entry.get("task_id"), "judge": entry.get("judge"),
+                          "error": error})
         judge_value = round(100.0 * sum(values) / len(values), 1) if values else None
         if isinstance(model.get("summary"), dict):
             model["summary"]["judge"] = judge_value
         scores = model.get("scores")
         if isinstance(scores, dict):
             scores["judge"] = judge_value
-    if errors >= MAX_JUDGE_ERRORS:
-        warnings.append("Judge wegen wiederholter Fehler abgebrochen")
+    session["judge"] = {"model": judge_model, "rubric_version": RUBRIC_VERSION,
+                        "rated": rated, "failed": total - rated, "total": total}
+    if rated < total:
+        reason = max(reasons, key=reasons.get) if reasons else "unbekannt"
+        warnings.append(f"Judge {judge_model}: {rated} von {total} Antworten bewertet ({reason})")
     unload_model(host, judge_model)
     return rated
 
@@ -1617,7 +1637,8 @@ DELTA_COLUMNS = {
 
 def active_columns(models, compare=False):
     """Alle Spalten; Judge nur mit Judge-Werten, Differenzspalten nur im Vergleich."""
-    has_judge = any(_summary(m).get("judge") is not None for m in models)
+    has_judge = any(_summary(m).get("judge") is not None
+                    or any(t.get("judge_error") for t in m.get("tasks", [])) for m in models)
     columns = []
     for column in RESULT_COLUMNS:
         if column[0] == "judge" and not has_judge:
@@ -1653,8 +1674,11 @@ def format_results(session, detail=False):
                  ("Ollama " + hardware["ollama_version"]) if hardware.get("ollama_version") else None)
                  if x) or "Hardware: n/a"]
     if isinstance(session.get("judge"), dict):
-        lines.append(f"Judge: {session['judge'].get('model')} (Raster v{session['judge'].get('rubric_version')}; "
-                     "getrennt von Qualität)")
+        judge = session["judge"]
+        count = (f" · {judge.get('rated')} von {judge.get('total')} bewertet"
+                 if isinstance(judge.get("total"), int) else "")
+        lines.append(f"Judge: {judge.get('model')} (Raster v{judge.get('rubric_version')}; "
+                     f"getrennt von Qualität){count}")
     options = session.get("options") or {}
     seed = options.get("seed")
     lines.append(f"Optionen: Temperatur {options.get('temperature')}, "
@@ -1696,6 +1720,8 @@ def format_results(session, detail=False):
                 if isinstance(task.get("judge"), dict):
                     lines.append(f"    Judge {_num(task['judge'].get('score'), '.2f')}: "
                                  f"{task['judge'].get('reason', '')[:80]}")
+                elif task.get("judge_error"):
+                    lines.append(f"    Judge n/a: {task['judge_error'][:80]}")
     return lines
 
 
@@ -1750,8 +1776,9 @@ def progress_printer(stream):
             print(f"== Judge {event['model']}", file=stream, flush=True)
         elif kind == "judge_done":
             judge = event.get("judge") or {}
+            note = f" ({event['error']})" if event.get("error") else ""
             print(f"   {event['model']} · {event['task_id']} Judge "
-                  f"{_num(judge.get('score'), '.2f')}", file=stream, flush=True)
+                  f"{_num(judge.get('score'), '.2f')}{note}", file=stream, flush=True)
         elif kind == "model_done":
             summary = event["record"].get("summary") or {}
             print(f"   Qualität {_num(summary.get('quality'), '.1f')} · "
@@ -2195,6 +2222,8 @@ def model_overlay_lines(model):
         if isinstance(task.get("judge"), dict):
             lines.append((f"    Judge {_num(task['judge'].get('score'), '.2f')} {task['judge'].get('scores')}: "
                           f"{task['judge'].get('reason', '')}", False))
+        elif task.get("judge_error"):
+            lines.append((f"    Judge n/a: {task['judge_error']}", False))
         answer = " ".join(str(task.get("answer") or "").split())
         if answer:
             lines.append(("    Antwort: " + answer[:120], False))
