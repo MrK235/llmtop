@@ -656,6 +656,65 @@ def run_source_label(run):
     return source_label(run.get("source"), provider)
 
 
+def cloud_model_family(provider, model=None):
+    """Ordnet Cloud-Provider einer bekannten Modellfamilie zu (Claude, ChatGPT)."""
+    provider = str(provider or "").strip().casefold()
+    model = str(model or "").strip().casefold()
+    if provider == "ollama":
+        return None
+    if provider == "anthropic" or "claude" in model:
+        return "Claude"
+    if (provider.startswith("openai") or provider == "azure-openai-responses"
+            or model.startswith(("gpt-", "chatgpt", "codex", "o1", "o3", "o4"))):
+        return "ChatGPT"
+    return None
+
+
+def pi_cloud_models(runs, local_models=()):
+    """Fasst die aktuell in Pi verwendeten Cloud-Modelle zusammen.
+
+    Grundlage sind ausschließlich die vorhandenen Pi-Runs (aktiv oder letzter
+    Abschluss); Ollama-Modelle und Namen aus `/api/ps` gelten als lokal.
+    """
+    local = {str(item.get("name") or item.get("model") or "").casefold()
+             for item in local_models or () if isinstance(item, dict)}
+    models = {}
+    for run in runs or ():
+        if not isinstance(run, dict) or run.get("source") != "pi":
+            continue
+        provider = str(run.get("provider") or "").strip()
+        model = str(run.get("model") or "").strip()
+        if (not model or model.casefold() == "unknown"
+                or provider.casefold() in ("ollama", "")
+                or model.casefold() in local):
+            continue
+        key = (provider.casefold(), model.casefold())
+        entry = models.setdefault(key, {
+            "model": model, "provider": provider,
+            "family": cloud_model_family(provider, model),
+            "active": False, "context_limit": None, "sessions": set()})
+        if run.get("status") not in FINAL_RUN_EVENTS:
+            entry["active"] = True
+        limit = run.get("context_limit")
+        if isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit > 0:
+            entry["context_limit"] = int(limit)
+        entry["sessions"].add(run.get("session_id") or run.get("run_id"))
+    result = []
+    for entry in models.values():
+        entry["sessions"] = len(entry["sessions"])
+        result.append(entry)
+    return sorted(result, key=lambda item: (not item["active"], item["family"] or "~",
+                                            item["model"].casefold()))
+
+
+def cloud_model_text(entry):
+    """Einzeilige Textdarstellung eines Pi-Cloud-Modells für `--once`."""
+    label = entry.get("family") or entry.get("provider") or "Cloud"
+    limit = entry.get("context_limit")
+    return (f"Pi-Cloud-Modell {entry.get('model', '?')}  {label}/{entry.get('provider') or '?'}"
+            f"  ctx {limit if limit else 'n/a'}  {'aktiv' if entry.get('active') else 'bereit'}")
+
+
 RUN_IDENTITY_FIELDS = ("session_id", "chat_id", "message_id")
 RUN_IDENTITY_LABELS = {"session_id": "Session", "chat_id": "Chat", "message_id": "Nachricht"}
 

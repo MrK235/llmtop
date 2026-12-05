@@ -20,7 +20,7 @@ FOOTER_TEXT = ("q quit   h help   b bench   r reload   o setup   x sudo   c clea
 from llmtop_metrics import (
     DEFAULT_RUN_HISTORY_LIMIT, HISTORY_COLUMNS, CollectorService, _parse_time, _token_value,
     backfill_context_limits, clear_run_history, compact_tokens, context_values,
-    format_duration, history_header_label, load_run_events, load_run_history, model_for_run,
+    format_duration, history_header_label, pi_cloud_models, load_run_events, load_run_history, model_for_run,
     prefill_cell, run_group_key, run_identity_label, run_timing_detail, snapshot_record,
     sort_run_history, run_source_label, source_label, token_rate, total_tokens, ttft_cell,
     write_history,
@@ -954,6 +954,9 @@ def _draw(scr, st, host, interval):
         # Zeile, damit im Mindestterminal History-Zeilen sichtbar bleiben.
         model_count = len(oll.get("models", []))
         model_text = f"Geladene Modelle: {model_count}"
+        cloud_count = len(pi_cloud_models(displayed_runs, oll.get("models", [])))
+        if cloud_count:
+            model_text += f" + {cloud_count} Pi-Cloud"
         active_runs = displayed_runs
         source_order = ("pi", "open-webui", "hermes", "ollama-cli", "bench")
         compact_groups = [(source, [item for item in active_runs if item.get("source") == source])
@@ -1137,18 +1140,24 @@ def _draw(scr, st, host, interval):
     history_rows = 5
     run_reserved_rows = 6
     model_end = h - 1 - history_rows - 2 - run_reserved_rows
+    # Cloud-Modelle aus Pi (z. B. Claude, ChatGPT) erscheinen als einzeilige
+    # Karten unter den lokal geladenen Ollama-Modellen.
+    cloud_models = pi_cloud_models(displayed_runs, oll.get("models", []))
+    model_name_lengths = ([len(str(model.get("name", "?"))) for model in oll["models"]]
+                          if oll["ok"] and not oll["error"] else [])
+    model_name_lengths += [len(entry["model"]) for entry in cloud_models]
+    model_meta_x = max(16, ((max(model_name_lengths or [0]) + 9) // 8) * 8)
     if not oll["ok"] or oll["error"]:
         _add(scr, row, 0, oll["error"] or "Ollama nicht erreichbar", colors["error"])
         row += 1
     elif not oll["models"]:
-        _add(scr, row, 0, "Kein Modell geladen (/api/ps ist leer)", colors["secondary"])
-        row += 1
+        if not cloud_models:
+            _add(scr, row, 0, "Kein Modell geladen (/api/ps ist leer)", colors["secondary"])
+            row += 1
     else:
         # Alle Modellkarten teilen sich dieselbe Startspalte und feste
         # Metadaten-Spalten; dadurch bleiben Name, Quantisierung, Kontext und
         # Runner unabhängig von Namens- und Kontextlängen untereinander.
-        model_name_lengths = [len(str(model.get("name", "?"))) for model in oll["models"]]
-        model_meta_x = max(16, ((max(model_name_lengths) + 9) // 8) * 8)
         shown_models = 0
         while shown_models < len(oll["models"]) and row + 2 <= model_end:
             row = model_card(row, oll["models"][shown_models], model_meta_x)
@@ -1157,6 +1166,25 @@ def _draw(scr, st, host, interval):
         if remaining_models and row < model_end:
             _add(scr, row, 0, f"… {remaining_models} weitere Modelle ausgeblendet", colors["secondary"])
             row += 1
+    shown_cloud = 0
+    while shown_cloud < len(cloud_models) and row + 1 <= model_end:
+        entry = cloud_models[shown_cloud]
+        _add(scr, row, 0, entry["model"], colors["model_name"])
+        limit = entry.get("context_limit")
+        state = "aktiv" if entry["active"] else "bereit"
+        for offset, value, attr in (
+                (0, entry["family"] or "Cloud", colors["structure"]),
+                (8, entry["provider"][:11], colors["secondary"]),
+                (20, f"ctx {limit if limit else '-'}", colors["secondary"]),
+                (32, f"Pi · {state}",
+                 colors["status_green"] if entry["active"] else colors["secondary"])):
+            _add(scr, row, model_meta_x + offset, value, attr)
+        row += 1
+        shown_cloud += 1
+    if shown_cloud < len(cloud_models) and row < model_end:
+        _add(scr, row, 0, f"… {len(cloud_models) - shown_cloud} weitere Pi-Cloud-Modelle ausgeblendet",
+             colors["secondary"])
+        row += 1
     row += 1
     final_statuses = ("completed", "error", "cancelled")
 

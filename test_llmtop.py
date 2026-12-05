@@ -2143,6 +2143,50 @@ def test_bench_view_from_tui_shows_back_label():
     assert llmtop_bench.new_state('http://x')['quit_label'] == 'Ende'
 
 
+def test_pi_cloud_models_list_claude_and_chatgpt():
+    from llmtop_metrics import cloud_model_family, cloud_model_text, pi_cloud_models
+    assert cloud_model_family('anthropic', 'claude-sonnet-4-5') == 'Claude'
+    assert cloud_model_family('amazon-bedrock', 'us.anthropic.claude-opus-4') == 'Claude'
+    assert cloud_model_family('openai-codex', 'gpt-5.1-codex') == 'ChatGPT'
+    assert cloud_model_family('ollama', 'claude-imitat') is None
+    runs = [
+        {'source': 'pi', 'provider': 'anthropic', 'model': 'claude-sonnet-4-5',
+         'status': 'running', 'run_id': 'a', 'session_id': 's1', 'context_limit': 200000},
+        {'source': 'pi', 'provider': 'openai-codex', 'model': 'gpt-5.1-codex',
+         'status': 'completed', 'run_id': 'b', 'session_id': 's2', 'context_limit': 272000},
+        {'source': 'pi', 'provider': 'ollama', 'model': 'qwen3:4b', 'status': 'running', 'run_id': 'c'},
+        {'source': 'pi', 'provider': 'local', 'model': 'llama3:8b', 'status': 'running', 'run_id': 'd'},
+        {'source': 'open-webui', 'provider': 'anthropic', 'model': 'claude-x', 'status': 'running', 'run_id': 'e'},
+    ]
+    models = pi_cloud_models(runs, [{'name': 'llama3:8b'}])
+    assert [(m['model'], m['family'], m['active']) for m in models] == [
+        ('claude-sonnet-4-5', 'Claude', True), ('gpt-5.1-codex', 'ChatGPT', False)]
+    assert cloud_model_text(models[0]) == ('Pi-Cloud-Modell claude-sonnet-4-5  '
+                                           'Claude/anthropic  ctx 200000  aktiv')
+
+
+def test_tui_shows_pi_claude_model_as_loaded():
+    run = {'schema': 2, 'run_id': 'pi-claude', 'source': 'pi', 'provider': 'anthropic',
+           'model': 'claude-sonnet-4-5', 'status': 'running', 'session_id': 's1',
+           'started_at': '2030-01-01T00:00:00Z', 'context_limit': 200000}
+    screen = _SizedScreen(40, 120)
+    llmtop_tui._draw(screen, _layout_state(runs=[run]), 'http://localhost:11434', 0.5)
+    assert 'Claude' in screen.text and 'Pi · aktiv' in screen.text
+    assert 'ctx 200000' in screen.text
+    assert not any('Kein Modell geladen' in text for text in screen.text)
+    compact = _SizedScreen(20, 60)
+    llmtop_tui._draw(compact, _layout_state(runs=[run]), 'http://localhost:11434', 0.5)
+    assert any('Geladene Modelle: 0 + 1 Pi-Cloud' in text for text in compact.text)
+
+
+def test_pi_adapter_counts_claude_cache_writes():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pi', 'llmtop_run_metrics.ts')
+    with open(path, encoding='utf-8') as handle:
+        source = handle.read()
+    assert 'cache_creation_input_tokens' in source
+    assert 'result.prompt_tokens = input + cacheRead + cacheWrite;' in source
+
+
 def run_all():
     """Führt alle test_*-Funktionen ohne pytest aus (nur Standardbibliothek)."""
     failed = 0

@@ -17,6 +17,12 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.4 — 30.11.2026
+
+- Neu: In Pi verwendete Cloud-Modelle – Claude (`anthropic`, auch Claude-IDs anderer Provider) und wie bisher ChatGPT (`openai`, `openai-codex`) – erscheinen unter „Geladene Modelle“ als einzeilige Karte mit Familie, Provider, Kontextlimit und `Pi · aktiv`/`Pi · bereit`. Grundlage sind die vorhandenen Pi-Runs; Ollama-Modelle und Namen aus `/api/ps` bleiben lokal. Kompaktansicht (`Geladene Modelle: N + K Pi-Cloud`) und `--once` (`Pi-Cloud-Modell …`) zeigen sie ebenfalls; ist Ollama leer, entfällt „Kein Modell geladen“.
+- Fehlerkorrektur Pi-Adapter: Claude-Cache-Writes (`cacheWrite`, `cache_creation_input_tokens`) zählen zu Prompt- und Kontexttoken; vorher wurden Claude-Runs mit Prompt-Caching stark unterschätzt.
+- Tests: 85 Tests, neu für Cloud-Modellerkennung, TUI-/Kompaktanzeige und Claude-Cache-Writes.
+
 ### 2.5.3 — 30.11.2026
 
 - Neu: Taste `b` öffnet aus der Haupt-TUI die Benchmark-Ansicht. Dort führt `q` („q zurück“) wieder in die TUI; ein laufender Benchmark wird wie bisher zuerst mit `q` abgebrochen. Der lokale Collector und die Adapter laufen während des Benchmarks weiter, sodass keine Pi-, Open-WebUI- oder Hermes-Ereignisse verloren gehen. Fehler oder `Strg+C` in der Benchmark-Ansicht führen zurück in die TUI.
