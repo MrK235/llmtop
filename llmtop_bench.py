@@ -303,10 +303,73 @@ def select_tasks(profile="quick", categories=None):
             and (wanted is None or task["category"] in wanted)]
 
 
-def suite_id(tasks):
+# Einstellbare Modellparameter (Weboberfläche): Grenzen und Typen. Werte, die
+# nicht gesetzt sind, entfallen; die Standardwerte ergeben dieselbe Suite-ID wie
+# frühere Versionen, sodass gespeicherte Sitzungen vergleichbar bleiben.
+PARAM_LIMITS = {
+    "temperature": (float, 0.0, 2.0), "top_p": (float, 0.0, 1.0), "top_k": (int, 1, 1000),
+    "min_p": (float, 0.0, 1.0), "repeat_penalty": (float, 0.5, 2.0),
+    "seed": (int, 0, 2 ** 31 - 1), "num_ctx": (int, 256, 1048576),
+}
+NUM_PREDICT_LIMITS = (1, 131072)
+_KEEP_ALIVE_RE = re.compile(r"^(-1|0|\d{1,5}(s|m|h))$")
+
+
+def run_settings(overrides=None):
+    """Normiert Modellparameter; liefert (options, keep_alive, num_predict) oder ValueError.
+
+    `overrides` enthält Optionsfelder (siehe PARAM_LIMITS), `keep_alive` und optional
+    `num_predict` (überschreibt das Ausgabelimit aller Aufgaben). `None` beziehungsweise
+    ein leerer Wert entfernt einen Standardparameter, damit das Modell seinen eigenen
+    Wert verwendet.
+    """
+    options = dict(OPTIONS)
+    keep_alive, num_predict = KEEP_ALIVE, None
+    for key, value in (overrides or {}).items():
+        if key == "keep_alive":
+            text = str(value).strip() if value not in (None, "") else KEEP_ALIVE
+            if not _KEEP_ALIVE_RE.match(text):
+                raise ValueError("keep_alive muss z. B. 10m, 1h, 300s, 0 oder -1 sein")
+            keep_alive = text
+            continue
+        if key == "num_predict":
+            if value in (None, ""):
+                continue
+            try:
+                num_predict = int(value)
+            except (TypeError, ValueError):
+                raise ValueError("num_predict muss eine ganze Zahl sein") from None
+            low, high = NUM_PREDICT_LIMITS
+            if not low <= num_predict <= high:
+                raise ValueError(f"num_predict muss zwischen {low} und {high} liegen")
+            continue
+        if key not in PARAM_LIMITS:
+            raise ValueError(f"Unbekannter Modellparameter: {key}")
+        if value in (None, ""):
+            options.pop(key, None)
+            continue
+        kind, low, high = PARAM_LIMITS[key]
+        try:
+            number = kind(value)
+            if kind is int and float(value) != number:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} muss eine {'ganze ' if kind is int else ''}Zahl sein") from None
+        if not low <= number <= high:
+            raise ValueError(f"{key} muss zwischen {low} und {high} liegen")
+        if isinstance(number, float) and number.is_integer():
+            number = int(number)  # 0.0 == 0: gleiche Werte ergeben dieselbe Suite-ID
+        options[key] = number
+    return options, keep_alive, num_predict
+
+
+def suite_id(tasks, options=None, keep_alive=None, num_predict=None):
     """Inhaltshash über Katalogversion, Optionen und die gewählten Aufgaben."""
-    material = {"version": SUITE_VERSION, "system": SYSTEM_PROMPT, "options": OPTIONS,
-                "keep_alive": KEEP_ALIVE, "tasks": tasks}
+    material = {"version": SUITE_VERSION, "system": SYSTEM_PROMPT,
+                "options": OPTIONS if options is None else options,
+                "keep_alive": keep_alive or KEEP_ALIVE, "tasks": tasks}
+    if num_predict is not None:
+        material["num_predict"] = num_predict
     data = json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(data).hexdigest()
 
@@ -316,11 +379,12 @@ def build_messages(task):
             {"role": "user", "content": task["prompt"]}]
 
 
-def build_payload(model, task):
+def build_payload(model, task, options=None, keep_alive=None, num_predict=None):
     """Identischer /api/chat-Payload für alle Modelle."""
     payload = {"model": model, "messages": build_messages(task), "stream": True,
-               "keep_alive": KEEP_ALIVE,
-               "options": dict(OPTIONS, num_predict=task["num_predict"])}
+               "keep_alive": keep_alive or KEEP_ALIVE,
+               "options": dict(OPTIONS if options is None else options,
+                               num_predict=num_predict or task["num_predict"])}
     if task.get("tools"):
         payload["tools"] = task["tools"]
     return payload
@@ -1088,7 +1152,7 @@ class BenchRunner:
     def __init__(self, host, models, tasks, repeat=1, use_nvidia=True, rapl_reader=None,
                  execute=True, cooldown=0.0, baseline_s=5.0, cancel_event=None,
                  on_event=None, store_path=None, profile="quick", sampler_interval=1.0,
-                 task_timeout=TASK_TIMEOUT, judge_model=None):
+                 task_timeout=TASK_TIMEOUT, judge_model=None, settings=None):
         self.host = llmtop_sources.normalize_host(host)
         self.models = list(models)
         self.tasks = list(tasks)
@@ -1105,6 +1169,7 @@ class BenchRunner:
         self.sampler_interval = sampler_interval
         self.task_timeout = task_timeout
         self.judge_model = judge_model
+        self.options, self.keep_alive, self.num_predict = run_settings(settings)
         self.session = None
         self.sampler = None
 
@@ -1140,9 +1205,11 @@ class BenchRunner:
             "schema": BENCH_SCHEMA, "bench_id": str(uuid.uuid4()),
             "started_at": llmtop_metrics._utc_now(), "finished_at": None, "status": "running",
             "llmtop_version": VERSION,
-            "suite": {"id": suite_id(self.tasks), "version": SUITE_VERSION,
+            "suite": {"id": suite_id(self.tasks, self.options, self.keep_alive, self.num_predict),
+                      "version": SUITE_VERSION,
                       "profile": self.profile, "tasks": [t["id"] for t in self.tasks]},
-            "options": dict(OPTIONS, repeat=self.repeat, execute=self.execute),
+            "options": dict(self.options, repeat=self.repeat, execute=self.execute,
+                            keep_alive=self.keep_alive, num_predict=self.num_predict),
             "host": self.host,
             "hardware": {"cpu": llmtop_sources.cpu_name(), "cores": llmtop_sources.cpu_count(),
                          "gpus": gpus, "ram_gb": _ram_gb(), "ollama_version": version},
@@ -1162,7 +1229,10 @@ class BenchRunner:
         started = time.monotonic()
         try:
             run = llmtop_metrics.run_ollama_request(
-                self.host, "/api/chat", build_payload(model, task), use_nvidia=self.use_nvidia,
+                self.host, "/api/chat",
+                build_payload(model, task, self.options, self.keep_alive,
+                              None if task["id"] == "cold" else self.num_predict),
+                use_nvidia=self.use_nvidia,
                 rapl_reader=self.rapl_reader, echo=False, source="bench",
                 extra={"session_id": bench_id}, collector=collector, cancel_event=self.cancel,
                 timeout=120, max_seconds=self.task_timeout, record_history=record)

@@ -2,20 +2,20 @@
 
 ## Das Projekt
 
-`llmtop` ist eine kleine Python-Terminalanwendung mit `llmtop.py` als Einstieg sowie fünf Kernmodulen für Quellen, Metriken, Adapter, curses-TUI und Benchmark. Sie zeigt über die Ollama-API den Status des geladenen Modells sowie CPU-, RAM-, GPU- und VRAM-Sensoren und bietet `--once`, lokalen Collector, Adapter für Open WebUI, Pi und Hermes Agent sowie einen Benchmark für lokale Ollama-Modelle (`--bench`).
+`llmtop` ist eine kleine Python-Terminalanwendung mit `llmtop.py` als Einstieg sowie sechs Kernmodulen für Quellen, Metriken, Adapter, curses-TUI, Benchmark und Weboberfläche. Sie zeigt über die Ollama-API den Status des geladenen Modells sowie CPU-, RAM-, GPU- und VRAM-Sensoren und bietet `--once`, lokalen Collector, Adapter für Open WebUI, Pi und Hermes Agent sowie einen Benchmark für lokale Ollama-Modelle (`--bench`) und eine lokale Weboberfläche (`--web`).
 
 **Leitprinzip:** Einfachheit durch Standardbibliothek allein — kein pip, keine System-Packages, keine vom Nutzer zu pflegenden Konfigurationsdateien neben `.env` (die vom Onboarding selbst geschriebene `config.json` unter `$XDG_STATE_HOME/llmtop/` ist Zustand, keine Nutzerkonfiguration). Ausgeführt auf jedem Linux out of the box.
 
 ## 1. Grundsätze
 
 ### Ausrichtung und Ziele
-- **Kleine Kernmodule:** `llmtop.py`, `llmtop_sources.py`, `llmtop_metrics.py`, `llmtop_adapters.py`, `llmtop_tui.py` und `llmtop_bench.py` sind die Quellcodedateien im Projektstamm. Keine weitere Aufspaltung ohne konkreten Bedarf.
+- **Kleine Kernmodule:** `llmtop.py`, `llmtop_sources.py`, `llmtop_metrics.py`, `llmtop_adapters.py`, `llmtop_tui.py`, `llmtop_bench.py` und `llmtop_web.py` sind die Quellcodedateien im Projektstamm. Keine weitere Aufspaltung ohne konkreten Bedarf.
 - **Nur Standardbibliothek:** Keine Pip-Abhängigkeiten, keine System-Packages. Sensoren kommen von `/proc`, sysfs oder dem lokalen Binary `nvidia-smi`; weitere externe Aufrufe siehe §2.
 - **Out-of-the-box auf Linux:** Das Projekt läuft ohne Vorinstallation oder Konfiguration außer optionaler `.env` für Collector und Open-WebUI-Adapter. Es muss keine Installation oder Initialisierung stattfinden.
 - **Fehler-tolerant:** Sensoren greifen kettenbasierte Fallbacks (nvidia-smi → sysfs) zurück; fehlende Hardware wird als `n/a` angezeigt statt zu crashen.
 
 ### Architektur-Entscheidungen
-- `llmtop_sources.py` enthält Sensoren und Ollama-Zugriffe, `llmtop_metrics.py` Run-Schema, History und Collector, `llmtop_adapters.py` Onboarding, Diensterkennung und Adapter-Installation (importiert `llmtop_metrics`, nie umgekehrt), `llmtop_tui.py` ausschließlich curses-Rendering und Sampler der Haupt-TUI; `llmtop_bench.py` Aufgabenkatalog, Prüfer, Runner, Auswertung, Textausgabe und die eigene curses-Ansicht des Benchmarks (importiert `llmtop_metrics`, `llmtop_sources` und für Farben `llmtop_tui`, nie umgekehrt); `llmtop.py` bleibt CLI-Einstieg.
+- `llmtop_sources.py` enthält Sensoren und Ollama-Zugriffe, `llmtop_metrics.py` Run-Schema, History und Collector, `llmtop_adapters.py` Onboarding, Diensterkennung und Adapter-Installation (importiert `llmtop_metrics`, nie umgekehrt), `llmtop_tui.py` ausschließlich curses-Rendering und Sampler der Haupt-TUI; `llmtop_bench.py` Aufgabenkatalog, Prüfer, Runner, Auswertung, Textausgabe und die eigene curses-Ansicht des Benchmarks (importiert `llmtop_metrics`, `llmtop_sources` und für Farben `llmtop_tui`, nie umgekehrt); `llmtop_web.py` lokaler HTTP-Server, JSON-API und eingebettete Seite der Weboberfläche (importiert `llmtop_bench`, `llmtop_metrics`, `llmtop_sources` sowie für Live-Runs und History-Gruppierung `llmtop_tui`, nie umgekehrt); `llmtop.py` bleibt CLI-Einstieg.
 - `packaging/build_deb.sh` baut das Debian-Paket aus dem Arbeitsbaum (nur `dpkg-deb`); es enthält ausschließlich Projektdateien, keine Abhängigkeiten außer `python3`. Bei neuen Quelldateien das Skript mit anpassen.
 - Die Verzeichnisse `open_webui/` (Filteradapter `llmtop_run_metrics.py`), `pi/` (`llmtop_run_metrics.ts`) und `hermes/` (Plugin `llmtop-hermes-metrics`) sind reine Verteilungsschichten. Alle Adapter senden dasselbe Schema 2 über den Collector; sie sind nicht Teil der Kernmodule.
 - Sensoren greifen auf Systemressourcen zurück: `/proc/stat` (CPU), `/proc/meminfo` und cgroup (RAM), sysfs/hwmon oder `nvidia-smi` (GPU/VRAM/Power), powercap/RAPL, hwmon oder TCC per D-Bus (CPU-Power). `loadavg()` (`/proc/loadavg`) existiert, wird derzeit aber nicht angezeigt.
@@ -52,7 +52,7 @@
 
 - Keine neuen Dateien im Projektstamm außer den Python-Quelldateien (`llmtop_bench.py` ist eine davon), `test_llmtop.py` und den Dokumenten (`README.md`, `status.md`, `version.md`, `AGENTS.md`).
 - Keine pip-Installationen oder neue System-Packages.
-- Keine Konverter, keine Umstellung auf andere Ausgabeformate neben TUI und `--once`.
+- Keine Konverter, keine Umstellung auf andere Ausgabeformate neben TUI, `--once` und Weboberfläche (`--web`).
 - Keine Änderungen an der sourceset-Kette (nvidia-smi → sysfs), bestehenden Exit-Codes, Tastaturbefehlen oder Refresh-Grenzen (0.2–60 s).
 - Keine destruktiven Git-Befehle wie `reset --hard`, `clean`, erzwungenes Checkout oder Rebase ohne ausdrücklichen Auftrag.
 - Commits, Tags, Branchwechsel und Releases nur nach ausdrücklicher Freigabe; lesende Git-Befehle und `git diff` gehören zum normalen Arbeitsablauf.
@@ -105,4 +105,4 @@ Die vorhandene Suite läuft mit `python3 test_llmtop.py` (nur Standardbibliothek
 ---
 
 **Zusammenfassung in drei Zeilen:**
-Sechs kleine Quelldateien, nur Standardbibliothek, läuft ohne Setup auf jedem aktuellen Linux. Keine Pip-, keine Systempaketinstallationen, keine Konfiguration außer optionaler `.env`. Alle Sensoren mit sysfs-Fallback.
+Sieben kleine Quelldateien, nur Standardbibliothek, läuft ohne Setup auf jedem aktuellen Linux. Keine Pip-, keine Systempaketinstallationen, keine Konfiguration außer optionaler `.env`. Alle Sensoren mit sysfs-Fallback.

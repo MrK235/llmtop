@@ -8,11 +8,12 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.4** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.8** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
-Text-Snapshot. Run-Daten bleiben datensparsam: Prompts, Antworten und Tooldaten
+Text-Snapshot; `--web` stellt dieselben Daten samt Benchmark als lokale
+Weboberfläche bereit. Run-Daten bleiben datensparsam: Prompts, Antworten und Tooldaten
 werden nicht gespeichert. Einzige Ausnahme sind die gekürzten Antworten auf die
 festen Benchmark-Aufgaben in `bench.jsonl` (siehe [Benchmark](#benchmark-für-lokale-modelle)).
 
@@ -61,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.4_all.deb
+sudo apt install ./llmtop_2.5.8_all.deb
 llmtop --version
 ```
 
@@ -92,6 +93,9 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--bench-list` | gespeicherte Benchmark-Sitzungen auflisten |
 | `--bench-show ID` | Bericht einer Sitzung ausgeben (`last` oder ID-Präfix) |
 | `--bench-rejudge ID` | gespeicherte Antworten nachträglich mit `--bench-judge` bewerten |
+| `--web` | lokale Weboberfläche mit Monitor, Runs und Benchmark starten (siehe [Weboberfläche](#weboberfläche)) |
+| `--web-bind ADRESSE` | Bind-Adresse der Weboberfläche; Standard `127.0.0.1` |
+| `--web-port PORT` | Port der Weboberfläche; Standard `11436` (`0` wählt einen freien Port) |
 | `--collector` | lokalen Collector als blockierenden Dienst starten |
 | `--collector-bind ADRESSE` | Collector-Bind-Adresse; Standard `127.0.0.1` |
 | `--collector-port PORT` | Collector-Port; Standard `11435` |
@@ -115,8 +119,8 @@ python3 llmtop.py --generate '{"model":"qwen3.5:4b","prompt":"Hallo"}'
 python3 llmtop.py --emit event.json
 ```
 
-`--energy-rapl-sudo` ist ausschließlich mit `--chat`, `--generate` oder `--bench`
-erlaubt; die `--bench-*`-Optionen gelten nur zusammen mit `--bench`. Ohne TTY
+`--energy-rapl-sudo` ist ausschließlich mit `--chat`, `--generate`, `--bench` oder `--web`
+erlaubt; `--web-bind` und `--web-port` gelten nur zusammen mit `--web`; die `--bench-*`-Optionen gelten nur zusammen mit `--bench`. Ohne TTY
 beendet sich der normale Vollbildmodus mit Exit-Code `1`; verwende dann `--once`.
 `--chat` und `--generate` lesen das JSON direkt aus dem Argument, mit `@DATEI`
 aus einer Datei oder mit `-` von stdin.
@@ -347,6 +351,65 @@ Die Ergebniskennung erhält der Prüfprozess über stdin, und die gemeldete Zahl
 bestandener Tests wird auf die Testanzahl begrenzt. Das ist keine vollständige
 Isolation; `--bench-no-exec` prüft Code nur auf Syntax.
 
+## Weboberfläche
+
+```bash
+python3 llmtop.py --web                       # http://localhost:11436/
+python3 llmtop.py --web --web-port 8080 --no-nvidia
+```
+
+`--web` startet einen lokalen HTTP-Server aus der Standardbibliothek
+(`llmtop_web.py`) und blockiert bis `Strg+C`. Die Seite ist vollständig
+eingebettet und lädt keine externen Ressourcen; sie funktioniert offline und
+folgt dem Farbschema der TUI (Cyan für Struktur, abgestufte Auslastungsfarben,
+Grün/Gelb/Rot für Temperatur und Status) in einem hellen und dunklen Modus.
+
+| Bereich | Inhalt |
+|---|---|
+| Monitor (`1`) | nur aktuelle Daten, keine vergangenen Runs: Panel **Status** mit den aktuellen Werten als Balken (CPU, CPU-Power, Temperatur, RAM, jede GPU mit Last, VRAM, Temperatur und Power); Panel **Aktueller Run** mit Kennzahlen (Laufzeit, TTFT, Prompt, Ausgabe, Tok/s, Kontext, Energie) und Liniendiagrammen über die Laufzeit des Runs (Ausgabe-Tokens, Tok/s, GPU-Last, Leistung GPU+CPU), bei mehreren aktiven Runs umschaltbar; geladene Ollama-Modelle mit VRAM-/RAM-Aufteilung und Entladezeit; Panel **Verlauf** über die volle Breite mit Liniendiagrammen der letzten zwei Minuten (CPU-Last, RAM, GPU-Last, VRAM, CPU-/GPU-Power, CPU-/GPU-Temperatur; nur vorhandene Quellen, feste Skalen) |
+| Runs (`2`) | sortier- und filterbare Run-History (bis 500 Runs) mit Kennzahlen zu Tokens, Kontext, Tok/s, Prefill, TTFT, Dauer und Energie, gruppiert wie in der TUI; Klick auf einen Run öffnet alle Details |
+| Benchmark (`3`, `b`) | Ergebnisliste links (mit „+ Neuer Lauf“ und laufendem Benchmark; Sitzungen nach Tagen gruppiert, je Sitzung Uhrzeit, Profil, Suite-ID, Status, die besten drei Modelle mit Qualitätsbalken, Qualität und Tok/s, Aufgaben, Modellzahl, Dauer, Judge, Hinweise und angepasste Parameter), Hauptbereich mit drei Ansichten: **Neuer Lauf** (Modelltabelle mit Parametergröße, Quantisierung, Größe, maximalem Kontext, Fähigkeiten und VRAM-Hinweis; Aufgaben und Ablauf; Modellparameter eingeklappt unter **Erweiterte Einstellungen**, die Kopfzeile nennt geänderte Werte auch im geschlossenen Zustand; Laufzeitschätzung), **Laufender Benchmark** (Fortschritt, Aufgabenprotokoll, Sensoren, Abbrechen) und **Ergebnis** (sortierbare Rangliste, Vergleich zur vorherigen Sitzung gleicher Suite, verwendete Modellparameter, Kategorie-Matrix, Aufgabendetails samt gespeicherter Antwort; „Einstellungen übernehmen“ lädt Modelle, Aufgaben und Parameter in einen neuen Lauf) |
+
+Sensoren werden jede Sekunde, Ollama alle zwei Sekunden in eigenen Threads
+gelesen. Wie die TUI startet `--web` bei Bedarf den lokalen Collector, damit
+Adapter-Runs live erscheinen. Ein Benchmark läuft über denselben Runner wie
+`--bench` und wird in `bench.jsonl` gespeichert; je Server läuft höchstens ein
+Benchmark gleichzeitig. Esc schließt das Detailfenster.
+
+Die Graphen zum aktuellen Run verwenden nur gemeldete und gemessene Werte:
+Laufzeit, GPU-Last und Leistung werden während des Runs jede Sekunde erfasst,
+die Energie daraus aufsummiert (mit `~` gekennzeichnet, bis der Run einen
+eigenen Messwert liefert). Ausgabe-Tokens und Tok/s erscheinen als Verlauf, wenn
+die Quelle sie live meldet (Adapter von Open WebUI, Pi und Hermes); direkte
+Runs (`--chat`, `--generate`, Benchmark) melden Tokens erst am Ende.
+
+Modellparameter im Benchmark (Weboberfläche): `temperature` (0–2), `top_p`
+(0–1), `top_k` (1–1000), `min_p` (0–1), `repeat_penalty` (0,5–2), `seed`,
+`num_ctx` (256–1048576), `num_predict` (überschreibt das Ausgabelimit aller
+Aufgaben; leer = Wert je Aufgabe) und `keep_alive` (z. B. `10m`, `1h`, `0`,
+`-1`). Standard sind die festen Werte des Katalogs (`temperature 0`, `top_p 1`,
+`seed 42`, `num_ctx 8192`, `keep_alive 10m`); ein geleertes Feld überlässt den
+Wert dem Modell. Alle Modelle eines Laufs erhalten dieselben Parameter.
+Abweichende Werte ergeben eine eigene Suite-ID, sodass nur Sitzungen mit
+gleichen Einstellungen verglichen werden; die Standardwerte behalten die
+bisherige Suite-ID. Die Sitzung speichert die verwendeten Parameter; die
+Sitzungsliste markiert angepasste Läufe mit „Param.“.
+
+Die Run-History im Bereich Runs gruppiert mit
+derselben Logik wie die TUI: Open WebUI nach Chat-ID, Pi nach Session, Hermes
+nach Lineage beziehungsweise Session, Benchmark-Runs nach Sitzung; Runs ohne
+solche Kennung bleiben einzeln. Die Gruppenzeile (`▸`, `Modell ×N`) zeigt die
+Werte des neuesten Runs, Dauer und Energie als Summe; ein Klick klappt die
+Einzelruns auf, „alle aufklappen“ öffnet alle Gruppen. „Details“ zeigt
+Gruppensummen und die Tokens je Run als Balkendiagramm (Prompt/Ausgabe).
+
+Schutz: Standardmäßig lauscht der Server nur auf `127.0.0.1`. Anfragen mit
+fremdem `Host`-Header werden abgewiesen (Schutz vor DNS-Rebinding); das Starten
+und Abbrechen eines Benchmarks verlangt das zufällige Sitzungstoken der
+ausgelieferten Seite. Mit `--web-bind 0.0.0.0` ist die Oberfläche bewusst im
+Netzwerk erreichbar, ohne Anmeldung – nur in vertrauenswürdigen Netzen
+verwenden.
+
 ## Collector und Adapter
 
 ### Collector
@@ -564,6 +627,7 @@ sie sperren gleichzeitige Schreibzugriffe mehrerer llmtop-Prozesse (`fcntl.flock
 | `llmtop_adapters.py` | Onboarding, Diensterkennung sowie Installation der Open-WebUI-, Pi- und Hermes-Adapter |
 | `llmtop_tui.py` | curses-Rendering und Sampler (Sensor- und Ollama-Thread) |
 | `llmtop_bench.py` | Benchmark: Aufgabenkatalog, Prüfer, Runner, Judge, Textbericht und curses-Ansicht |
+| `llmtop_web.py` | lokale Weboberfläche (`--web`): HTTP-Server, JSON-API und eingebettete Seite |
 | `open_webui/llmtop_run_metrics.py` | Open-WebUI-Filter (Test: `open_webui/test_llmtop_run_metrics.py`) |
 | `pi/llmtop_run_metrics.ts` | Pi-Adapter |
 | `hermes/llmtop-hermes-metrics/` | natives Hermes-Plugin (`plugin.yaml`, `__init__.py`) |
@@ -581,7 +645,7 @@ sie sperren gleichzeitige Schreibzugriffe mehrerer llmtop-Prozesse (`fcntl.flock
 Die kleinsten Projektprüfungen sind:
 
 ```bash
-python3 -m py_compile llmtop.py llmtop_sources.py llmtop_metrics.py llmtop_adapters.py llmtop_tui.py llmtop_bench.py
+python3 -m py_compile llmtop.py llmtop_sources.py llmtop_metrics.py llmtop_adapters.py llmtop_tui.py llmtop_bench.py llmtop_web.py
 python3 llmtop.py --version
 python3 llmtop.py --once
 python3 llmtop.py --once --no-nvidia

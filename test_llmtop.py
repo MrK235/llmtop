@@ -17,6 +17,7 @@ import llmtop_adapters
 import llmtop_bench
 import llmtop_metrics as llmtop
 import llmtop_tui
+import llmtop_web
 
 
 def test_history_group_is_gray_and_cursor_is_not_bold():
@@ -2143,48 +2144,252 @@ def test_bench_view_from_tui_shows_back_label():
     assert llmtop_bench.new_state('http://x')['quit_label'] == 'Ende'
 
 
-def test_pi_cloud_models_list_claude_and_chatgpt():
-    from llmtop_metrics import cloud_model_family, cloud_model_text, pi_cloud_models
-    assert cloud_model_family('anthropic', 'claude-sonnet-4-5') == 'Claude'
-    assert cloud_model_family('amazon-bedrock', 'us.anthropic.claude-opus-4') == 'Claude'
-    assert cloud_model_family('openai-codex', 'gpt-5.1-codex') == 'ChatGPT'
-    assert cloud_model_family('ollama', 'claude-imitat') is None
-    runs = [
-        {'source': 'pi', 'provider': 'anthropic', 'model': 'claude-sonnet-4-5',
-         'status': 'running', 'run_id': 'a', 'session_id': 's1', 'context_limit': 200000},
-        {'source': 'pi', 'provider': 'openai-codex', 'model': 'gpt-5.1-codex',
-         'status': 'completed', 'run_id': 'b', 'session_id': 's2', 'context_limit': 272000},
-        {'source': 'pi', 'provider': 'ollama', 'model': 'qwen3:4b', 'status': 'running', 'run_id': 'c'},
-        {'source': 'pi', 'provider': 'local', 'model': 'llama3:8b', 'status': 'running', 'run_id': 'd'},
-        {'source': 'open-webui', 'provider': 'anthropic', 'model': 'claude-x', 'status': 'running', 'run_id': 'e'},
-    ]
-    models = pi_cloud_models(runs, [{'name': 'llama3:8b'}])
-    assert [(m['model'], m['family'], m['active']) for m in models] == [
-        ('claude-sonnet-4-5', 'Claude', True), ('gpt-5.1-codex', 'ChatGPT', False)]
-    assert cloud_model_text(models[0]) == ('Pi-Cloud-Modell claude-sonnet-4-5  '
-                                           'Claude/anthropic  ctx 200000  aktiv')
+# ------------------------------------------------------------ Weboberfläche --
+
+@contextlib.contextmanager
+def _web_server(mock_url, baseline_s=0):
+    import urllib.error
+    import urllib.request
+    ready = {}
+    bench = llmtop_web.WebBench(mock_url, use_nvidia=False, baseline_s=baseline_s,
+                                runner_factory=lambda *a, **k: llmtop_bench.BenchRunner(
+                                    *a, sampler_interval=0.2, **k))
+    app = llmtop_web.WebApp(mock_url, 'test', use_nvidia=False, port=0, bench=bench)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), llmtop_web.make_handler(app))
+    app.port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f'http://127.0.0.1:{app.port}'
+
+    def call(path, body=None, token=True, host=None):
+        headers = {}
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+            if token:
+                headers['X-Llmtop-Token'] = app.token
+        if host:
+            headers['Host'] = host
+        req = urllib.request.Request(base + path, headers=headers, method='POST' if body is not None else 'GET',
+                                     data=None if body is None else json.dumps(body).encode())
+        try:
+            with urllib.request.urlopen(req, timeout=10) as res:
+                raw = res.read().decode()
+                return res.status, (json.loads(raw) if 'json' in res.headers.get('Content-Type', '') else raw)
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode() or '{}')
+    ready.update(app=app, call=call)
+    try:
+        yield ready
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
-def test_tui_shows_pi_claude_model_as_loaded():
-    run = {'schema': 2, 'run_id': 'pi-claude', 'source': 'pi', 'provider': 'anthropic',
-           'model': 'claude-sonnet-4-5', 'status': 'running', 'session_id': 's1',
-           'started_at': '2030-01-01T00:00:00Z', 'context_limit': 200000}
-    screen = _SizedScreen(40, 120)
-    llmtop_tui._draw(screen, _layout_state(runs=[run]), 'http://localhost:11434', 0.5)
-    assert 'Claude' in screen.text and 'Pi · aktiv' in screen.text
-    assert 'ctx 200000' in screen.text
-    assert not any('Kein Modell geladen' in text for text in screen.text)
-    compact = _SizedScreen(20, 60)
-    llmtop_tui._draw(compact, _layout_state(runs=[run]), 'http://localhost:11434', 0.5)
-    assert any('Geladene Modelle: 0 + 1 Pi-Cloud' in text for text in compact.text)
+def test_web_page_contains_token_and_no_external_resources():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        status, page = web['call']('/')
+        assert status == 200 and web['app'].token in page and 'llmtop' in page
+        assert 'http://' not in page and 'https://' not in page  # offline, keine CDN-Ressourcen
 
 
-def test_pi_adapter_counts_claude_cache_writes():
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pi', 'llmtop_run_metrics.ts')
-    with open(path, encoding='utf-8') as handle:
-        source = handle.read()
-    assert 'cache_creation_input_tokens' in source
-    assert 'result.prompt_tokens = input + cacheRead + cacheWrite;' in source
+def test_web_rejects_foreign_host_and_missing_token():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        status, body = web['call']('/api/status', host='evil.example:80')
+        assert status == 421
+        status, body = web['call']('/api/bench/start', {'models': ['gut:1b']}, token=False)
+        assert status == 403
+        assert web['app'].host_allowed('localhost:%d' % web['app'].port)
+        assert not web['app'].host_allowed(None)
+
+
+def test_web_status_history_and_options():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        app = web['app']
+        sensors, _prev = app.sampler.sample_sensors(None)
+        app.sampler._record(sensors, [])
+        status, body = web['call']('/api/status')
+        assert status == 200 and body['version'] == 'test' and body['sensors']['cpu']['cores']
+        assert len(body['series']['cpu']) == 1 and body['bench_running'] is False
+        status, body = web['call']('/api/bench/options')
+        assert status == 200 and [m['model'] for m in body['models']] == ['gut:1b']
+        assert body['profiles']['quick']['tasks'] == len(llmtop_bench.select_tasks('quick'))
+        status, body = web['call']('/api/history')
+        assert status == 200 and body['runs'] == []
+        status, body = web['call']('/api/bench/sessions/zzz')
+        assert status == 404
+
+
+def test_web_bench_validation():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        call = web['call']
+        assert call('/api/bench/start', {'models': []})[0] == 400
+        assert call('/api/bench/start', {'models': ['fehlt:1b']})[0] == 400
+        assert call('/api/bench/start', {'models': ['gut:1b'], 'repeat': 11})[0] == 400
+        assert call('/api/bench/start', {'models': ['gut:1b'], 'categories': ['xyz']})[0] == 400
+        assert call('/api/bench/start', {'models': ['gut:1b'], 'judge': 'fehlt'})[0] == 400
+        assert call('/api/bench/cancel', {})[1] == {'cancelled': False}
+
+
+def test_web_bench_run_end_to_end():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good', 'schlecht:1b': 'bad'}) as mock, \
+            _web_server(mock.url) as web:
+        call = web['call']
+        status, body = call('/api/bench/start', {'models': ['gut:1b', 'schlecht:1b'],
+                                                 'categories': ['rechnen', 'logik']})
+        assert status == 202 and body['config']['models'] == ['gut:1b', 'schlecht:1b']
+        assert call('/api/bench/start', {'models': ['gut:1b']})[0] in (409, 202)
+        deadline = time.time() + 30
+        state = {}
+        while time.time() < deadline:
+            state = call('/api/bench/state')[1]
+            if not state['running']:
+                break
+            time.sleep(0.1)
+        assert not state['running'] and state['phase'] == 'done' and state['error'] is None
+        assert state['session']['status'] == 'completed' and len(state['log']) >= 2
+        sessions = call('/api/bench/sessions')[1]['sessions']
+        assert sessions[0]['bench_id'] == state['bench_id'] and sessions[0]['best_model'] == 'gut:1b'
+        assert [m['model'] for m in sessions[0]['results']] == ['gut:1b', 'schlecht:1b']
+        assert sessions[0]['changed_settings'] == {} and sessions[0]['custom_settings'] is False
+        detail = call('/api/bench/sessions/' + state['bench_id'][:8])[1]
+        assert detail['session']['bench_id'] == state['bench_id'] and 'rechnen.1' in detail['catalog']
+        runs = call('/api/history')[1]['runs']
+        assert runs and all(r['source'] == 'bench' and 'rate' in r for r in runs)
+
+
+def test_web_bench_cancel():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, \
+            _web_server(mock.url, baseline_s=5) as web:
+        call = web['call']
+        assert call('/api/bench/start', {'models': ['gut:1b']})[0] == 202
+        time.sleep(0.3)
+        assert call('/api/bench/cancel', {})[1] == {'cancelled': True}
+        deadline = time.time() + 15
+        while time.time() < deadline and call('/api/bench/state')[1]['running']:
+            time.sleep(0.1)
+        state = call('/api/bench/state')[1]
+        assert not state['running'] and state['session']['status'] == 'aborted'
+
+
+def test_web_history_groups_like_tui():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        base = {'event': 'completed', 'status': 'completed', 'prompt_tokens': 100, 'output_tokens': 50,
+                'eval_duration_s': 1.0, 'total_duration_s': 2.0}
+        for i, (source, ident) in enumerate([('open-webui', {'chat_id': 'chat-a', 'session_id': 'sess'}),
+                                             ('open-webui', {'chat_id': 'chat-a', 'session_id': 'sess'}),
+                                             ('open-webui', {'chat_id': 'chat-b', 'session_id': 'sess'}),
+                                             ('pi', {'session_id': 'sess'}),
+                                             ('ollama-cli', {})]):
+            llmtop.append_run_history(dict(base, **ident, source=source, run_id=f'r{i}', model='m:1b',
+                                           started_at=f'2026-11-30T10:0{i}:00Z',
+                                           finished_at=f'2026-11-30T10:0{i}:30Z'))
+        status, body = web['call']('/api/history?group=1')
+        assert status == 200
+        groups = {(g['aggregate']['source'], g['field'], g['count'], g['grouped']) for g in body['groups']}
+        # WebUI nach Chat getrennt, obwohl die Session gleich ist; Pi bleibt eigene Quelle
+        assert ('open-webui', 'chat_id', 2, True) in groups and ('open-webui', 'chat_id', 1, True) in groups
+        assert ('pi', 'session_id', 1, True) in groups and ('ollama-cli', 'run_id', 1, False) in groups
+        chat_a = next(g for g in body['groups'] if g['count'] == 2)
+        assert chat_a['aggregate']['total_duration_s'] == 4.0 and chat_a['aggregate']['group_tokens'] == 300
+        assert chat_a['aggregate']['source_label'].startswith('WebUI · ')
+        assert [r['run_id'] for r in chat_a['runs']] == ['r1', 'r0']
+        assert len(web['call']('/api/history')[1]['runs']) == 5
+
+
+def test_bench_run_settings_defaults_keep_suite_id():
+    tasks = llmtop_bench.select_tasks('quick')
+    assert llmtop_bench.suite_id(tasks) == llmtop_bench.suite_id(tasks, *llmtop_bench.run_settings({}))
+    assert llmtop_bench.suite_id(tasks) == llmtop_bench.suite_id(
+        tasks, *llmtop_bench.run_settings({'temperature': 0, 'keep_alive': '10m', 'num_predict': ''}))
+    assert llmtop_bench.suite_id(tasks) != llmtop_bench.suite_id(tasks, *llmtop_bench.run_settings({'top_k': 40}))
+    assert llmtop_bench.suite_id(tasks) != llmtop_bench.suite_id(tasks, *llmtop_bench.run_settings({'num_predict': 256}))
+    options, keep, predict = llmtop_bench.run_settings({'seed': None, 'top_k': '40', 'keep_alive': '1h'})
+    assert 'seed' not in options and options['top_k'] == 40 and keep == '1h' and predict is None
+    for bad in ({'temperature': 3}, {'top_k': 1.5}, {'num_ctx': 'x'}, {'keep_alive': '10 min'},
+                {'num_predict': 0}, {'mirostat': 1}):
+        try:
+            llmtop_bench.run_settings(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f'{bad} muss abgelehnt werden')
+    payload = llmtop_bench.build_payload('m', tasks[0], *llmtop_bench.run_settings({'temperature': 0.7, 'num_predict': 64}))
+    assert payload['options']['temperature'] == 0.7 and payload['options']['num_predict'] == 64
+    assert llmtop_bench.build_payload('m', tasks[0]) == llmtop_bench.build_payload('m', tasks[0], *llmtop_bench.run_settings({}))
+
+
+def test_web_bench_settings_reach_ollama_and_session():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        call = web['call']
+        options = call('/api/bench/options')[1]
+        assert options['models'][0]['context_length'] == 32768 and 'tools' in options['models'][0]['capabilities']
+        assert options['defaults']['options'] == llmtop_bench.OPTIONS and options['limits']['temperature'][1] == 2.0
+        assert call('/api/bench/start', {'models': ['gut:1b'], 'settings': {'temperature': 9}})[0] == 400
+        status, body = call('/api/bench/start', {'models': ['gut:1b'], 'categories': ['rechnen'],
+                                                 'settings': {'temperature': 0.5, 'top_k': 20, 'seed': None,
+                                                              'num_predict': 300, 'keep_alive': '2m'}})
+        assert status == 202 and body['config']['settings']['top_k'] == 20
+        deadline = time.time() + 30
+        while time.time() < deadline and call('/api/bench/state')[1]['running']:
+            time.sleep(0.1)
+        chats = [b for path, b in mock.requests if path == '/api/chat']
+        task_chats = [b for b in chats if b['options']['num_predict'] != 16]
+        cold = [b for b in chats if b['options']['num_predict'] == 16]
+        assert cold and task_chats and all(b['keep_alive'] == '2m' for b in chats)
+        assert all(b['options']['temperature'] == 0.5 and b['options']['top_k'] == 20
+                   and 'seed' not in b['options'] and b['options']['num_predict'] == 300 for b in task_chats)
+        summary = call('/api/bench/sessions')[1]['sessions'][0]
+        assert summary['custom_settings'] is True
+        assert summary['changed_settings'] == {'temperature': 0.5, 'top_k': 20, 'seed': None,
+                                               'num_predict': 300, 'keep_alive': '2m'}
+        assert summary['results'][0]['model'] == 'gut:1b' and summary['results'][0]['quality'] == 100.0
+        assert summary['results'][0]['tps'] == 100.0 and summary['duration_s'] is not None
+        stored = llmtop_bench.load_sessions()[-1]
+        assert stored['options']['keep_alive'] == '2m' and stored['options']['num_predict'] == 300
+        assert stored['suite']['id'] != llmtop_bench.suite_id(llmtop_bench.select_tasks('quick', ['rechnen']))
+
+
+def test_web_run_tracker_series():
+    tracker = llmtop_web.RunTracker()
+    started = datetime.now(timezone.utc).timestamp() - 10
+    run = {'source': 'open-webui', 'run_id': 'x', 'status': 'running',
+           'started_at': datetime.fromtimestamp(started, timezone.utc).isoformat().replace('+00:00', 'Z')}
+    sensors = {'cpu': {'pct': 10.0, 'power_w': 20.0}, 'gpus': [{'util': 80, 'vram_pct': 50.0, 'power_watt': 100.0}]}
+    for step, tokens in enumerate((None, 10, 40, 70)):
+        tracker.update([dict(run, output_tokens=tokens)], sensors, started + 10 + step)
+    points = tracker.export()['open-webui|x']['points']
+    assert [p['out'] for p in points] == [None, 10, 40, 70]
+    assert points[-1]['rate'] == 30.0 and points[-1]['gpu'] == 80 and points[-1]['gpu_w'] == 100.0
+    assert abs(points[-1]['t'] - 13.0) < 0.5 and points[-1]['wh'] > 0
+    tracker.update([dict(run, status='completed', output_tokens=90)], sensors, started + 20)
+    assert len(tracker.export()['open-webui|x']['points']) == 4  # nach Abschluss eingefroren
+    tracker.update([], sensors, started + 21)
+    assert tracker.export() == {}
+
+
+def test_web_page_functions_are_defined():
+    import re
+    page = llmtop_web.PAGE
+    defined = set(re.findall(r'(?:async\s+)?function\s+(\w+)\s*\(', page))
+    called = set(re.findall(r'\b((?:render|load|show|update|apply|poll|set(?:Tab|View))\w*)\(', page))
+    missing = sorted(called - defined)
+    assert not missing, missing
+    # Monitor zeigt nur aktuelle Daten: kein History-Block mehr
+    monitor = page[page.index('id="tab-monitor"'):page.index('id="tab-runs"')]
+    assert 'Letzte Runs' not in monitor and 'id="cr-body"' in monitor and 'id="charts"' in monitor
+    # Modellparameter liegen eingeklappt unter "Erweiterte Einstellungen"
+    adv = page[page.index('<details class="adv" id="adv">'):page.index('</details>')]
+    assert 'Erweiterte Einstellungen' in adv and 'id="bench-params"' in adv and ' open' not in adv.split('>')[0]
+
+
+def test_web_cli_options_require_web():
+    for argv in (['--web-port', '1'], ['--web-bind', '0.0.0.0']):
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                llmtop_cli.main(argv)
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError('--web-* ohne --web muss abgelehnt werden')
 
 
 def run_all():

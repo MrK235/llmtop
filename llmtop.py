@@ -10,7 +10,7 @@ import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.5.4"  # Single Source of Truth; History in version.md
+VERSION = "2.5.8"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -182,6 +182,32 @@ def open_bench_from_tui(host, use_nvidia):
         return 1
 
 
+def run_web(host, bind, port, use_nvidia, rapl_sudo=False):
+    """Startet die lokale Weboberfläche samt lokalem Collector (falls möglich)."""
+    import llmtop_web
+    from llmtop_adapters import ensure_local_collector
+    collector = rapl_reader = None
+    try:
+        try:
+            collector = ensure_local_collector()
+        except (OSError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Collector nicht gestartet: %s", exc)
+        if rapl_sudo:
+            from llmtop_sources import PrivilegedRaplReader
+            rapl_reader = PrivilegedRaplReader.start(os.path.abspath(__file__))
+        status = collector.status() if collector else None
+        return llmtop_web.serve(host, VERSION, bind, port, use_nvidia=use_nvidia,
+                                rapl_reader=rapl_reader, collector_status=status)
+    except (OSError, PermissionError, ValueError) as exc:
+        sys.stderr.write(f"Weboberfläche fehlgeschlagen: {type(exc).__name__}: {exc}\n")
+        return 2
+    finally:
+        if rapl_reader is not None:
+            rapl_reader.stop()
+        if collector is not None:
+            collector.stop()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="llmtop", description="LLM Terminal Monitor für Ollama")
     ap.add_argument("--version", action="version", version=f"llmtop {VERSION}")
@@ -198,6 +224,7 @@ def main(argv=None):
     request_group.add_argument("--bench-list", action="store_true", help="gespeicherte Benchmark-Sitzungen auflisten")
     request_group.add_argument("--bench-show", metavar="ID", help="Ergebnisbericht einer Sitzung ('last' oder ID-Präfix)")
     request_group.add_argument("--bench-rejudge", metavar="ID", help="gespeicherte Antworten einer Sitzung nachträglich mit --bench-judge bewerten")
+    request_group.add_argument("--web", action="store_true", help="lokale Weboberfläche mit Monitor, Runs und Benchmark starten")
     ap.add_argument("--bench-judge", metavar="MODELL", help="Judge-Modell für offene Aufgaben (getrennt von der Qualität)")
     ap.add_argument("--bench-models", metavar="A,B", help="Modelle für --bench (kommagetrennt oder 'all')")
     ap.add_argument("--bench-categories", metavar="X,Y", help="Kategorien einschränken; Standard alle")
@@ -205,6 +232,8 @@ def main(argv=None):
     ap.add_argument("--bench-repeat", type=int, metavar="N", help="Wiederholungen je Aufgabe (1-10); Standard 1")
     ap.add_argument("--bench-no-exec", action="store_true", help="Code-Aufgaben nicht ausführen, nur Syntax prüfen")
     ap.add_argument("--bench-cooldown", type=float, metavar="S", help="Pause in Sekunden zwischen Modellen")
+    ap.add_argument("--web-bind", metavar="ADRESSE", help="Bind-Adresse der Weboberfläche (Default 127.0.0.1)")
+    ap.add_argument("--web-port", type=int, metavar="PORT", help="Port der Weboberfläche (Default 11436)")
     ap.add_argument("--collector-bind", help="Collector-Bind-Adresse (Default 127.0.0.1)")
     ap.add_argument("--collector-port", type=int, help="Collector-Port (Default 11435)")
     ap.add_argument("--once", action="store_true", help="ein Einzel-Snapshot, kein Vollbild")
@@ -219,8 +248,12 @@ def main(argv=None):
     setup_group.add_argument("--discover", action="store_true", help="lokale, Docker- und LAN-Instanzen anzeigen")
     setup_group.add_argument("--reset-setup", action="store_true", help="gespeicherte Onboarding-Konfiguration entfernen")
     args = ap.parse_args(argv)
-    if args.energy_rapl_sudo and not (args.chat or args.generate or args.bench):
-        ap.error("--energy-rapl-sudo ist nur mit --chat, --generate oder --bench möglich")
+    if args.energy_rapl_sudo and not (args.chat or args.generate or args.bench or args.web):
+        ap.error("--energy-rapl-sudo ist nur mit --chat, --generate, --bench oder --web möglich")
+    if (args.web_bind is not None or args.web_port is not None) and not args.web:
+        ap.error("--web-bind und --web-port sind nur mit --web möglich")
+    if args.web_port is not None and not 0 <= args.web_port <= 65535:
+        ap.error("--web-port muss zwischen 0 und 65535 liegen")
     bench_options = (args.bench_models, args.bench_categories, args.bench_profile, args.bench_repeat,
                      args.bench_no_exec or None, args.bench_cooldown)
     if args.bench_judge is not None and not (args.bench or args.bench_rejudge):
@@ -236,7 +269,7 @@ def main(argv=None):
         ap.error("--bench-cooldown muss zwischen 0 und 3600 Sekunden liegen")
     is_tui = not (args.install_open_webui_adapter or args.install_hermes_adapter or args.collector or args.emit
                   or args.chat or args.generate or args.once or args.rapl_helper
-                  or args.bench or args.bench_list or args.bench_show or args.bench_rejudge
+                  or args.bench or args.bench_list or args.bench_show or args.bench_rejudge or args.web
                   or args.setup or args.discover or args.reset_setup)
     bench_interactive = bool(args.bench and not args.once and sys.stdin.isatty() and sys.stdout.isatty())
     is_tui = is_tui or bench_interactive
@@ -333,6 +366,8 @@ def main(argv=None):
         except (OSError, PermissionError, ValueError, urllib.error.URLError) as exc:
             sys.stderr.write(f"Ollama-Run fehlgeschlagen: {type(exc).__name__}: {exc}\n")
             return 2
+    if args.web:
+        return run_web(host, args.web_bind, args.web_port, not args.no_nvidia, args.energy_rapl_sudo)
     if args.bench_list or args.bench_show or args.bench or args.bench_rejudge:
         import llmtop_bench
         if args.bench_list:

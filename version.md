@@ -17,11 +17,42 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.8 — 01.12.2026
+
+- Weboberfläche, Benchmark „Neuer Lauf“: Die Modellparameter liegen eingeklappt unter **Erweiterte Einstellungen**. Die Kopfzeile zeigt auch geschlossen, welche Werte angepasst sind („2 angepasst · temperature 0.7 · seed Modell“); der Zustand bleibt im Browser gespeichert, „Einstellungen übernehmen“ öffnet den Bereich bei angepassten Parametern. Aufgaben und Ablauf teilen sich die frei gewordene Breite.
+- Ergebnisliste: breiter (390 px, ab 1280 px Fensterbreite 340 px) und nach Tagen gruppiert (Heute, Gestern, Datum). Jede Sitzung zeigt Uhrzeit, Profil, Suite-ID, Status, die besten drei Modelle mit Qualitätsbalken, Qualität und Median-Tok/s, „+ n weitere“, Aufgaben × Wiederholungen, Modellzahl, Dauer, Judge, Anzahl der Hinweise sowie angepasste Parameter.
+- API: `/api/bench/sessions` liefert je Sitzung zusätzlich `results` (je Modell Qualität, Judge, Tok/s, TTFT, Energie, Zeit), `duration_s`, `repeat`, `warnings`, `gpus`, `settings` und `changed_settings`.
+- Ergebnis: Kopfkacheln mit Dauer und kompakterer Schrift; auf schmalen Bildschirmen entfällt der Vergleichshinweis in der Kopfzeile.
+- Tests: 94 Tests; erweitert um die neuen Sitzungsfelder (Reihenfolge der Modelle, geänderte Parameter) und den eingeklappten Bereich.
+
+### 2.5.7 — 01.12.2026
+
+- Weboberfläche, Monitor: zeigt nur noch aktuelle Daten. „Letzte Runs“ entfällt (bleibt im Bereich Runs). Neu angeordnet: Status links, rechts **Aktueller Run** und Ollama, darunter **Verlauf** über die volle Breite.
+- Neu: Panel **Aktueller Run** mit Kennzahlen (Laufzeit, TTFT, Prompt, Ausgabe, Tok/s, Kontext mit Balken, Energie) und vier Liniendiagrammen über die Laufzeit des Runs: Ausgabe-Tokens, Tok/s, GPU-Last, Leistung GPU+CPU. Mehrere aktive Runs sind umschaltbar. Der Server führt dafür je Live-Run eine Zeitreihe (`RunTracker`, bis 30 min); Tokens nur aus Meldungen der Quelle, Energie bis zum eigenen Messwert aus gemessener Leistung aufsummiert (`~`).
+- Neu: einstellbare Modellparameter für Benchmarks aus der Weboberfläche (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`, `num_ctx`, `num_predict`, `keep_alive`) mit Validierung (`llmtop_bench.run_settings`). Standardwerte ergeben die bisherige Suite-ID; abweichende Werte eine eigene. Gespeichert in `options` der Sitzung; die Sitzungsliste markiert angepasste Läufe, das Ergebnis zeigt die Parameter, „Einstellungen übernehmen“ lädt sie in einen neuen Lauf. Hinweise bei `num_ctx` über der Modellgrenze und unter 8192 mit Langkontext-Aufgaben.
+- Benchmark-Ansicht neu angeordnet: kompakte, mitlaufende Sitzungsleiste (passt in die Fensterhöhe, scrollt intern) und Hauptbereich mit den Ansichten Neuer Lauf, Laufender Benchmark und Ergebnis. „Neuer Lauf“ zeigt die Modelle als Tabelle mit Details aus `/api/show` (maximaler Kontext, Fähigkeiten) und passt bei 1280×720 ohne Scrollen ins Bild.
+- Fehlerkorrektur: `0.0` und `0` (bzw. `1.0`/`1`) gelten als gleicher Parameterwert und ändern die Suite-ID nicht. Unerwartete Fehler bei POST-Anfragen liefern HTTP 500 statt eines Verbindungsabbruchs. Mobil kein horizontaler Überlauf durch die Kontext-Kachel.
+- Tests: 94 Tests, neu für Parametervalidierung und unveränderte Suite-ID, Parameter in Ollama-Payload und Sitzung über die Web-API, Run-Zeitreihen sowie eine statische Prüfung, dass alle aufgerufenen Funktionen der Seite definiert sind.
+
+### 2.5.6 — 30.11.2026
+
+- Weboberfläche, Monitor: Hardware-Metriken getrennt in **Status** (nur Balken und aktuelle Werte; System- und GPU-Abschnitt in einem Panel) und **Verlauf** (nur Liniendiagramme). Balken und Linien werden nicht mehr gemischt; auch die Sensorspalte des laufenden Benchmarks zeigt nur noch Balken.
+- Verlauf: eigene Diagramme für CPU-Last, RAM, GPU-Last, VRAM, CPU-/GPU-Power und neu CPU-/GPU-Temperatur, jeweils mit fester Zeitachse (−2 min bis jetzt, rechts bündig), fester Y-Skala (0–100 % bzw. °C, Power bis zur Grenze gerundet), Rasterlinien und Achsenbeschriftung; Messlücken unterbrechen die Linie. Diagramme ohne Quelle entfallen; bei mehreren GPUs Maximum bzw. Summe (beschriftet). Mobil zweispaltig.
+- Fehlerkorrektur: Die Kategorie-Zähler im Benchmark-Formular erhielten durch eine Klassenkollision fälschlich einen Rahmen; „Letzte Runs“ im Monitor wurde rechts abgeschnitten (TTFT- und Details-Spalte dort entfallen, Gruppendetails bleiben im Bereich Runs).
+
+### 2.5.5 — 30.11.2026
+
+- Weboberfläche: Die Run-History (Bereich Runs und „Letzte Runs“ im Monitor) gruppiert jetzt wie die TUI – Open WebUI nach Chat-ID, Pi nach Session, Hermes nach Lineage/Session, Benchmark-Runs nach Sitzung. Der Server nutzt dafür `build_history_groups` der TUI, sodass beide Ansichten identisch gruppieren. Gruppenzeilen (`▸`, `Modell ×N`) zeigen die Werte des neuesten Runs sowie Summen für Dauer und Energie; Klick klappt auf, „alle aufklappen“/„alle zuklappen“ schaltet alle Gruppen; „Details“ zeigt Gruppensummen und ein Balkendiagramm der Tokens je Run. Filter und Sortierung wirken auf Gruppen, Kennzahlen weiter auf Einzelruns.
+- API: `/api/history?group=1` liefert die Gruppen; ohne Parameter bleibt die flache Liste.
+- Tests: 90 Tests, neu für die Gruppierung über die Web-API (WebUI-Chats trotz gleicher Session getrennt, Summen, Reihenfolge).
+
 ### 2.5.4 — 30.11.2026
 
-- Neu: In Pi verwendete Cloud-Modelle – Claude (`anthropic`, auch Claude-IDs anderer Provider) und wie bisher ChatGPT (`openai`, `openai-codex`) – erscheinen unter „Geladene Modelle“ als einzeilige Karte mit Familie, Provider, Kontextlimit und `Pi · aktiv`/`Pi · bereit`. Grundlage sind die vorhandenen Pi-Runs; Ollama-Modelle und Namen aus `/api/ps` bleiben lokal. Kompaktansicht (`Geladene Modelle: N + K Pi-Cloud`) und `--once` (`Pi-Cloud-Modell …`) zeigen sie ebenfalls; ist Ollama leer, entfällt „Kein Modell geladen“.
-- Fehlerkorrektur Pi-Adapter: Claude-Cache-Writes (`cacheWrite`, `cache_creation_input_tokens`) zählen zu Prompt- und Kontexttoken; vorher wurden Claude-Runs mit Prompt-Caching stark unterschätzt.
-- Tests: 85 Tests, neu für Cloud-Modellerkennung, TUI-/Kompaktanzeige und Claude-Cache-Writes.
+- Neu: `--web` startet eine lokale Weboberfläche (neues Modul `llmtop_web.py`, nur Standardbibliothek) mit drei Bereichen: Monitor (CPU, Power, Temperatur, RAM, GPUs mit Verlaufslinien, geladene Modelle, aktuelle und letzte Runs), Runs (sortier- und filterbare Run-History mit Kennzahlen und Detailansicht) und Benchmark (Auswahl, Laufzeitschätzung, Live-Fortschritt mit Abbruch, Sitzungsliste, Rangliste mit Vergleich, Kategorie-Matrix, Aufgabendetails mit gespeicherter Antwort). Tasten `1`/`2`/`3` bzw. `b` wechseln die Bereiche.
+- Neu: `--web-bind` (Standard `127.0.0.1`) und `--web-port` (Standard `11436`); `--energy-rapl-sudo` ist zusätzlich mit `--web` erlaubt.
+- Sicherheit: Host-Header-Prüfung gegen DNS-Rebinding, Sitzungstoken für schreibende Endpunkte, begrenzte Anfragegröße und restriktive Content-Security-Policy.
+- `packaging/build_deb.sh` enthält `llmtop_web.py`.
+- Tests: 89 Tests, neu für Seite ohne externe Ressourcen, Host-/Token-Schutz, Status-, History- und Options-Endpunkte, Startvalidierung, vollständigen Benchmark-Lauf und Abbruch über die API sowie die `--web-*`-Optionsprüfung.
 
 ### 2.5.3 — 30.11.2026
 
