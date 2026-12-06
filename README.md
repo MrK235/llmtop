@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.13** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.14** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.13_all.deb
+sudo apt install ./llmtop_2.5.14_all.deb
 llmtop --version
 ```
 
@@ -187,7 +187,9 @@ verfügbaren Powerwerte weiterhin an.
 - mehrere DRM-GPUs bleiben sichtbar und werden über PCI-Bus-ID bzw. sysfs
   zusammengeführt
 - NVIDIA bevorzugt `nvidia-smi`; AMD nutzt amdgpu-sysfs; Intel verwendet
-  bekannte i915-/xe- und generische GT-Busy-Dateien
+  bekannte i915-/xe- und generische GT-Busy-Dateien; fehlen sie (typisch bei
+  Intel-iGPUs), wird die Auslastung aus der RC6-Ruhezeit (`rc6_residency_ms`)
+  genähert, die erste Messung bleibt `n/a`
 - GPU-Auslastung, Temperatur, VRAM und verfügbare Powerwerte
 - GPU1-/APU-Power wird nicht doppelt als GPU-Leistung angezeigt, wenn sie
   bereits die CPU-Power liefert

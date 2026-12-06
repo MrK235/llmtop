@@ -17,6 +17,11 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.14 — 06.12.2026
+
+- Intel-iGPUs: Fehlt `gt_busy_percent`, wird die GPU-Auslastung aus der RC6-Ruhezeit (`card*/power/rc6_residency_ms`, ersatzweise `card*/gt/gt*/rc6_residency_ms`) genähert; die erste Messung bleibt `n/a`. Nur auf Basis des sysfs-Layouts geprüft, nicht an echter Intel-Hardware.
+- Tests: RC6-Auslastung gegen ein nachgebautes sysfs.
+
 ### 2.5.13 — 06.12.2026
 
 - Benchmark: Leistung und Temperatur werden je Modell angezeigt, soweit Sensoren vorhanden sind. Der Systemsampler erfasst zusätzlich CPU-Power und CPU-Temperatur; die Zusammenfassung enthält `gpu_power_med_w`, `cpu_power_med_w`, `gpu_temp_max_c` und `cpu_temp_max_c` (Median der Aufgaben-Mittelwerte beziehungsweise Höchstwert).

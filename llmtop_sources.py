@@ -912,6 +912,35 @@ def _gpu_util(device):
     return None
 
 
+_RC6_STATE = {}
+
+
+def _intel_rc6_util(card):
+    """Näherung der Intel-iGPU-Auslastung aus der RC6-Ruhezeit (None ohne Zähler).
+
+    i915/xe bieten oft kein `gt_busy_percent`; `rc6_residency_ms` zählt die Zeit im
+    Ruhezustand. Auslastung = 100 % minus Ruhezeitanteil seit der letzten Messung,
+    die erste Messung liefert daher None.
+    """
+    if not card:
+        return None
+    paths = [os.path.join(card, "power", "rc6_residency_ms")]
+    paths += sorted(glob.glob(os.path.join(card, "gt", "gt*", "rc6_residency_ms")))
+    values = [_to_int(_read_text(path)) for path in paths if os.path.exists(path)]
+    values = [value for value in values if value is not None]
+    if not values:
+        return None
+    # card/power und gt/gt0 zeigen oft denselben Zähler; bei mehreren GTs gilt der Mittelwert.
+    rc6, now = sum(values) / len(values), time.monotonic()
+    previous = _RC6_STATE.get(card)
+    _RC6_STATE[card] = (now, rc6)
+    if previous is None or now <= previous[0]:
+        return None
+    elapsed_ms = (now - previous[0]) * 1000.0
+    idle = max(0.0, min(1.0, (rc6 - previous[1]) / elapsed_ms))
+    return round(100.0 * (1.0 - idle))
+
+
 def _gpu_hwmon_dirs(device):
     device_real = os.path.realpath(device)
     cached = _GPU_HWMON_DIR_CACHE.get(device_real)
@@ -1005,7 +1034,7 @@ def _sysfs_gpu_layout():
         name = (_read_text(os.path.join(device, "product_name")) or
                 (f"{vendor} {pci_name}" if pci_name else None) or
                 (f"{vendor} GPU ({fallback_id})" if fallback_id else f"{vendor} GPU"))
-        layout.append({"device": device, "name": name, "source": "sysfs",
+        layout.append({"device": device, "card": _card, "name": name, "source": "sysfs",
                        "pci_id": pci_id, "vendor": vendor, "driver": driver})
     _SYSFS_GPU_SIGNATURE = signature
     _SYSFS_GPU_LAYOUT = layout
@@ -1017,10 +1046,12 @@ def sysfs_gpus():
     for static in _sysfs_gpu_layout():
         device = static["device"]
         busy = _gpu_util(device)
+        if busy is None and static.get("vendor") == "Intel":
+            busy = _intel_rc6_util(static.get("card"))
         mem_used, mem_total, vram_pct = _read_vram(device)
         temp_c, temp_source, power_watt, power_limit = _gpu_hwmon_values(device)
         gpus.append({
-            **{key: value for key, value in static.items() if key != "device"},
+            **{key: value for key, value in static.items() if key not in ("device", "card")},
             "util": busy, "mem_used": mem_used, "mem_total": mem_total,
             "vram_pct": vram_pct, "power_watt": power_watt, "power_limit": power_limit,
             "temp_c": temp_c, "temp_source": temp_source,

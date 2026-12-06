@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.13** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.14** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -82,7 +82,7 @@ konsistente Balken, Abstände und eine globale Farbsyntax. Die Sensorquellen
 werden herstellerübergreifend zusammengeführt: mehrere DRM-GPUs bleiben
 sichtbar, NVIDIA wird per PCI-Bus-ID mit sysfs abgeglichen, AMD nutzt amdgpu-
 sysfs, Intel i915/xe bekannte GT-Dateien und Temperaturen/Power werden über
-zugeordnete hwmon-Geräte ergänzt. Fehlende Einzelwerte bleiben `n/a`; eine
+zugeordnete hwmon-Geräte ergänzt. Intel-iGPUs ohne `gt_busy_percent` erhalten eine genäherte Auslastung aus `rc6_residency_ms` (ungeprüft an echter Intel-Hardware); Temperatur, Power und VRAM bleiben dort meist `n/a`. Fehlende Einzelwerte bleiben `n/a`; eine
 Power-Prozentanzeige wird nur bei echter gemeldeter Leistungsgrenze berechnet. Struktur ist Cyan,
 Statuswerte und Temperaturen verwenden Grün/Gelb/Rot, Sekundärinfos sind
 gedimmt. Auslastungsbalken verwenden Grün unter 30 %, Amber von 30 bis 59 %,

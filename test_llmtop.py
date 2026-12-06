@@ -16,6 +16,7 @@ import llmtop as llmtop_cli
 import llmtop_adapters
 import llmtop_bench
 import llmtop_metrics as llmtop
+import llmtop_sources
 import llmtop_tui
 import llmtop_web
 
@@ -1493,6 +1494,34 @@ def test_bench_summary_energy_efficiency():
     entries[1]['metrics']['energy_j'] = None
     summary = llmtop_bench.summarize_model(entries)
     assert summary['energy_wh'] is None and summary['quality_per_wh'] is None
+
+
+def test_intel_igpu_util_from_rc6_residency():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, 'power'))
+        counter = os.path.join(tmp, 'power', 'rc6_residency_ms')
+        clock = [100.0]
+        real = llmtop_sources.time.monotonic
+        llmtop_sources.time.monotonic = lambda: clock[0]
+        try:
+            llmtop_sources._RC6_STATE.clear()
+            assert llmtop_sources._intel_rc6_util(tmp) is None  # ohne Zähler
+            open(counter, 'w').write('1000')
+            assert llmtop_sources._intel_rc6_util(tmp) is None  # erste Messung
+            clock[0] += 2.0
+            open(counter, 'w').write('1500')  # 500 ms Ruhe in 2000 ms: 75 % ausgelastet
+            assert llmtop_sources._intel_rc6_util(tmp) == 75
+            clock[0] += 1.0
+            open(counter, 'w').write('2000')  # 500 ms Ruhe in 1000 ms: 50 %
+            assert llmtop_sources._intel_rc6_util(tmp) == 50
+            clock[0] += 1.0
+            open(counter, 'w').write('3000')
+            assert llmtop_sources._intel_rc6_util(tmp) == 0  # 1000 ms Ruhe in 1000 ms
+            assert llmtop_sources._intel_rc6_util(None) is None
+        finally:
+            llmtop_sources.time.monotonic = real
+            llmtop_sources._RC6_STATE.clear()
 
 
 def test_bench_summary_power_and_temperature_with_cpu_fallback():
