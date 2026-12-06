@@ -2497,13 +2497,13 @@ def test_bench_think_setting_is_normalized_and_sent():
 
 def test_bench_presets_are_valid_and_overridable():
     assert list(llmtop_bench.PRESETS) == ['standard', 'ohne-denken', 'mit-denken', 'belastbar',
-                                          'streuung', 'schnelltest']
+                                          'streuung', 'schwer', 'schnelltest']
     tasks = llmtop_bench.select_tasks('quick')
     for name, preset in llmtop_bench.PRESETS.items():
         plan = llmtop_bench.apply_preset(name)
         llmtop_bench.run_settings(plan['settings'])  # gültige Werte
         assert 1 <= plan['repeat'] <= 10 and 0 <= plan['cooldown'] <= 3600, name
-        assert plan['profile'] in ('quick', 'full') and preset['label'] and preset['info'], name
+        assert plan['profile'] in llmtop_bench.PROFILES and preset['label'] and preset['info'], name
         for category in plan['categories'] or ():
             assert category in llmtop_bench.CATEGORIES, name
     # standard ändert weder Suite-ID noch Payload.
@@ -3043,6 +3043,243 @@ def test_web_page_uses_wide_layout():
     # Verlauf steht in der rechten Spalte neben dem Status-Panel
     assert monitor.index('id="charts"') < monitor.rindex('</div>\n </div>\n</section>')
     assert 'g-result' in page and 'col-source_label' in page and '.heat th{white-space:normal' in page
+
+
+# ------------------------------------------------------------ Profil hard --
+# Referenzantworten: müssen 1,0 ergeben; Fehlantworten müssen Teilpunkte liefern.
+HARD_DURATION_REF = '''```python
+import re
+def parse_duration(text: str) -> int:
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("leer")
+    units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    order = "dhms"
+    pos = -1
+    total = 0
+    rest = text.strip().lower()
+    parts = re.findall(r"\\s*(\\d+)\\s*([a-z])\\s*", rest)
+    if "".join(n + u for n, u in parts) != re.sub(r"\\s+", "", rest):
+        raise ValueError("ungültig")
+    for number, unit in parts:
+        if unit not in units or order.index(unit) <= pos:
+            raise ValueError("Einheit")
+        pos = order.index(unit)
+        total += int(number) * units[unit]
+    return total
+```'''
+
+HARD_ROMAN_REF = '''```python
+_VALUES = [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
+           (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")]
+def to_roman(n: int) -> str:
+    if not isinstance(n, int) or not 1 <= n <= 3999:
+        raise ValueError(n)
+    out = []
+    for value, sym in _VALUES:
+        while n >= value:
+            out.append(sym); n -= value
+    return "".join(out)
+def from_roman(s: str) -> int:
+    if not isinstance(s, str) or not s:
+        raise ValueError(s)
+    s = s.upper()
+    total, i = 0, 0
+    for value, sym in _VALUES:
+        while s.startswith(sym, i):
+            total += value; i += len(sym)
+    if i != len(s) or total < 1 or total > 3999 or to_roman(total) != s:
+        raise ValueError(s)
+    return total
+```'''
+
+HARD_TOP_WORDS_REF = '''```python
+import re
+from collections import Counter
+def top_words(text: str, k: int) -> list:
+    if k <= 0:
+        return []
+    found = re.findall(r"[^\\W\\d_]+", text)
+    counts = Counter(w.lower() for w in found)
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
+```'''
+
+HARD_GOOD = {
+    "h.rechnen.1": "Rechnung …\nA1: 204\nA2: 192\nA3: 228,48",
+    "h.rechnen.2": "A1: 3,6\nA2: 4,5\nA3: 10",
+    "h.rechnen.3": "A1: 200\nA2: 5.150\nA3: 5.463,64",
+    "h.logik.1": ("HÄUSER: Anton=1, Berta=4, Carl=2, Dora=3, Emil=5\n"
+                  "GETRÄNKE: Anton=Wasser, Berta=Milch, Carl=Tee, Dora=Saft, Emil=Kaffee"),
+    "h.logik.2": "REIHENFOLGE: Klein, Fischer, Graf, Ivanova, Huber, Jansen",
+    "h.logik.3": "ZUORDNUNG: A=Lügnerin, B=ehrlich, C=Lügnerin, D=ehrlich",
+    "h.fakten.1": "A1: Wolfram\nA2: Astana\nA3: Wolfgang Amadeus Mozart\nA4: unbekannt",
+    "h.fakten.2": "A1: Werner Heisenberg\nA2: 720\nA3: Zinn\nA4: unbekannt",
+    "h.fakten.3": "A1: 1949\nA2: Guido van Rossum\nA3: 206\nA4: Moldau",
+    "h.code.1": HARD_DURATION_REF, "h.code.2": HARD_ROMAN_REF, "h.code.3": HARD_TOP_WORDS_REF,
+    "h.json.1": ('{"rechnungsnummer": "R-2026-0815", "datum": "2026-03-07", "kunde": {"name": '
+                 '"Müller & Söhne GmbH", "ort": "Kassel"}, "positionen": [{"artikel": "Schrauben M6", '
+                 '"menge": 500, "einzelpreis": 0.12}, {"artikel": "Dübel 8 mm", "menge": 200, '
+                 '"einzelpreis": 0.09}], "summe_netto": 78, "waehrung": "EUR"}'),
+    "h.json.2": ('{"termine": [{"titel": "Zahnarzt", "datum": "2026-01-29", "uhrzeit": "16:15", '
+                 '"dauer_min": 60}, {"titel": "Teamrunde", "datum": "2026-02-03", "uhrzeit": "08:30", '
+                 '"dauer_min": 45}, {"titel": "Workshop", "datum": "2026-02-10", "uhrzeit": "14:00", '
+                 '"dauer_min": 90}]}'),
+    "h.json.3": ('{"name": "Jonas Weber", "geburtsjahr": 1986, "telefon": null, "email": '
+                 '"j.weber@example.org", "sprachen": ["de", "en", "fr"], "newsletter": false}'),
+    "h.anweisung.1": ("Leise fallen bunte Blätter vom Baum\nAstern leuchten im kühlen Morgenlicht\n"
+                      "Unter allen Bäumen liegt Nebel\nBald ruht der Garten im Frost"),
+    "h.anweisung.2": "1. ATHEN\n2. MADRID\n3. PARIS\n4. ROM\n5. WIEN\nENDE",
+    "h.anweisung.3": ("Wasserstoff liefert pro Kilogramm etwa 33 Kilowattstunden Energie. Allerdings "
+                      "kostet seine Herstellung viel Energie aus Strom. Wird er künftig günstiger?"),
+    "h.zusammenfassen.1": ("- Umsatz stieg um 6 Prozent auf 3,2 Millionen Euro.\n"
+                           "- Ab April liefert zusätzlich ein Lieferant aus Polen Eichenholz.\n"
+                           "- Lackieranlage erst im Juni entschieden; ab Mai zwei Tage mobil arbeiten."),
+    "h.zusammenfassen.2": ("Das Kundenportal der Stadtwerke fiel 47 Minuten aus, weil ein fehlerhaftes "
+                           "Zertifikat eingespielt wurde. Künftig werden Wartungen erst nach einem Test "
+                           "in einer separaten Umgebung freigegeben und ein automatischer Prüflauf "
+                           "kontrolliert nachts die Zertifikate, was 18 000 Euro kostet."),
+    "h.langkontext.1": "Nord 1 240 plus Süd 860.\nSUMME: 2100",
+    "h.langkontext.2": "DATUM: 19. Mai",
+    "h.langkontext.3": "A1: 3318-QA\nA2: 6071-RB\nA3: 1185-TM",
+    "h.werkzeug.3": "391",
+    "h.schreiben.1": (
+        "Sehr geehrter Herr Lang,\n\n"
+        "vielen Dank für Ihre Bewerbung als Projektleitung IT und das Interesse an unserem Unternehmen. "
+        "Wir haben Ihre Unterlagen sorgfältig geprüft und uns die Entscheidung in diesem Verfahren wirklich nicht leicht gemacht.\n\n"
+        "Nach reiflicher Abwägung haben wir uns für eine andere Person entschieden, deren Erfahrung "
+        "noch genauer zu den aktuellen Anforderungen der Stelle passt. Diese Entscheidung ist keine "
+        "Bewertung Ihrer fachlichen Qualifikation.\n\n"
+        "Ihre Unterlagen werden wir innerhalb von 30 Tagen löschen. Für Ihren weiteren beruflichen "
+        "Weg wünschen wir Ihnen viel Erfolg und alles Gute.\n\n"
+        "Mit freundlichen Grüßen\nAnna Berger\nPersonalabteilung"),
+    "h.schreiben.2": (
+        "Mit dem Talweg 28 bist du auf Tagestouren und im Alltag gut ausgestattet. Das Volumen von "
+        "28 Liter bietet Platz für Jacke, Proviant und Trinkflasche, ohne dass der Rucksack sperrig wirkt.\n\n"
+        "Mit nur 950 Gramm trägt er sich leicht, und das wasserabweisende Material schützt deine "
+        "Sachen bei einem Schauer. Gepolsterte Träger und ein atmungsaktives Rückenteil sorgen auch auf längeren Strecken und an warmen Tagen für angenehmen Komfort.\n\n"
+        "- 28 Liter Volumen mit Hauptfach und Deckelfach\n- 950 Gramm leicht\n"
+        "- wasserabweisendes Außenmaterial\n- gepolsterte, verstellbare Schultergurte"),
+}
+HARD_TOOL_GOOD = {
+    "h.werkzeug.1": [{"function": {"name": "get_weather", "arguments": {"city": "Berlin", "unit": "celsius"}}},
+                     {"function": {"name": "get_weather", "arguments": {"city": "München", "unit": "celsius"}}}],
+    "h.werkzeug.2": [{"function": {"name": "set_timer", "arguments": {"minutes": 12, "label": "Pizza"}}}],
+    "h.werkzeug.4": [{"function": {"name": "convert_currency",
+                                   "arguments": {"amount": 250.0, "from_currency": "EUR", "to_currency": "USD"}}}],
+}
+HARD_BAD = {
+    "h.rechnen.1": "A1: 204\nA2: 192\nA3: 242,76",
+    "h.logik.1": ("HÄUSER: Anton=1, Berta=4, Carl=2, Dora=3, Emil=5\n"
+                  "GETRÄNKE: Anton=Saft, Berta=Milch, Carl=Tee, Dora=Wasser, Emil=Kaffee"),
+    "h.fakten.1": "A1: Wolfram\nA2: Astana\nA3: Mozart\nA4: Haruki Murakami",
+    "h.code.1": "```python\ndef parse_duration(text):\n    return int(text.rstrip('s'))\n```",
+    "h.json.2": ('{"termine": [{"titel": "Teamrunde", "datum": "2026-02-03", "uhrzeit": "08:30", '
+                 '"dauer_min": 45}]}'),
+    "h.anweisung.3": "Wasserstoff ist Energie. Allerdings ist er teuer und braucht Energie und Energie.",
+    "h.langkontext.2": "DATUM: 12. Mai",
+}
+
+
+def test_hard_profile_selects_own_suite_and_keeps_old_suite_ids():
+    hard = llmtop_bench.select_tasks('hard')
+    assert len(hard) == 29 and all(t['id'].startswith('h.') for t in hard)
+    assert {t['category'] for t in hard} == set(llmtop_bench.CATEGORIES)
+    assert all(len([t for t in hard if t['category'] == c]) >= 2 for c in llmtop_bench.CATEGORIES)
+    assert not any(t['id'].startswith('h.') for t in llmtop_bench.select_tasks('full'))
+    assert [t['id'] for t in llmtop_bench.select_tasks('hard', ['logik'])] == ['h.logik.1', 'h.logik.2', 'h.logik.3']
+    # quick/full unverändert: gleiche Suite-IDs wie vor dem Profil hard
+    assert llmtop_bench.suite_id(llmtop_bench.select_tasks('quick')).startswith('2639f4bd2705')
+    assert llmtop_bench.suite_id(llmtop_bench.select_tasks('full')).startswith('be7f33490e9f')
+    assert llmtop_bench.suite_id(hard) != llmtop_bench.suite_id(llmtop_bench.select_tasks('full'))
+    assert llmtop_bench.apply_preset('schwer')['profile'] == 'hard'
+
+
+def test_hard_references_score_full_and_wrong_answers_partial():
+    tasks = {t['id']: t for t in llmtop_bench.HARD_SUITE}
+    assert set(HARD_GOOD) | set(HARD_TOOL_GOOD) == set(tasks)
+    for task_id, task in tasks.items():
+        if task_id in HARD_TOOL_GOOD:
+            result = llmtop_bench.check_task(task, {'text': '', 'tool_calls': HARD_TOOL_GOOD[task_id]})
+        else:
+            result = llmtop_bench.check_task(task, HARD_GOOD[task_id])
+        assert result['score'] == 1.0, (task_id, result)
+    for task_id, answer in HARD_BAD.items():
+        score = llmtop_bench.check_task(tasks[task_id], answer)['score']
+        assert score is not None and score < 1.0, (task_id, score)
+    partial = [llmtop_bench.check_task(tasks[t], HARD_BAD[t])['score'] for t in
+               ('h.rechnen.1', 'h.logik.1', 'h.fakten.1', 'h.code.1', 'h.json.2')]
+    assert all(0.0 < value < 1.0 for value in partial), partial
+    one_call = llmtop_bench.check_task(tasks['h.werkzeug.1'],
+                                       {'text': '', 'tool_calls': HARD_TOOL_GOOD['h.werkzeug.1'][:1]})
+    assert one_call['score'] == 0.5
+    extra = llmtop_bench.check_task(tasks['h.werkzeug.2'], {'text': '', 'tool_calls':
+                                    HARD_TOOL_GOOD['h.werkzeug.2'] + HARD_TOOL_GOOD['h.werkzeug.4']})
+    assert extra['score'] == 0.5 and 'überzählig' in extra['reason']
+    abstain = llmtop_bench.check_task(tasks['h.werkzeug.3'], {'text': '', 'tool_calls': HARD_TOOL_GOOD['h.werkzeug.2']})
+    assert abstain['score'] == 0.0 and 'unnötiger' in abstain['reason']
+
+
+def test_hard_logic_puzzles_have_unique_solutions():
+    from itertools import permutations, product
+    people = ['Anton', 'Berta', 'Carl', 'Dora', 'Emil']
+    drinks = ['Kaffee', 'Tee', 'Saft', 'Wasser', 'Milch']
+    found = []
+    for house in permutations(range(1, 6)):
+        h = dict(zip(people, house))
+        if (h['Anton'] not in (1, 5) or h['Berta'] <= h['Carl'] or h['Dora'] != 3
+                or abs(h['Emil'] - 3) == 1 or h['Anton'] > h['Emil']):
+            continue
+        for d in permutations(drinks):
+            drink = dict(zip(people, d))
+            who = {v: k for k, v in drink.items()}
+            if (h[who['Tee']] == 2 and drink['Emil'] == 'Kaffee' and drink['Dora'] != 'Wasser'
+                    and abs(h[who['Milch']] - h[who['Kaffee']]) == 1):
+                found.append((h, drink))
+    assert len(found) == 1 and found[0][1]['Anton'] == 'Wasser' and found[0][0]['Berta'] == 4
+    names = ['Fischer', 'Graf', 'Huber', 'Ivanova', 'Jansen', 'Klein']
+    orders = [o for o in permutations(names) if (lambda p: p['Graf'] < p['Huber']
+              and p['Ivanova'] == p['Fischer'] + 2 and p['Klein'] in (0, 5)
+              and abs(p['Jansen'] - p['Huber']) == 1 and p['Fischer'] != 0 and p['Huber'] == 4
+              and p['Jansen'] > p['Huber'])({n: i for i, n in enumerate(o)})]
+    assert orders == [('Klein', 'Fischer', 'Graf', 'Ivanova', 'Huber', 'Jansen')]
+    truth = [t for t in product([True, False], repeat=4)
+             if t == (not t[1], t[0] == t[2], sum(t) == 1, (not t[0]) and (not t[2]))]
+    assert truth == [(False, True, False, True)]
+
+
+def test_hard_payload_uses_messages_context_and_exception_tests():
+    tasks = {t['id']: t for t in llmtop_bench.HARD_SUITE}
+    chain = llmtop_bench.build_payload('m', tasks['h.werkzeug.2'])
+    assert [m['role'] for m in chain['messages']] == ['system', 'user', 'assistant', 'tool']
+    assert chain['messages'][3]['tool_name'] == 'get_recipe' and len(chain['tools']) == 4
+    long_task = llmtop_bench.build_payload('m', tasks['h.langkontext.3'])
+    assert long_task['options']['num_ctx'] == 32768
+    assert llmtop_bench.build_payload('m', tasks['h.langkontext.1'], dict(llmtop_bench.OPTIONS, num_ctx=65536))['options']['num_ctx'] == 65536
+    assert llmtop_bench.build_payload('m', tasks['h.rechnen.1'])['options']['num_ctx'] == 8192
+    result = llmtop_bench.run_python_tests(
+        'def f(x):\n    if x < 0:\n        raise ValueError(x)\n    return x\n',
+        [['f(1)', '1'], ['f(-1)', '!ValueError'], ['f(2)', '!ValueError'], ['f(-1)', '!TypeError']])
+    assert result['passed'] == 2 and result['status'] == 'ok'
+
+
+def test_ceiling_note_suggests_hard_profile():
+    session = _bench_session()
+    for model in session['models']:
+        model['summary']['quality'] = 100.0
+    assert 'Profil hard' in llmtop_bench.ceiling_note(session)
+    session['suite']['profile'] = 'hard'
+    assert 'auch im Profil hard' in llmtop_bench.ceiling_note(session)
+    session['models'][0]['summary']['quality'] = 80.0
+    session['models'][1]['summary']['quality'] = 70.0
+    assert llmtop_bench.ceiling_note(session) is None
+    session['models'][0]['summary']['quality'] = 99.5
+    session['models'][1]['summary']['quality'] = 99.0
+    assert any('Decke erreicht' in line for line in llmtop_bench.format_results(session))
+    state = _bench_state()
+    assert llmtop_bench.handle_select_key(state, ord('p')) is None and state['profile'] == 'full'
+    llmtop_bench.handle_select_key(state, ord('p'))
+    assert state['profile'] == 'hard'
+    llmtop_bench.handle_select_key(state, ord('p'))
+    assert state['profile'] == 'quick'
 
 
 def test_web_cli_options_require_web():

@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.20** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.21** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -21,7 +21,8 @@ Oberfläche wurde gegen einen Mock-Ollama mit Chromium geprüft (hell, dunkel,
 390 px Breite); ein Lauf mit echten Modellen steht noch aus.
 
 `llmtop --bench` führt einen festen, versionierten Aufgabenkatalog (10 Kategorien,
-`quick` 9 und `full` 18 Aufgaben) sequenziell gegen ausgewählte lokale Ollama-
+`quick` 9 und `full` 18 Aufgaben, dazu das eigenständige Profil `hard` mit 29 schweren
+Aufgaben und Teilpunkten) sequenziell gegen ausgewählte lokale Ollama-
 Modelle aus. Alle Modelle erhalten dieselben Anfragen und Optionen; die
 `suite_id` hält fest, welche Ergebnisse vergleichbar sind. Erfasst werden
 Kaltstart, TTFT, Prefill- und Decode-Rate, Energie je Quelle, VRAM-Anteil und
@@ -113,6 +114,13 @@ Modellanzahl, einer Kurzzeile je Run-Quelle und der History-Tabelle; Hilfe und
 Detail-Overlay stehen auch dort zur Verfügung.
 
 ## Weiterhin bekannte Grenzen
+
+- Profil `hard`: Die Aufgaben sind deutlich schwerer, aber weiterhin ein kleiner,
+  deutschsprachiger Katalog; Kontamination ist nicht ausschließbar. Langkontext bis
+  32k Token braucht genug Speicher für das größere Kontextfenster und kann auf
+  langsamen Systemen das (verlängerte) Zeitlimit erreichen. Die Werkzeugkette
+  übergibt ein Werkzeugergebnis mit `role: tool` und `tool_name`; ältere
+  Ollama-Versionen ohne `tool_name` werten es eventuell schlechter aus.
 
 - TUI-Mausbedienung: Solange llmtop Mausereignisse empfängt, markiert das Terminal
   Text nur mit gedrückter Umschalttaste. Terminals ohne Mausunterstützung bleiben

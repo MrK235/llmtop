@@ -17,6 +17,14 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.21 — 06.12.2026
+
+- Benchmark: neues Profil `hard` (CLI `--bench-profile hard`, TUI-Taste `p`, Weboberfläche, Preset `schwer`) mit 29 schweren Aufgaben in allen 10 Kategorien und Teilpunkten je Teilergebnis. Eigene Suite-ID; `quick` und `full` sind unverändert (gleiche Suite-IDs).
+- Neue Prüfer: mehrere beschriftete Zahlen, kombinierte Marker, verschachteltes JSON (jedes Feld einzeln, Listen mit bestem Gegenstück und Reihenfolge), Regelprüfer für gleichzeitige Vorgaben (Zeilen, Akrostichon, Sätze, Absätze, Wortzählung, Pflichtinhalte …), mehrere Werkzeugaufrufe (beliebige Reihenfolge, Abzug für überzählige), Werkzeugverzicht. Code-Tests können erwartete Ausnahmen prüfen (`!ValueError`).
+- Aufgaben können einen Nachrichtenverlauf (Werkzeugkette), ein eigenes Kontextfenster und ein längeres Zeitlimit mitbringen.
+- Ergebnis: Hinweis „Decke erreicht“, wenn mindestens zwei Modelle ≥ 99 Punkte haben (Weboberfläche, TUI, Textausgabe), mit Verweis auf `hard`.
+- Tests: Referenzlösungen für alle 29 Aufgaben (1,0) und Fehlantworten (Teilpunkte), Eindeutigkeit der Logikrätsel per Brute Force, unveränderte Suite-IDs von `quick`/`full`, Payload mit Verlauf und Kontext, Ausnahme-Tests im Code-Harness, Profilwechsel und Deckenhinweis.
+
 ### 2.5.20 — 06.12.2026
 
 - Weboberfläche breiter: Inhalt nutzt die Fensterbreite bis 2400 px statt fest 1440 px, der Seitenrand wächst mit (`--page-max`, `--gutter`). Bei 1920 px liefen Runs-Tabelle, Benchmark-Modelltabelle, Ollama-Modellliste und Konfigurations-Snippet vorher über.

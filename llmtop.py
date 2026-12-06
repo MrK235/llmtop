@@ -10,7 +10,7 @@ import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.5.20"  # Single Source of Truth; History in version.md
+VERSION = "2.5.21"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -229,7 +229,8 @@ def main(argv=None):
     ap.add_argument("--bench-judge", metavar="MODELL", help="Judge-Modell für offene Aufgaben (getrennt von der Qualität)")
     ap.add_argument("--bench-models", metavar="A,B", help="Modelle für --bench (kommagetrennt oder 'all')")
     ap.add_argument("--bench-categories", metavar="X,Y", help="Kategorien einschränken; Standard alle")
-    ap.add_argument("--bench-profile", choices=("quick", "full"), help="Aufgabenumfang; Standard quick")
+    ap.add_argument("--bench-profile", choices=("quick", "full", "hard"),
+                    help="Aufgabenumfang: quick, full oder hard (schwere Aufgaben mit Teilpunkten); Standard quick")
     ap.add_argument("--bench-repeat", type=int, metavar="N", help="Wiederholungen je Aufgabe (1-10); Standard 1")
     ap.add_argument("--bench-no-exec", action="store_true", help="Code-Aufgaben nicht ausführen, nur Syntax prüfen")
     ap.add_argument("--bench-cooldown", type=float, metavar="S", help="Pause in Sekunden zwischen Modellen")

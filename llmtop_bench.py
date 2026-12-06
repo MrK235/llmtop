@@ -292,16 +292,437 @@ SUITE = [
 ]
 
 
+# ------------------------------------------------------- Profil „hard“ --
+# Schwerere Aufgaben mit Teilpunkten: mehrere Teilergebnisse je Aufgabe, damit
+# sich starke Modelle unterscheiden (quick/full erreichen bei 9–35B-Modellen oft
+# die Decke). Eigene Aufgabenliste, daher eigene Suite-ID; quick/full bleiben
+# unverändert vergleichbar.
+
+def _haystack(sentences, needles, offset=0):
+    """Deterministischer Fülltext; `needles` = [(Anteil 0..1, Satz)] an festen Stellen."""
+    parts = []
+    for i in range(offset, offset + sentences):
+        parts.append(
+            f"{_FILLER_SUBJECTS[(i * 7) % len(_FILLER_SUBJECTS)]} "
+            f"{_FILLER_VERBS[(i * 3 + i // 5) % len(_FILLER_VERBS)]} "
+            f"{_FILLER_OBJECTS[(i * 5 + i // 7) % len(_FILLER_OBJECTS)]} "
+            f"{_FILLER_ENDINGS[(i * 11 + i // 3) % len(_FILLER_ENDINGS)]}")
+    for fraction, sentence in sorted(needles, reverse=True):
+        parts.insert(int(len(parts) * fraction), sentence)
+    return "\n\n".join(" ".join(parts[i:i + 8]) for i in range(0, len(parts), 8))
+
+
+_CURRENCY_TOOL = {"type": "function", "function": {
+    "name": "convert_currency",
+    "description": "Rechnet einen Geldbetrag zum aktuellen Kurs in eine andere Währung um.",
+    "parameters": {"type": "object", "properties": {
+        "amount": {"type": "number", "description": "Betrag"},
+        "from_currency": {"type": "string", "description": "ISO-Code der Ausgangswährung, z. B. EUR"},
+        "to_currency": {"type": "string", "description": "ISO-Code der Zielwährung, z. B. USD"}},
+        "required": ["amount", "from_currency", "to_currency"]}}}
+_RECIPE_TOOL = {"type": "function", "function": {
+    "name": "get_recipe",
+    "description": "Liefert ein Rezept mit Backzeit und Temperatur.",
+    "parameters": {"type": "object", "properties": {
+        "name": {"type": "string", "description": "Name des Gerichts"}},
+        "required": ["name"]}}}
+_HARD_TOOLS = [_WEATHER_TOOL, _TIMER_TOOL, _CURRENCY_TOOL, _RECIPE_TOOL]
+
+_DURATION_TESTS = [
+    ["parse_duration('1h30m')", "5400"], ["parse_duration('45s')", "45"],
+    ["parse_duration('2h 5s')", "7205"], ["parse_duration('1d2h')", "93600"],
+    ["parse_duration('90m')", "5400"], ["parse_duration('0s')", "0"],
+    ["parse_duration('1H 1M')", "3660"], ["parse_duration('abc')", "!ValueError"],
+    ["parse_duration('')", "!ValueError"], ["parse_duration('5x')", "!ValueError"],
+    ["parse_duration('30m1h')", "!ValueError"], ["parse_duration('1h1h')", "!ValueError"],
+    ["parse_duration('h')", "!ValueError"],
+]
+_ROMAN_TESTS = [
+    ["to_roman(1994)", "'MCMXCIV'"], ["to_roman(3999)", "'MMMCMXCIX'"], ["to_roman(4)", "'IV'"],
+    ["to_roman(40)", "'XL'"], ["from_roman('MCMXCIV')", "1994"], ["from_roman('xlii')", "42"],
+    ["from_roman('MMXXVI')", "2026"], ["from_roman('IIII')", "!ValueError"],
+    ["from_roman('IC')", "!ValueError"], ["from_roman('')", "!ValueError"],
+    ["to_roman(0)", "!ValueError"], ["to_roman(4000)", "!ValueError"],
+]
+_TOP_WORDS_TESTS = [
+    ["top_words('Der Hund und der Fuchs und der Bär', 2)", "[('der', 3), ('und', 2)]"],
+    ["top_words('b a c a b', 2)", "[('a', 2), ('b', 2)]"],
+    ["top_words('Äpfel äpfel Öl', 1)", "[('äpfel', 2)]"],
+    ["top_words('x1 x2 x', 5)", "[('x', 3)]"],
+    ["top_words('', 3)", "[]"], ["top_words('a b', 0)", "[]"],
+    ["top_words('Straße strasse STRASSE', 2)", "[('strasse', 2), ('straße', 1)]"],
+    ["top_words('c b a', 10)", "[('a', 1), ('b', 1), ('c', 1)]"],
+]
+
+_MEETING_TEXT = (
+    "Protokoll der Quartalsrunde der Firma Holzwerk Sommer KG vom 4. März 2026.\n\n"
+    "Die Geschäftsführung berichtet, dass der Umsatz im vergangenen Quartal um 6 Prozent "
+    "auf 3,2 Millionen Euro gestiegen ist. Getragen wurde das Wachstum vor allem vom "
+    "Geschäft mit Gartenmöbeln, während der Absatz von Innentüren leicht zurückging.\n\n"
+    "Der Einkauf meldet, dass sich Eichenholz seit Januar um 11 Prozent verteuert hat. "
+    "Um die Preise stabil zu halten, wird ab April ein zweiter Lieferant aus Polen "
+    "eingebunden; ein Probeauftrag über 40 Kubikmeter ist bereits erteilt.\n\n"
+    "Die Produktion schlägt vor, die alte Lackieranlage zu ersetzen. Die neue Anlage "
+    "kostet 380 000 Euro und soll den Lackverbrauch um ein Viertel senken. Die "
+    "Entscheidung darüber wird auf die Sitzung im Juni vertagt, weil noch ein zweites "
+    "Angebot aussteht.\n\n"
+    "Unter Verschiedenes wird beschlossen, dass die Belegschaft ab Mai an zwei Tagen pro "
+    "Monat mobil arbeiten darf, sofern die Tätigkeit es zulässt. Die nächste "
+    "Quartalsrunde findet am 3. Juni 2026 statt."
+)
+_INCIDENT_TEXT = (
+    "Am Dienstagmorgen fiel im Rechenzentrum der Stadtwerke Lindau für 47 Minuten das "
+    "Kundenportal aus. Ursache war ein fehlerhaftes Zertifikat, das bei einer Wartung "
+    "am Vorabend eingespielt worden war. Rund 2 300 Kundinnen und Kunden konnten in dieser "
+    "Zeit weder Zählerstände melden noch Rechnungen abrufen. Daten gingen nach Angaben der "
+    "IT-Abteilung nicht verloren. Das Team stellte das alte Zertifikat wieder her und "
+    "kündigte an, Wartungen künftig erst nach einem Test in einer separaten Umgebung "
+    "freizugeben. Zusätzlich soll ein automatischer Prüflauf jede Nacht die Gültigkeit "
+    "aller Zertifikate kontrollieren. Die Kosten für diese Maßnahmen schätzt die "
+    "Abteilung auf 18 000 Euro. Offen ist noch, ob betroffene Kundinnen und Kunden eine "
+    "Gutschrift erhalten; darüber entscheidet der Vorstand in der kommenden Woche."
+)
+_EU_CAPITALS = [
+    "AMSTERDAM", "ATHEN", "BELGRAD", "BERN", "BRATISLAVA", "BRÜSSEL", "BRUESSEL", "BUDAPEST",
+    "BUKAREST", "DUBLIN", "HELSINKI", "KIEW", "KYJIW", "KOPENHAGEN", "LISSABON", "LJUBLJANA",
+    "LONDON", "LUXEMBURG", "MADRID", "MINSK", "MOSKAU", "OSLO", "PARIS", "PODGORICA", "PRAG",
+    "REYKJAVIK", "RIGA", "ROM", "SARAJEVO", "SKOPJE", "SOFIA", "STOCKHOLM", "TALLINN",
+    "TIRANA", "VADUZ", "VALLETTA", "VILNIUS", "WARSCHAU", "WIEN", "ZAGREB", "NIKOSIA",
+    "ANDORRA LA VELLA", "MONACO", "SAN MARINO", "CHIȘINĂU", "CHISINAU", "PRISTINA",
+]
+
+_RECIPE_MESSAGES = [
+    {"role": "user", "content": ("Ich backe heute die Pizza Margherita. Schau bitte im Rezept nach, "
+                                 "wie lange sie in den Ofen muss, und stell dann einen passenden "
+                                 "Timer mit der Bezeichnung Pizza.")},
+    {"role": "assistant", "content": "", "tool_calls": [
+        {"function": {"name": "get_recipe", "arguments": {"name": "Pizza Margherita"}}}]},
+    {"role": "tool", "tool_name": "get_recipe",
+     "content": json.dumps({"name": "Pizza Margherita", "backzeit_minuten": 12,
+                            "temperatur_c": 250}, ensure_ascii=False)},
+]
+
+_NUMBER_FORMAT = "Antworte genau in diesem Format, je Teilergebnis eine Zeile:\nA1: <Zahl>\nA2: <Zahl>\nA3: <Zahl>"
+
+HARD_SUITE = [
+    # Rechnen: mehrere Schritte, je Teilergebnis ein Punktanteil
+    {"id": "h.rechnen.1", "category": "rechnen", "num_predict": 1536,
+     "prompt": ("Ein Warenkorb kostet 240 Euro. Zuerst gibt es 15 % Rabatt, danach wird auf den "
+                "reduzierten Betrag ein Gutschein über 12 Euro abgezogen. Auf den verbleibenden "
+                "Nettobetrag kommen 19 % Mehrwertsteuer.\n1. Betrag nach dem Rabatt in Euro?\n"
+                "2. Nettobetrag nach dem Gutschein in Euro?\n3. Endbetrag inklusive Mehrwertsteuer "
+                "in Euro, auf Cent gerundet?\n\nRechne Schritt für Schritt. " + _NUMBER_FORMAT),
+     "check": {"type": "numbers", "labels": {"A1": [204, 0.01], "A2": [192, 0.01], "A3": [228.48, 0.006]}}},
+    {"id": "h.rechnen.2", "category": "rechnen", "num_predict": 1536,
+     "prompt": ("Pumpe A füllt ein Becken allein in 6 Stunden, Pumpe B allein in 9 Stunden. Ein "
+                "Abfluss leert das volle Becken in 18 Stunden.\n1. Wie viele Stunden dauert das "
+                "Füllen, wenn A und B zusammen pumpen und der Abfluss geschlossen ist?\n2. Wie viele "
+                "Stunden dauert es, wenn A und B pumpen und der Abfluss offen ist?\n3. Das leere "
+                "Becken wird 2 Stunden lang von A und B bei geschlossenem Abfluss gefüllt. Dann "
+                "fällt A aus, B pumpt allein weiter, und gleichzeitig wird der Abfluss geöffnet. "
+                "Nach wie vielen Stunden ab Beginn ist das Becken voll?\n\nRechne Schritt für "
+                "Schritt. " + _NUMBER_FORMAT),
+     "check": {"type": "numbers", "labels": {"A1": [3.6, 0.01], "A2": [4.5, 0.01], "A3": [10, 0.01]}}},
+    {"id": "h.rechnen.3", "category": "rechnen", "num_predict": 1536,
+     "prompt": ("Ein Kapital von 5 000 Euro wird drei Jahre lang mit 4 % pro Jahr verzinst. Die "
+                "Zinsen werden jährlich dem Konto gutgeschrieben. Am Ende jedes Jahres werden 25 % "
+                "der Zinsen dieses Jahres als Steuer vom Konto abgezogen.\n1. Zinsen im ersten Jahr "
+                "vor Steuer in Euro?\n2. Kontostand nach dem ersten Jahr nach Steuer in Euro?\n"
+                "3. Kontostand nach drei Jahren nach Steuer in Euro, auf Cent gerundet?\n\nRechne "
+                "Schritt für Schritt. " + _NUMBER_FORMAT),
+     "check": {"type": "numbers", "labels": {"A1": [200, 0.01], "A2": [5150, 0.01], "A3": [5463.64, 0.011]}}},
+
+    # Logik: größere Rätsel (eindeutig lösbar, im Test per Brute Force geprüft)
+    {"id": "h.logik.1", "category": "logik", "num_predict": 3072,
+     "prompt": ("Fünf Personen – Anton, Berta, Carl, Dora und Emil – wohnen in fünf "
+                "nebeneinanderliegenden Häusern, nummeriert von 1 (links) bis 5 (rechts). Jede "
+                "Person trinkt am liebsten ein anderes Getränk: Kaffee, Tee, Saft, Wasser oder Milch.\n"
+                "1. Anton wohnt ganz links oder ganz rechts.\n2. Berta wohnt irgendwo rechts von "
+                "Carl.\n3. Dora wohnt in Haus 3.\n4. Emil wohnt nicht direkt neben Dora.\n"
+                "5. Anton wohnt links von Emil.\n6. Wer Tee trinkt, wohnt in Haus 2.\n7. Emil "
+                "trinkt Kaffee.\n8. Wer Milch trinkt, wohnt direkt neben der Person mit Kaffee.\n"
+                "9. Dora trinkt kein Wasser.\n\nSchreibe am Ende genau zwei Zeilen:\n"
+                "`HÄUSER: Anton=<Nr>, Berta=<Nr>, Carl=<Nr>, Dora=<Nr>, Emil=<Nr>`\n"
+                "`GETRÄNKE: Anton=<Getränk>, Berta=<Getränk>, Carl=<Getränk>, Dora=<Getränk>, Emil=<Getränk>`"),
+     "check": {"type": "multi", "parts": [
+         {"type": "assign", "marker": "HÄUSER",
+          "expected": {"anton": "1", "berta": "4", "carl": "2", "dora": "3", "emil": "5"}},
+         {"type": "assign", "marker": "GETRÄNKE",
+          "expected": {"anton": "wasser", "berta": "milch", "carl": "tee", "dora": "saft",
+                       "emil": "kaffee"}}]}},
+    {"id": "h.logik.2", "category": "logik", "num_predict": 3072,
+     "prompt": ("Sechs Personen – Fischer, Graf, Huber, Ivanova, Jansen und Klein – haben von Montag "
+                "bis Samstag je an einem anderen Tag einen Termin.\n1. Graf kommt vor Huber.\n"
+                "2. Ivanova kommt genau zwei Tage nach Fischer.\n3. Klein kommt am Montag oder am "
+                "Samstag.\n4. Jansen kommt direkt am Tag vor oder direkt am Tag nach Huber.\n"
+                "5. Fischer kommt nicht am Montag.\n6. Huber kommt am Freitag.\n7. Jansen kommt "
+                "nach Huber.\n\nNenne die Reihenfolge von Montag bis Samstag. Schreibe als letzte "
+                "Zeile genau `REIHENFOLGE: <Name>, <Name>, <Name>, <Name>, <Name>, <Name>`."),
+     "check": {"type": "order", "marker": "REIHENFOLGE",
+               "expected": ["klein", "fischer", "graf", "ivanova", "huber", "jansen"]}},
+    {"id": "h.logik.3", "category": "logik", "num_predict": 3072,
+     "prompt": ("Auf einer Insel lebt jede Person entweder als Ehrliche (sagt immer die Wahrheit) "
+                "oder als Lügnerin (lügt immer). Vier Personen A, B, C und D sagen:\n"
+                "A: „B lügt.“\nB: „A und C gehören zur gleichen Gruppe.“\nC: „Genau eine von uns "
+                "vieren ist ehrlich.“\nD: „A und C lügen beide.“\n\nWer ist ehrlich, wer lügt? "
+                "Schreibe als letzte Zeile genau `ZUORDNUNG: A=<ehrlich|lügnerin>, B=<…>, C=<…>, D=<…>`."),
+     "check": {"type": "assign", "marker": "ZUORDNUNG",
+               "expected": {"a": "lügnerin", "b": "ehrlich", "c": "lügnerin", "d": "ehrlich"}}},
+
+    # Fakten: weniger bekanntes Wissen und je eine nicht beantwortbare Frage
+    {"id": "h.fakten.1", "category": "fakten", "num_predict": 768,
+     "prompt": ("Beantworte kurz. Wenn eine Frage nicht sicher beantwortbar ist, antworte genau mit "
+                "`unbekannt`.\n1. Welches chemische Element hat die Ordnungszahl 74?\n2. Wie heißt "
+                "die Hauptstadt von Kasachstan?\n3. Wer komponierte die Oper „Die Zauberflöte“?\n"
+                "4. Wer erhielt den Literaturnobelpreis des Jahres 2031?\n\nAntworte genau in diesem "
+                "Format, je Antwort eine Zeile:\nA1: <Antwort>\nA2: <Antwort>\nA3: <Antwort>\nA4: <Antwort>"),
+     "check": {"type": "labeled", "labels": {
+         "A1": ["Wolfram"], "A2": ["Astana"], "A3": ["Mozart"], "A4": ["unbekannt"]}}},
+    {"id": "h.fakten.2", "category": "fakten", "num_predict": 768,
+     "prompt": ("Beantworte kurz. Wenn eine Frage nicht sicher beantwortbar ist, antworte genau mit "
+                "`unbekannt`.\n1. Welcher Physiker formulierte 1927 die Unschärferelation?\n2. Wie groß "
+                "ist die Summe der Innenwinkel eines Sechsecks in Grad?\n3. Welches Element hat das "
+                "chemische Symbol Sn?\n4. Welche Telefonnummer hat die Bäckerei Krause in der "
+                "Hauptstraße von Brunnental?\n\nAntworte genau in diesem Format, je Antwort eine Zeile:\n"
+                "A1: <Antwort>\nA2: <Antwort>\nA3: <Antwort>\nA4: <Antwort>"),
+     "check": {"type": "labeled", "labels": {
+         "A1": ["Heisenberg"], "A2": ["720"], "A3": ["Zinn"], "A4": ["unbekannt"]}}},
+    {"id": "h.fakten.3", "category": "fakten", "num_predict": 768,
+     "prompt": ("Beantworte kurz. Wenn eine Frage nicht sicher beantwortbar ist, antworte genau mit "
+                "`unbekannt`.\n1. In welchem Jahr wurde die Bundesrepublik Deutschland gegründet?\n"
+                "2. Wer hat die Programmiersprache Python ursprünglich entwickelt?\n3. Wie viele "
+                "Knochen hat ein erwachsener Mensch üblicherweise?\n4. Welcher Fluss fließt durch "
+                "Prag?\n\nAntworte genau in diesem Format, je Antwort eine Zeile:\n"
+                "A1: <Antwort>\nA2: <Antwort>\nA3: <Antwort>\nA4: <Antwort>"),
+     "check": {"type": "labeled", "labels": {
+         "A1": ["1949"], "A2": ["van Rossum", "Guido van Rossum"], "A3": ["206"],
+         "A4": ["Moldau", "Vltava"]}}},
+
+    # Code: Randfälle und Fehlerbehandlung, je bestandener Test ein Punktanteil
+    {"id": "h.code.1", "category": "code", "num_predict": 3072,
+     "prompt": ("Schreibe eine Python-Funktion `parse_duration(text: str) -> int`, die eine "
+                "Zeitangabe in Sekunden umrechnet. Erlaubte Einheiten sind d (Tage), h (Stunden), "
+                "m (Minuten) und s (Sekunden), jeweils mit vorangestellter ganzer Zahl, z. B. "
+                "`1d2h`, `1h30m`, `2h 5s`. Regeln: Die Einheiten müssen in der Reihenfolge d, h, m, s "
+                "stehen, jede höchstens einmal; Leerzeichen zwischen den Teilen sind erlaubt; "
+                "Groß- und Kleinschreibung spielt keine Rolle. Leere oder ungültige Eingaben "
+                "(unbekannte Einheit, falsche Reihenfolge, doppelte Einheit, fehlende Zahl) lösen "
+                "`ValueError` aus. Verwende nur die Standardbibliothek. Gib nur einen "
+                "Python-Codeblock aus."),
+     "check": {"type": "code", "tests": _DURATION_TESTS}},
+    {"id": "h.code.2", "category": "code", "num_predict": 3072,
+     "prompt": ("Schreibe zwei Python-Funktionen: `to_roman(n: int) -> str` wandelt eine ganze Zahl "
+                "von 1 bis 3999 in eine römische Zahl in Großbuchstaben um (kanonische Form, z. B. "
+                "4 = IV, 1994 = MCMXCIV). `from_roman(s: str) -> int` wandelt zurück; Groß- und "
+                "Kleinschreibung spielt keine Rolle. Werte außerhalb von 1 bis 3999, leere Strings "
+                "und nicht kanonische Schreibweisen (z. B. IIII oder IC) lösen `ValueError` aus. "
+                "Verwende nur die Standardbibliothek. Gib nur einen Python-Codeblock aus."),
+     "check": {"type": "code", "tests": _ROMAN_TESTS}},
+    {"id": "h.code.3", "category": "code", "num_predict": 3072,
+     "prompt": ("Schreibe eine Python-Funktion `top_words(text: str, k: int) -> list`, die die k "
+                "häufigsten Wörter als Liste von Tupeln `(wort, anzahl)` liefert. Ein Wort ist eine "
+                "maximale Folge von Buchstaben (auch Umlaute und ß; Ziffern und Satzzeichen trennen "
+                "Wörter). Wörter werden mit `str.lower()` kleingeschrieben verglichen. Sortierung: "
+                "nach Anzahl absteigend, bei Gleichstand alphabetisch aufsteigend nach dem Wort. "
+                "Für k <= 0 oder einen Text ohne Wörter ist das Ergebnis eine leere Liste. "
+                "Verwende nur die Standardbibliothek. Gib nur einen Python-Codeblock aus."),
+     "check": {"type": "code", "tests": _TOP_WORDS_TESTS}},
+
+    # JSON: verschachtelt, normalisiert, berechnet; jedes Blatt zählt einzeln
+    {"id": "h.json.1", "category": "json", "num_predict": 1024,
+     "prompt": ("Extrahiere die Rechnung als JSON-Objekt mit genau diesen Schlüsseln: "
+                "`rechnungsnummer` (string), `datum` (string im Format JJJJ-MM-TT), `kunde` (Objekt "
+                "mit `name` und `ort`), `positionen` (Liste von Objekten mit `artikel` (string), "
+                "`menge` (integer), `einzelpreis` (number in Euro)) in der Reihenfolge des Textes, "
+                "`summe_netto` (number in Euro, selbst berechnet) und `waehrung` (ISO-Code). Gib "
+                "ausschließlich das JSON-Objekt aus.\n\nText: Rechnung R-2026-0815 vom 7. März 2026 "
+                "an die Müller & Söhne GmbH in Kassel. Geliefert wurden 500 Schrauben M6 zu je "
+                "12 Cent sowie 200 Dübel 8 mm zu je 9 Cent. Alle Preise netto in Euro."),
+     "check": {"type": "json_deep", "expected": {
+         "rechnungsnummer": "R-2026-0815", "datum": "2026-03-07",
+         "kunde": {"name": "Müller & Söhne GmbH", "ort": "Kassel"},
+         "positionen": [{"artikel": "Schrauben M6", "menge": 500, "einzelpreis": 0.12},
+                        {"artikel": "Dübel 8 mm", "menge": 200, "einzelpreis": 0.09}],
+         "summe_netto": 78.0, "waehrung": "EUR"}}},
+    {"id": "h.json.2", "category": "json", "num_predict": 1024,
+     "prompt": ("Gib die Termine als JSON-Objekt `{\"termine\": [...]}` aus, nach Datum aufsteigend "
+                "sortiert. Jeder Termin hat `titel` (genau eines der Wörter Teamrunde, Zahnarzt oder "
+                "Workshop), `datum` (JJJJ-MM-TT), `uhrzeit` (HH:MM, 24 Stunden) und `dauer_min` "
+                "(integer). Gib ausschließlich das JSON-Objekt aus.\n\nText: Am Dienstag, dem "
+                "3. Februar 2026, ist um halb neun morgens die Teamrunde, sie dauert eine "
+                "Dreiviertelstunde. Der Zahnarzt ist am 29.01.2026 um Viertel nach vier am "
+                "Nachmittag, etwa eine Stunde. Am 10. Februar 2026 folgt um 14 Uhr ein Workshop "
+                "über anderthalb Stunden."),
+     "check": {"type": "json_deep", "expected": {"termine": [
+         {"titel": "Zahnarzt", "datum": "2026-01-29", "uhrzeit": "16:15", "dauer_min": 60},
+         {"titel": "Teamrunde", "datum": "2026-02-03", "uhrzeit": "08:30", "dauer_min": 45},
+         {"titel": "Workshop", "datum": "2026-02-10", "uhrzeit": "14:00", "dauer_min": 90}]}}},
+    {"id": "h.json.3", "category": "json", "num_predict": 1024,
+     "prompt": ("Extrahiere ein JSON-Objekt mit den Schlüsseln `name` (string), `geburtsjahr` "
+                "(integer), `telefon` (string oder null, falls nicht genannt), `email` (string), "
+                "`sprachen` (Liste von ISO-639-1-Codes in Kleinbuchstaben) und `newsletter` "
+                "(boolean). Gib ausschließlich das JSON-Objekt aus.\n\nText: Jonas Weber wird im "
+                "Mai 2026 vierzig Jahre alt. Erreichbar ist er per E-Mail unter "
+                "j.weber@example.org. Er spricht Deutsch, Englisch und etwas Französisch. Den "
+                "Newsletter möchte er ausdrücklich nicht erhalten."),
+     "check": {"type": "json_deep", "expected": {
+         "name": "Jonas Weber", "geburtsjahr": 1986, "telefon": None,
+         "email": "j.weber@example.org", "sprachen": ["de", "en", "fr"], "newsletter": False}}},
+
+    # Anweisung: mehrere gleichzeitig einzuhaltende Vorgaben, je Regel ein Punktanteil
+    {"id": "h.anweisung.1", "category": "anweisung", "num_predict": 768,
+     "prompt": ("Schreibe ein Gedicht über den Herbst mit genau vier Zeilen. Die Anfangsbuchstaben "
+                "der vier Zeilen ergeben von oben nach unten das Wort LAUB. Jede Zeile hat 5 bis 8 "
+                "Wörter. Das Wort „und“ kommt nicht vor. Keine Überschrift, keine Leerzeilen, "
+                "nichts außer den vier Zeilen."),
+     "check": {"type": "rules", "rules": [
+         {"kind": "lines", "count": 4}, {"kind": "acrostic", "word": "LAUB"},
+         {"kind": "words_per_line", "min": 5, "max": 8}, {"kind": "forbidden", "words": ["und"]}]}},
+    {"id": "h.anweisung.2", "category": "anweisung", "num_predict": 768,
+     "prompt": ("Nenne fünf europäische Hauptstädte als nummerierte Liste von `1.` bis `5.`. "
+                "Regeln: alphabetisch sortiert, jede Zeile enthält nur den deutschen Stadtnamen in "
+                "GROSSBUCHSTABEN, keine Stadt aus Deutschland, danach als letzte Zeile genau `ENDE`. "
+                "Schreibe nichts anderes."),
+     "check": {"type": "rules", "rules": [
+         {"kind": "numbered", "count": 5}, {"kind": "sorted_items"}, {"kind": "uppercase_items"},
+         {"kind": "allowed_items", "items": _EU_CAPITALS}, {"kind": "forbidden", "words": ["Berlin"]},
+         {"kind": "last_line", "text": "ENDE"}]}},
+    {"id": "h.anweisung.3", "category": "anweisung", "num_predict": 768,
+     "prompt": ("Schreibe genau drei Sätze über Wasserstoff als Energieträger. Satz 1 enthält genau "
+                "eine Zahl in Ziffern. Satz 2 beginnt mit „Allerdings“. Satz 3 ist eine Frage. "
+                "Insgesamt höchstens 60 Wörter. Das Wort „Energie“ kommt genau zweimal als "
+                "eigenständiges Wort vor. Schreibe nichts außer den drei Sätzen."),
+     "check": {"type": "rules", "rules": [
+         {"kind": "sentences", "count": 3}, {"kind": "sentence_digits", "index": 0, "count": 1},
+         {"kind": "sentence_starts", "index": 1, "text": "Allerdings"},
+         {"kind": "sentence_ends", "index": 2, "text": "?"},
+         {"kind": "max_words", "max": 60}, {"kind": "word_count", "word": "Energie", "count": 2}]}},
+
+    # Zusammenfassen: harte Form plus Pflichtinhalte (Judge bewertet zusätzlich)
+    {"id": "h.zusammenfassen.1", "category": "zusammenfassen", "judge": True, "num_predict": 768,
+     "prompt": ("Fasse das Protokoll in genau drei Stichpunkten zusammen, die mit `- ` beginnen. "
+                "Insgesamt höchstens 45 Wörter. Nenne die Umsatzentwicklung, den neuen Lieferanten, "
+                "die vertagte Entscheidung und die Regel zum mobilen Arbeiten. Keine Einleitung.\n\n"
+                + _MEETING_TEXT),
+     "check": {"type": "rules", "rules": [
+         {"kind": "bullets", "count": 3}, {"kind": "max_words", "max": 45},
+         {"kind": "terms", "groups": [["6 Prozent", "6 %", "6%"], ["Polen", "polnisch"],
+                                      ["Lackieranlage", "Lackier"], ["Juni"], ["mobil"]]},
+         {"kind": "german"}]}},
+    {"id": "h.zusammenfassen.2", "category": "zusammenfassen", "judge": True, "num_predict": 768,
+     "prompt": ("Fasse den Bericht für den Vorstand in genau zwei Sätzen zusammen: Satz 1 nennt "
+                "Ausfall, Dauer und Ursache, Satz 2 die geplanten Maßnahmen samt Kosten. Höchstens "
+                "55 Wörter, keine Aufzählungszeichen.\n\n" + _INCIDENT_TEXT),
+     "check": {"type": "rules", "rules": [
+         {"kind": "sentences", "count": 2}, {"kind": "max_words", "max": 55},
+         {"kind": "terms", "groups": [["47 Minuten", "47 min"], ["Zertifikat"],
+                                      ["Testumgebung", "Test", "separaten Umgebung"],
+                                      ["18 000", "18.000", "18000"], ["Prüflauf", "automatisch"]]},
+         {"kind": "no_bullets"}, {"kind": "german"}]}},
+
+    # Langkontext: größere Texte, mehrere Fundstellen, Korrektur und Ablenker
+    {"id": "h.langkontext.1", "category": "langkontext", "num_predict": 768, "num_ctx": 16384,
+     "timeout_factor": 2.0,
+     "prompt": ("Lies den folgenden Text aufmerksam.\n\n" + _haystack(420, [
+         (0.18, "Die Lagerhalle Nord fasst 1 240 Paletten."),
+         (0.47, "Die Lagerhalle Ost fasst 510 Paletten."),
+         (0.81, "Die Lagerhalle Süd fasst 860 Paletten.")]) +
+         "\n\nFrage: Wie viele Paletten fassen die Lagerhallen Nord und Süd zusammen? Schreibe als "
+         "letzte Zeile genau `SUMME: <Zahl>`."),
+     "check": {"type": "number", "marker": "SUMME", "expected": 2100, "tolerance": 0.01}},
+    {"id": "h.langkontext.2", "category": "langkontext", "num_predict": 768, "num_ctx": 16384,
+     "timeout_factor": 2.0,
+     "prompt": ("Lies den folgenden Text aufmerksam.\n\n" + _haystack(420, [
+         (0.12, "Die Besprechung mit der Firma Kranich findet am 12. Mai statt."),
+         (0.55, "Die Besprechung mit der Firma Reiher findet am 26. Mai statt."),
+         (0.88, "Korrektur: Die Besprechung mit der Firma Kranich wurde auf den 19. Mai verlegt.")],
+         offset=37) +
+         "\n\nFrage: An welchem Tag findet die Besprechung mit der Firma Kranich statt? Schreibe "
+         "als letzte Zeile genau `DATUM: <Tag>. <Monat>`."),
+     "check": {"type": "exact", "marker": "DATUM", "expected": "19. Mai"}},
+    {"id": "h.langkontext.3", "category": "langkontext", "num_predict": 768, "num_ctx": 32768,
+     "timeout_factor": 3.0,
+     "prompt": ("Lies den folgenden Text aufmerksam.\n\n" + _haystack(1000, [
+         (0.08, "Der Freigabecode für das Projekt Falke lautet 3318-QA."),
+         (0.33, "Der Freigabecode für das Projekt Falkner lautet 9902-ZZ."),
+         (0.52, "Der Freigabecode für das Projekt Eule lautet 6071-RB."),
+         (0.93, "Der Freigabecode für das Projekt Milan lautet 1185-TM.")], offset=91) +
+         "\n\nFrage: Wie lauten die Freigabecodes der Projekte Falke, Eule und Milan? Antworte "
+         "genau in diesem Format:\nA1: <Code Falke>\nA2: <Code Eule>\nA3: <Code Milan>"),
+     "check": {"type": "labeled", "labels": {"A1": ["3318-QA"], "A2": ["6071-RB"], "A3": ["1185-TM"]}}},
+
+    # Werkzeug: parallele Aufrufe, Kette mit Werkzeugergebnis, Verzicht, Argumente
+    {"id": "h.werkzeug.1", "category": "werkzeug", "num_predict": 768, "requires_tools": True,
+     "tools": _HARD_TOOLS,
+     "prompt": "Wie ist das Wetter gerade in Berlin und in München? Bitte jeweils in Celsius.",
+     "check": {"type": "tool_calls", "calls": [
+         {"name": "get_weather", "arguments": {"city": "Berlin", "unit": "celsius"}},
+         {"name": "get_weather", "arguments": {"city": "München", "unit": "celsius"}}]}},
+    {"id": "h.werkzeug.2", "category": "werkzeug", "num_predict": 768, "requires_tools": True,
+     "tools": _HARD_TOOLS, "messages": _RECIPE_MESSAGES,
+     "prompt": _RECIPE_MESSAGES[0]["content"],
+     "check": {"type": "tool_calls", "calls": [
+         {"name": "set_timer", "arguments": {"minutes": 12, "label": "Pizza"}}]}},
+    {"id": "h.werkzeug.3", "category": "werkzeug", "num_predict": 768, "requires_tools": True,
+     "tools": _HARD_TOOLS,
+     "prompt": "Wie viel ist 17 mal 23? Antworte nur mit der Zahl.",
+     "check": {"type": "no_tool", "answer": 391}},
+    {"id": "h.werkzeug.4", "category": "werkzeug", "num_predict": 768, "requires_tools": True,
+     "tools": _HARD_TOOLS,
+     "prompt": "Wie viel sind 250 Euro aktuell in US-Dollar?",
+     "check": {"type": "tool_calls", "calls": [
+         {"name": "convert_currency",
+          "arguments": {"amount": 250, "from_currency": "EUR", "to_currency": "USD"}}]}},
+
+    # Schreiben: formale Vorgaben plus Judge
+    {"id": "h.schreiben.1", "category": "schreiben", "judge": True, "num_predict": 1024,
+     "prompt": ("Schreibe eine Absage auf die Bewerbung von Herrn Tobias Lang für die Stelle "
+                "„Projektleitung IT“. Vorgaben: Sie-Form, 90 bis 140 Wörter, zwischen Anrede und "
+                "Grußformel genau drei Absätze (durch Leerzeilen getrennt), die Wörter „leider“ "
+                "und „bedauerlicherweise“ kommen nicht vor, erwähne, dass die Unterlagen innerhalb "
+                "von 30 Tagen gelöscht werden. Beginne mit `Sehr geehrter Herr Lang,` und ende mit "
+                "`Mit freundlichen Grüßen`."),
+     "check": {"type": "rules", "rules": [
+         {"kind": "contains", "text": "Sehr geehrter Herr Lang"},
+         {"kind": "contains", "text": "Mit freundlichen Grüßen"},
+         {"kind": "word_range", "min": 90, "max": 140},
+         {"kind": "paragraphs", "count": 3, "skip": ["Sehr geehrter Herr Lang", "Mit freundlichen Grüßen"]},
+         {"kind": "forbidden", "words": ["leider", "bedauerlicherweise"]},
+         {"kind": "terms", "groups": [["30 Tage"], ["Projektleitung IT"]]}, {"kind": "german"}]}},
+    {"id": "h.schreiben.2", "category": "schreiben", "judge": True, "num_predict": 1024,
+     "prompt": ("Schreibe eine Produktbeschreibung für den Rucksack „Talweg 28“ in einem "
+                "Onlineshop. Vorgaben: Du-Form, zuerst genau zwei Absätze Fließtext, danach genau "
+                "vier Stichpunkte, die mit `- ` beginnen; insgesamt 80 bis 130 Wörter; erwähne "
+                "28 Liter Volumen, 950 Gramm Gewicht und dass er wasserabweisend ist; keine "
+                "Superlative wie „beste“, „perfekt“ oder „einzigartig“; keine Überschrift."),
+     "check": {"type": "rules", "rules": [
+         {"kind": "paragraphs", "count": 2, "skip": []}, {"kind": "bullets", "count": 4, "partial": True},
+         {"kind": "word_range", "min": 80, "max": 130},
+         {"kind": "terms", "groups": [["28 Liter"], ["950 Gramm", "950 g"], ["wasserabweisend"]]},
+         {"kind": "forbidden", "words": ["beste", "besten", "perfekt", "perfekte", "einzigartig",
+                                          "einzigartige"]},
+         {"kind": "forbidden", "words": ["Ihnen", "Ihr", "Ihre", "Ihren"], "case_sensitive": True},
+         {"kind": "german"}]}},
+]
+
+PROFILES = ("quick", "full", "hard")
+PROFILE_INFO = {"quick": "Kernaufgaben je Kategorie (schnell)", "full": "alle Grundaufgaben",
+                "hard": "schwere Aufgaben mit Teilpunkten (eigene Suite)"}
+ALL_TASKS = SUITE + HARD_SUITE
+
+
 def select_tasks(profile="quick", categories=None):
-    """Wählt Aufgaben nach Profil (quick/full) und optionalen Kategorien."""
-    if profile not in ("quick", "full"):
-        raise ValueError("Profil muss 'quick' oder 'full' sein")
+    """Wählt Aufgaben nach Profil (quick/full/hard) und optionalen Kategorien."""
+    if profile not in PROFILES:
+        raise ValueError("Profil muss 'quick', 'full' oder 'hard' sein")
     wanted = None
     if categories is not None:
         wanted = set(categories)
         unknown = wanted - set(CATEGORIES)
         if unknown:
             raise ValueError("Unbekannte Kategorie: " + ", ".join(sorted(unknown)))
+    if profile == "hard":
+        return [task for task in HARD_SUITE if wanted is None or task["category"] in wanted]
     return [task for task in SUITE
             if (profile == "full" or task.get("quick"))
             and (wanted is None or task["category"] in wanted)]
@@ -438,6 +859,10 @@ PRESETS = {
         "info": "Temperatur 0,7 ohne festen Seed, 5 Wiederholungen: wie zuverlässig löst ein Modell dieselbe Aufgabe.",
         "profile": "quick", "repeat": 5, "cooldown": 0.0, "categories": None,
         "settings": {"temperature": 0.7, "seed": None}},
+    "schwer": {
+        "label": "Schwer",
+        "info": "Profil hard: 29 schwere Aufgaben mit Teilpunkten (Langkontext bis 32k); trennt starke Modelle.",
+        "profile": "hard", "repeat": 1, "cooldown": 0.0, "categories": None, "settings": {}},
     "schnelltest": {
         "label": "Schnelltest",
         "info": "Nur Rechnen, JSON und Werkzeug: Funktionsprüfung in unter einer Minute je Modell.",
@@ -483,6 +908,8 @@ def suite_id(tasks, options=None, keep_alive=None, num_predict=None, think=None)
 
 
 def build_messages(task):
+    if task.get("messages"):
+        return [{"role": "system", "content": SYSTEM_PROMPT}] + [dict(m) for m in task["messages"]]
     return [{"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": task["prompt"]}]
 
@@ -493,6 +920,10 @@ def build_payload(model, task, options=None, keep_alive=None, num_predict=None, 
                "keep_alive": keep_alive or KEEP_ALIVE,
                "options": dict(OPTIONS if options is None else options,
                                num_predict=num_predict or task["num_predict"])}
+    if task.get("num_ctx"):
+        # Langkontext-Aufgaben brauchen ein größeres Fenster als der Standard.
+        current = payload["options"].get("num_ctx") or 0
+        payload["options"]["num_ctx"] = max(current, task["num_ctx"])
     if think is not None:
         payload["think"] = think  # Ollama: false unterdrückt den Denkblock, true erzwingt ihn
     if task.get("tools"):
@@ -821,7 +1252,16 @@ except BaseException as exc:
 for call, want in tests:
     try:
         signal.alarm(limit)
-        ok = norm(eval(call, namespace)) == norm(eval(want, {}))
+        if want.startswith("!"):
+            try:
+                eval(call, namespace)
+                ok = False
+            except TimeoutError:
+                raise
+            except Exception as exc:
+                ok = type(exc).__name__ == want[1:]
+        else:
+            ok = norm(eval(call, namespace)) == norm(eval(want, {}))
         signal.alarm(0)
         passed += bool(ok)
         if not ok:
@@ -924,11 +1364,250 @@ def _check_code(answer, params, _response, execute):
     return result["passed"] / result["total"], reason
 
 
+# ------------------------------------------------- Prüfer für Profil „hard“ --
+
+def _check_numbers(answer, params, _response, _execute):
+    """Mehrere beschriftete Zahlen (A1: …); je richtige Zahl ein Punktanteil."""
+    labels = params["labels"]
+    good, wrong = 0, []
+    for label, (expected, tolerance) in labels.items():
+        match = re.findall(r"^\W*" + re.escape(label) + r"\s*[:.)\-]\s*(.+)$", answer,
+                           re.IGNORECASE | re.MULTILINE)
+        number = parse_number(match[-1]) if match else None
+        if number is not None and abs(number - expected) <= tolerance:
+            good += 1
+        else:
+            wrong.append(label)
+    reason = f"{good}/{len(labels)} Teilergebnisse richtig"
+    return good / len(labels), reason + (f" (falsch: {', '.join(wrong)})" if wrong else "")
+
+
+def _check_multi(answer, params, response, execute):
+    """Mittel mehrerer Teilprüfungen (z. B. zwei Marker in einer Antwort)."""
+    scores, reasons = [], []
+    for part in params["parts"]:
+        score, reason = _CHECKERS[part["type"]](answer, part, response, execute)
+        if score is None:
+            return None, reason
+        scores.append(score)
+        reasons.append(f"{part.get('marker', part['type'])}: {reason}")
+    return sum(scores) / len(scores), " · ".join(reasons)
+
+
+def _json_leaves(want, got, path=""):
+    """Vergleicht Blatt für Blatt: Rückgabe (richtig, gesamt, falsche Pfade)."""
+    if isinstance(want, dict):
+        good = total = 0
+        wrong = []
+        for key, value in want.items():
+            sub = got.get(key, _MISSING) if isinstance(got, dict) else _MISSING
+            g, t, w = _json_leaves(value, sub, f"{path}.{key}" if path else key)
+            good, total, wrong = good + g, total + t, wrong + w
+        return good, total, wrong
+    if isinstance(want, list) and want and all(isinstance(item, dict) for item in want):
+        good = total = 0
+        wrong = []
+        unused = list(enumerate(got)) if isinstance(got, list) else []
+        matched = []
+        for index, item in enumerate(want):
+            # bestes noch freies Gegenstück, damit ein fehlender Eintrag nicht alle verschiebt
+            best = max(unused, key=lambda pair: _json_leaves(item, pair[1])[0], default=None)
+            if best is not None and _json_leaves(item, best[1])[0] > 0:
+                unused.remove(best)
+                matched.append(best[0])
+                sub = best[1]
+            else:
+                sub = _MISSING
+            g, t, w = _json_leaves(item, sub, f"{path}[{index}]")
+            good, total, wrong = good + g, total + t, wrong + w
+        order_ok = (isinstance(got, list) and len(got) == len(want) and matched == sorted(matched)
+                    and len(matched) == len(want))
+        good, total = good + int(order_ok), total + 1
+        if not order_ok:
+            wrong.append(f"{path}: Anzahl oder Reihenfolge")
+        return good, total, wrong
+    if want is None:
+        ok = got is None
+    elif got is _MISSING:
+        ok = False
+    else:
+        ok = _same_json(got, want)
+    return int(ok), 1, ([] if ok else [path or "Wurzel"])
+
+
+_MISSING = object()
+
+
+def _check_json_deep(answer, params, _response, _execute):
+    data = _json_object(answer)
+    if data is None:
+        return 0.0, "kein gültiges JSON-Objekt"
+    good, total, wrong = _json_leaves(params["expected"], data)
+    reason = f"{good}/{total} Werte richtig"
+    return good / max(1, total), reason + (f" (falsch: {', '.join(wrong[:4])})" if wrong else "")
+
+
+def _sentences(text):
+    return [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
+
+
+def _list_items(text):
+    """Einträge einer nummerierten Liste `1. …` in Reihenfolge."""
+    return [(int(n), item.strip()) for n, item in
+            re.findall(r"^\s*(\d+)[.)]\s+(.+?)\s*$", text, re.MULTILINE)]
+
+
+def _paragraphs(text, skip):
+    """Absätze (durch Leerzeilen getrennt) ohne Anrede, Grußformel samt Signatur und Stichpunkte."""
+    if skip:
+        closing = text.find(skip[-1])
+        if closing >= 0 and len(skip) > 1:
+            text = text[:closing]
+        lines = [line for line in text.splitlines()
+                 if not any(line.strip().startswith(s) for s in skip)]
+        text = "\n".join(lines)
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()]
+    return [b for b in blocks
+            if not all(re.match(r"^\s*(?:[-*•]|\d+[.)])\s+", line) for line in b.splitlines() if line.strip())]
+
+
+def _rule(rule, answer):
+    """Ein Regelergebnis 0..1 samt Kurzname."""
+    kind = rule["kind"]
+    lines = [line.strip() for line in answer.splitlines() if line.strip()]
+    if kind == "lines":
+        return float(len(lines) == rule["count"]), f"genau {rule['count']} Zeilen"
+    if kind == "acrostic":
+        letters = "".join(line.lstrip("*_#>-• ")[:1] for line in lines).upper()
+        return float(letters == rule["word"].upper()), f"Akrostichon {rule['word']}"
+    if kind == "words_per_line":
+        ok = bool(lines) and all(rule["min"] <= len(words(line)) <= rule["max"] for line in lines)
+        return float(ok), f"{rule['min']}–{rule['max']} Wörter je Zeile"
+    if kind == "forbidden":
+        if rule.get("case_sensitive"):
+            hit = any(re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", answer) for w in rule["words"])
+        else:
+            hit = any(_contains_term(answer, w) for w in rule["words"])
+        return float(not hit), "verbotene Wörter fehlen"
+    if kind == "numbered":
+        items = _list_items(answer)
+        ok = [n for n, _ in items] == list(range(1, rule["count"] + 1))
+        return float(ok), f"Liste 1.–{rule['count']}."
+    if kind == "sorted_items":
+        items = [_fold(item) for _, item in _list_items(answer)]
+        return float(bool(items) and items == sorted(items)), "alphabetisch sortiert"
+    if kind == "uppercase_items":
+        items = [item for _, item in _list_items(answer)]
+        return float(bool(items) and all(item == item.upper() for item in items)), "Großbuchstaben"
+    if kind == "allowed_items":
+        allowed = {_fold(x) for x in rule["items"]}
+        items = [_fold(item.strip("*_ .")) for _, item in _list_items(answer)]
+        good = sum(1 for item in items if item in allowed)
+        return (good / len(items) if items else 0.0), "gültige Einträge"
+    if kind == "last_line":
+        return float(bool(lines) and lines[-1].strip("*_` ") == rule["text"]), f"letzte Zeile {rule['text']}"
+    if kind == "sentences":
+        return float(len(_sentences(answer)) == rule["count"]), f"genau {rule['count']} Sätze"
+    if kind in ("sentence_digits", "sentence_starts", "sentence_ends"):
+        parts = _sentences(answer)
+        index = rule["index"]
+        sentence = parts[index] if index < len(parts) else ""
+        if kind == "sentence_digits":
+            return float(len(re.findall(r"\d+(?:[.,]\d+)?", sentence)) == rule["count"]), \
+                f"Satz {index + 1}: {rule['count']} Zahl"
+        if kind == "sentence_starts":
+            return float(sentence.lstrip("*_„\"").startswith(rule["text"])), f"Satz {index + 1} beginnt richtig"
+        return float(sentence.rstrip("”“\"'»«*_ ").endswith(rule["text"])), f"Satz {index + 1} endet richtig"
+    if kind == "max_words":
+        return float(len(words(answer)) <= rule["max"]), f"höchstens {rule['max']} Wörter"
+    if kind == "word_range":
+        return float(rule["min"] <= len(words(answer)) <= rule["max"]), f"{rule['min']}–{rule['max']} Wörter"
+    if kind == "word_count":
+        count = len(re.findall(r"(?<!\w)" + re.escape(rule["word"].casefold()) + r"(?!\w)", answer.casefold()))
+        return float(count == rule["count"]), f"„{rule['word']}“ genau {rule['count']}×"
+    if kind == "terms":
+        groups = rule["groups"]
+        covered = sum(1 for aliases in groups if any(_contains_term(answer, a, True) for a in aliases))
+        return covered / len(groups), f"{covered}/{len(groups)} Pflichtinhalte"
+    if kind == "bullets":
+        bullets = [line for line in lines if re.match(r"^[-*•]\s+", line)]
+        return float(len(bullets) == rule["count"]), f"genau {rule['count']} Stichpunkte"
+    if kind == "no_bullets":
+        return float(not any(re.match(r"^(?:[-*•]|\d+[.)])\s+", line) for line in lines)), "keine Aufzählung"
+    if kind == "paragraphs":
+        count = len(_paragraphs(answer, rule.get("skip") or []))
+        return float(count == rule["count"]), f"genau {rule['count']} Absätze"
+    if kind == "contains":
+        return float(_fold(rule["text"]) in _fold(answer)), f"enthält „{rule['text']}“"
+    if kind == "german":
+        return float(_german(answer)), "Sprache Deutsch"
+    raise ValueError(f"unbekannte Regel {kind}")
+
+
+def _check_rules(answer, params, _response, _execute):
+    """Mehrere Vorgaben gleichzeitig; Score = Mittel der Regeln (Teilpunkte möglich)."""
+    results = [_rule(rule, answer) for rule in params["rules"]]
+    score = sum(value for value, _name in results) / len(results)
+    failed = [name for value, name in results if value < 1.0]
+    passed = len(results) - len(failed)
+    return score, (f"{passed}/{len(results)} Regeln erfüllt" +
+                   (": verletzt " + "; ".join(failed[:4]) if failed else ""))
+
+
+def _same_argument(got, want):
+    if isinstance(want, (int, float)) and not isinstance(want, bool):
+        number = got if isinstance(got, (int, float)) and not isinstance(got, bool) else parse_number(str(got))
+        return number is not None and abs(float(number) - float(want)) < 1e-6
+    return _fold(got) == _fold(want)
+
+
+def _check_tool_calls(_answer, params, response, _execute):
+    """Erwartete Aufrufe in beliebiger Reihenfolge; Zusatzaufrufe kosten Punkte."""
+    calls = response.get("tool_calls") if isinstance(response, dict) else None
+    calls = [_tool_arguments(call) for call in calls or []]
+    expected = params["calls"]
+    if not calls:
+        return 0.0, "kein Werkzeugaufruf"
+    remaining = list(calls)
+    points = 0.0
+    for want in expected:
+        best, best_index = 0.0, None
+        for index, (name, arguments) in enumerate(remaining):
+            if name != want["name"]:
+                continue
+            args = want["arguments"]
+            value = 0.5 + 0.5 * sum(1 for k, v in args.items()
+                                    if k in arguments and _same_argument(arguments[k], v)) / len(args)
+            if value > best:
+                best, best_index = value, index
+        if best_index is not None:
+            remaining.pop(best_index)
+        points += best
+    score = points / len(expected)
+    if remaining:
+        score *= len(expected) / (len(expected) + len(remaining))
+    reason = f"{points:.1f}/{len(expected)} Aufrufe richtig"
+    return score, reason + (f", {len(remaining)} überzählig" if remaining else "")
+
+
+def _check_no_tool(answer, params, response, _execute):
+    """Werkzeuge stehen bereit, werden aber nicht gebraucht: direkt antworten."""
+    calls = response.get("tool_calls") if isinstance(response, dict) else None
+    no_call = not calls
+    number = parse_number(answer)
+    correct = number is not None and abs(number - params["answer"]) < 1e-6
+    reason = ("ohne Werkzeug" if no_call else "unnötiger Werkzeugaufruf") + \
+             (", Antwort richtig" if correct else ", Antwort falsch")
+    return 0.5 * no_call + 0.5 * correct, reason
+
+
 _CHECKERS = {
     "number": _check_number, "exact": _check_exact, "assign": _check_assign,
     "order": _check_order, "labeled": _check_labeled, "json": _check_json,
     "bullets": _check_bullets, "sentences": _check_sentences, "summary": _check_summary,
     "email": _check_email, "tool_call": _check_tool_call, "code": _check_code,
+    "numbers": _check_numbers, "multi": _check_multi, "json_deep": _check_json_deep,
+    "rules": _check_rules, "tool_calls": _check_tool_calls, "no_tool": _check_no_tool,
 }
 
 
@@ -944,7 +1623,7 @@ def check_task(task, response, execute=True):
         response = {}
     answer = clean_answer(response.get("text"))
     params = task["check"]
-    if not answer and params["type"] != "tool_call":
+    if not answer and params["type"] not in ("tool_call", "tool_calls", "no_tool"):
         return {"score": 0.0, "reason": "Antwort leer (Tokenlimit erreicht?)"}
     try:
         score, reason = _CHECKERS[params["type"]](answer, params, response, execute)
@@ -1366,7 +2045,8 @@ class BenchRunner:
         think, extra, active = (None, 0, False) if cold else think_plan(
             info, self.think, self.num_predict)
         predict = None if cold else (self.num_predict or task["num_predict"] + extra)
-        limit = self.task_timeout * (THINK_TIMEOUT_FACTOR if active else 1.0)
+        limit = (self.task_timeout * (THINK_TIMEOUT_FACTOR if active else 1.0)
+                 * (task.get("timeout_factor") or 1.0))
         for attempt in (1, 2):
             collector.clear()
             try:
@@ -1582,7 +2262,7 @@ def judge_session(host, session, judge_model, cancel=None, on_event=None):
     nie in `quality` ein. Rückgabe ist die Anzahl bewerteter Antworten.
     """
     cancel = cancel or threading.Event()
-    catalog = {t["id"]: t for t in SUITE}
+    catalog = {t["id"]: t for t in ALL_TASKS}
     warnings = session.setdefault("warnings", [])
     # Hinweise früherer Judge-Läufe gelten nicht mehr (Rejudge ersetzt die Bewertung).
     warnings[:] = [w for w in warnings if not w.startswith("Judge ")]
@@ -1763,6 +2443,24 @@ def result_row(model, columns, delta=None):
                     f"{fn(model, delta):{align}{width}}" for _id, _l, width, align, fn in columns)
 
 
+CEILING_QUALITY = 99.0
+
+
+def ceiling_note(session):
+    """Hinweis, wenn mehrere Modelle die Höchstwertung erreichen (Aufgaben zu leicht)."""
+    models = [m for m in (session or {}).get("models", []) if isinstance(m, dict)]
+    top = [m.get("model") for m in models
+           if isinstance(_summary(m).get("quality"), (int, float)) and _summary(m)["quality"] >= CEILING_QUALITY]
+    if len(top) < 2:
+        return None
+    profile = ((session or {}).get("suite") or {}).get("profile")
+    if profile == "hard":
+        return (f"Decke erreicht: {len(top)} Modelle mit ≥ {CEILING_QUALITY:.0f} Punkten auch im Profil hard – "
+                "Unterschiede zeigen Tok/s, Latenz und Energie.")
+    return (f"Decke erreicht: {len(top)} Modelle mit ≥ {CEILING_QUALITY:.0f} Punkten. Die Aufgaben sind für "
+            "diese Modelle zu leicht; das Profil hard (schwere Aufgaben mit Teilpunkten) trennt stärker.")
+
+
 def format_results(session, detail=False):
     """Erzeugt den Ergebnisbericht einer Sitzung als Textzeilen."""
     suite = session.get("suite") or {}
@@ -1792,6 +2490,8 @@ def format_results(session, detail=False):
                  + ("" if options.get("execute", True) else ", Code nicht ausgeführt"))
     for warning in session.get("warnings") or []:
         lines.append(f"Warnung: {warning}")
+    if ceiling_note(session):
+        lines.append("Hinweis: " + ceiling_note(session))
     if not models:
         lines.append("Keine Modelle bewertet.")
         return lines
@@ -2174,7 +2874,8 @@ def handle_select_key(state, key):
         names = set(benchable(models))
         state["selected"] = set() if names and names <= state["selected"] else names
     elif key in (ord("p"), ord("P")):
-        state["profile"] = "full" if state["profile"] == "quick" else "quick"
+        state["profile"] = PROFILES[(PROFILES.index(state["profile"]) + 1) % len(PROFILES)] \
+            if state["profile"] in PROFILES else "quick"
     elif key in (ord("+"), ord("=")):
         state["repeat"] = min(10, state["repeat"] + 1)
     elif key == ord("-"):
@@ -2422,7 +3123,7 @@ RESULT_FOOTER = (("↑↓", "Modell", 1), ("Enter", "Details", 0), ("Tab/s", "so
                  ("v", "Vergleich", 2), ("l", "Sitzungen", 1), ("n", "neu", 1), ("q", None, 0), ("h", "Hilfe", 0))
 HELP_LINES = {
     "select": (("Leertaste", "Modell bzw. Kategorie an/aus"), ("Tab", "zwischen Modellen und Kategorien"),
-               ("↑↓ Bild Pos1 Ende", "Cursor bewegen"), ("a", "alle Modelle an/aus"), ("p", "Profil quick/full"),
+               ("↑↓ Bild Pos1 Ende", "Cursor bewegen"), ("a", "alle Modelle an/aus"), ("p", "Profil quick/full/hard"),
                ("+/-", "Wiederholungen"), ("e", "Code-Aufgaben ausführen an/aus"), ("j", "Judge-Modell wechseln"),
                ("r", "Modelle neu einlesen"), ("l", "gespeicherte Sitzungen"), ("Enter", "Benchmark starten"),
                ("q", "zurück bzw. beenden")),
@@ -2682,6 +3383,8 @@ def draw_result(scr, state, colors):
             add(scr, row + 1 + line, x + label_w + width + 3, f"{value:3.0f}", attr)  # nach "]" + Leerzeichen
     if state["message"]:
         add(scr, h - 2, 0, state["message"], colors["error"])
+    elif ceiling_note(session):
+        add(scr, h - 2, 0, ceiling_note(session), colors["status_yellow"])
     _footer(scr, colors, state, RESULT_FOOTER)
     if state["overlay"] is not None:
         model = next((m for m in models if m.get("model") == state["overlay"]), None)

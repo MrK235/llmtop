@@ -368,11 +368,11 @@ def session_detail(session, sessions):
     """Vollständige Sitzung plus Vergleich mit der vorherigen gleicher Suite."""
     previous = llmtop_bench.find_previous(sessions, session)
     tasks = {t["id"]: {"id": t["id"], "category": t["category"], "judge": bool(t.get("judge"))}
-             for t in llmtop_bench.SUITE}
+             for t in llmtop_bench.ALL_TASKS}
     return {"session": session,
             "previous": session_summary(previous) if previous else None,
             "deltas": llmtop_bench.compare_deltas(session, previous),
-            "catalog": tasks}
+            "catalog": tasks, "ceiling": llmtop_bench.ceiling_note(session)}
 
 
 class WebBench:
@@ -413,7 +413,7 @@ class WebBench:
                          digest=info.get("digest"))
         sessions = llmtop_bench.load_sessions(self.store_path)
         profiles = {}
-        for profile in ("quick", "full"):
+        for profile in llmtop_bench.PROFILES:
             tasks = llmtop_bench.select_tasks(profile)
             profiles[profile] = {"tasks": len(tasks),
                                  "per_category": {c: sum(1 for t in tasks if t["category"] == c)
@@ -431,7 +431,7 @@ class WebBench:
                            for k, (kind, low, high) in llmtop_bench.PARAM_LIMITS.items()},
                 "num_predict_limits": list(llmtop_bench.NUM_PREDICT_LIMITS),
                 "presets": llmtop_bench.PRESETS,
-                "task_num_predict": sorted({t["num_predict"] for t in llmtop_bench.SUITE})}
+                "task_num_predict": sorted({t["num_predict"] for t in llmtop_bench.ALL_TASKS})}
 
     def validate(self, config):
         """Prüft eine Startanfrage und liefert (Modelle, Aufgaben, normierte Konfiguration)."""
@@ -1611,7 +1611,7 @@ tr.click:focus-visible td,.srow:focus-visible,th.sort:focus-visible{outline:2px 
      <section>
       <h3>Aufgaben</h3>
       <div class="field"><span>Profil</span><div class="seg" id="bench-profile">
-       <button data-v="quick" aria-pressed="true">quick</button><button data-v="full" aria-pressed="false">full</button></div></div>
+       <button data-v="quick" aria-pressed="true" title="Kernaufgaben je Kategorie">quick</button><button data-v="full" aria-pressed="false" title="alle Grundaufgaben">full</button><button data-v="hard" aria-pressed="false" title="schwere Aufgaben mit Teilpunkten, eigene Suite">hard</button></div></div>
       <div class="cats" id="bench-cats"></div>
      </section>
      <section>
@@ -2467,7 +2467,8 @@ function renderResult() {
      ${sorted.map(m => { const cs = (m.summary || {}).categories || (m.scores || {}).categories || {};
         return `<tr><td class="mono">${esc(m.model)}</td>${usedCats.map(c => { const v = cs[c]; return `<td class="h">${isNum(v) ? `<span class="c-${scoreCls(v)}" style="background:color-mix(in srgb, var(--${scoreCls(v)}) ${Math.round(8 + v * 14)}%, transparent)">${Math.round(v * 100)}</span>` : `<span class="c-dim">–</span>`}</td>`; }).join("")}</tr>`; }).join("")}
      </tbody></table></div></div>` : "";
-  const warn = (s.warnings || []).map(w => `<div class="note">${esc(w)}</div>`).join("");
+  const warn = (s.warnings || []).map(w => `<div class="note">${esc(w)}</div>`).join("")
+    + (D.ceiling ? `<div class="note ceiling">${esc(D.ceiling)}</div>` : "");
   const prev = D.previous ? `Vergleich mit ${esc(whenLong(D.previous.started_at))}` : "keine frühere Sitzung mit gleicher Suite";
   const meta = [["Gestartet", when(s.started_at)], ["Dauer", dur((S.bench.sessions.find(x => x.bench_id === s.bench_id) || {}).duration_s)], ["Status", BSTATUS[s.status] || s.status], ["Profil", `${suite.profile || "?"} · ${(suite.tasks || []).length} × ${opt.repeat || 1}`],
     ["Suite", String(suite.id || "").slice(0, 12)], ["Ollama", hw.ollama_version || "–"], ["Judge", s.judge ? `${s.judge.model}${isNum(s.judge.total) ? ` · ${s.judge.rated}/${s.judge.total} bewertet` : ""}` : "–"]];
