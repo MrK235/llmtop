@@ -1831,8 +1831,21 @@ function sensorTip(s, kind) {
   return kind === "power" ? `GPU ${f(s.gpu_power_med_w, " W")} · CPU ${f(s.cpu_power_med_w, " W")} (Median der Aufgaben-Mittel)`
     : `GPU ${f(s.gpu_temp_max_c, " °C")} · CPU ${f(s.cpu_temp_max_c, " °C")} (Höchstwert)`;
 }
-function bval(m, k) {
+function sensorLine(s) {
+  const part = (l, w, t) => (isNum(w) || isNum(t)) ? ` · ${l} ${[isNum(w) ? w.toFixed(0) + " W" : "", isNum(t) ? t.toFixed(0) + " °C max" : ""].filter(Boolean).join(" ")}` : "";
+  return part("GPU", s.gpu_power_med_w, s.gpu_temp_max_c) + part("CPU", s.cpu_power_med_w, s.cpu_temp_max_c);
+}
+function sumOf(m) {  // ältere Sitzungen: Leistung/Temperatur aus den Aufgabenmetriken ableiten
   const s = m.summary || {};
+  if ("gpu_power_med_w" in s) return s;
+  const mt = (m.tasks || []).map(t => t.metrics).filter(Boolean), vals = k => mt.map(x => x[k]).filter(isNum);
+  const med = a => { a = a.slice().sort((x, y) => x - y); return a.length ? (a[Math.floor((a.length - 1) / 2)] + a[Math.floor(a.length / 2)]) / 2 : null; };
+  const max = a => a.length ? Math.max(...a) : null;
+  return Object.assign({}, s, {gpu_power_med_w: med(vals("gpu_power_mean_w")), cpu_power_med_w: med(vals("cpu_power_mean_w")),
+    gpu_temp_max_c: max(vals("temp_max_c")), cpu_temp_max_c: max(vals("cpu_temp_max_c"))});
+}
+function bval(m, k) {
+  const s = sumOf(m);
   return {model: m.model, quality: s.quality, judge: s.judge, tps: s.decode_tps_med, ttft: s.ttft_med_s, prefill: s.prefill_tps_med,
     load: (m.cold || {}).load_s, j1k: s.j_per_1k_out_med, power: pick(s.gpu_power_med_w, s.cpu_power_med_w), temp: pick(s.gpu_temp_max_c, s.cpu_temp_max_c), vram: m.vram_peak_mb, gpu: m.offload_gpu_pct, qwh: s.quality_per_wh}[k];
 }
@@ -1848,7 +1861,7 @@ function renderResult() {
   const sorted = has.concat(miss);
   const deltas = D.deltas || {};
   const cells = m => {
-    const s = m.summary || {}, d = deltas[m.model] || {};
+    const s = sumOf(m), d = deltas[m.model] || {};
     const dq = isNum(d.quality) ? ` <span class="${d.quality >= 0 ? "c-green" : "c-red"}" title="gegenüber vorheriger Sitzung">${d.quality >= 0 ? "+" : ""}${d.quality.toFixed(1)}</span>` : "";
     const dt = isNum(d.decode_tps) ? ` <span class="${d.decode_tps >= 0 ? "c-green" : "c-red"}">${d.decode_tps >= 0 ? "+" : ""}${d.decode_tps.toFixed(1)}</span>` : "";
     const out = {model: `<span class="mono">${esc(m.model)}</span>${m.status && m.status !== "completed" ? ` <span class="pill c-${BSTATUS_CLS[m.status] || "dim"}">${esc(BSTATUS[m.status] || m.status)}</span>` : ""}<div class="hint mono">${esc([m.params, m.quant].filter(Boolean).join(" · "))}</div>`,
@@ -1900,7 +1913,7 @@ function renderTasks() {
      <td class="n">${tok(x.output_tokens)}</td><td class="n c-${rateCls(x.decode_tps)}">${fx(x.decode_tps, 1)}</td><td class="n">${secs(x.first_token_duration_s)}</td><td class="n">${secs(x.wall_s)}</td>
      <td class="trunc" style="max-width:340px" title="${esc(t.check)}">${esc(t.check)}${t.truncated ? ' <span class="pill c-amber">Tokenlimit</span>' : ""}</td></tr>`; }).join("");
   el.innerHTML = `<div class="panel"><div class="ph"><h2>Aufgaben</h2><span class="sub">${esc(m.model)}</span>
-     <span class="right hint mono">Kaltstart ${secs(cold.load_s)} · TTFT ${secs(cold.ttft_s)} · ${fx(sm.wall_s, 0, " s")} gesamt${isNum(sm.energy_wh) ? " · " + sm.energy_wh.toFixed(3) + " Wh" : ""}</span></div>
+     <span class="right hint mono">Kaltstart ${secs(cold.load_s)} · TTFT ${secs(cold.ttft_s)} · ${fx(sm.wall_s, 0, " s")} gesamt${isNum(sm.energy_wh) ? " · " + sm.energy_wh.toFixed(3) + " Wh" : ""}${sensorLine(sumOf(m))}</span></div>
      <div class="tbl-wrap"><table><thead><tr><th></th><th>Aufgabe</th><th class="n">Score</th><th class="n">Judge</th><th class="n">Tokens</th><th class="n">Tok/s</th><th class="n">TTFT</th><th class="n">Zeit</th><th>Prüfung</th></tr></thead>
      <tbody>${rows || `<tr><td colspan="9" class="empty">Keine Aufgaben.</td></tr>`}</tbody></table></div></div>`;
   $$("#task-panel tr.click").forEach(tr => tr.onclick = () => showTask(m, m.tasks[+tr.dataset.i]));
@@ -1946,11 +1959,21 @@ function renderRun(b, st) {
     || `<div style="display:block" class="c-dim">Warte auf erste Aufgabe …</div>`;
   const s = st && st.sensors;
   if (s) {
-    const g = (s.gpus || [])[0];
-    $("#run-sensors").innerHTML = meter("CPU", s.cpu.pct, fx(s.cpu.pct, 0, "%"), utilCls(s.cpu.pct)) + meter("RAM", s.ram.pct, fx(s.ram.pct, 0, "%"), utilCls(s.ram.pct)) +
-      (g ? meter("GPU", g.util, isNum(g.util) ? g.util + "%" : "n/a", utilCls(g.util)) + meter("VRAM", g.vram_pct, fx(g.vram_pct, 0, "%"), utilCls(g.vram_pct)) +
-        (isNum(g.power_watt) ? `<div class="meter"><span class="lbl">Power</span><span></span><span class="val">${g.power_watt.toFixed(0)} W</span></div>` : "") +
-        (isNum(g.temp_c) ? `<div class="meter"><span class="lbl">Temp</span><span></span><span class="val c-${tempCls(g.temp_c)}">${g.temp_c.toFixed(0)} °C</span></div>` : "") : "");
+    const row = (label, text, cls) => `<div class="meter"><span class="lbl">${label}</span><span></span><span class="val c-${cls || "dim"}">${text}</span></div>`;
+    const c = s.cpu, gpus = s.gpus || [];
+    let h = meter("CPU", c.pct, fx(c.pct, 0, "%"), utilCls(c.pct)) +
+      (isNum(c.power_w) ? row("Power", c.power_w.toFixed(0) + " W", "text") : "") +
+      (isNum(c.temp_c) ? row("Temp", c.temp_c.toFixed(0) + " °C", tempCls(c.temp_c)) : "") +
+      meter("RAM", s.ram.pct, fx(s.ram.pct, 0, "%"), utilCls(s.ram.pct));
+    gpus.forEach((g, i) => {
+      const tag = gpus.length > 1 ? `GPU${i}` : "GPU";
+      h += meter(tag, g.util, isNum(g.util) ? g.util + "%" : "n/a", utilCls(g.util), g.name);
+      if (isNum(g.mem_total)) h += meter("VRAM", g.vram_pct, fx(g.vram_pct, 0, "%"), utilCls(g.vram_pct));
+      if (g.power_scope === "cpu") h += row("Power", "in CPU-Power", "dim");
+      else if (isNum(g.power_watt)) h += row("Power", g.power_watt.toFixed(0) + " W", "text");
+      if (isNum(g.temp_c)) h += row("Temp", g.temp_c.toFixed(0) + " °C", tempCls(g.temp_c));
+    });
+    $("#run-sensors").innerHTML = h;
   }
 }
 async function pollBench() {

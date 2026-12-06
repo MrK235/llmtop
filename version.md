@@ -17,6 +17,11 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.15 — 06.12.2026
+
+- Weboberfläche, Benchmark-Lauf: Das Sensorfeld zeigt jetzt CPU-Power und -Temperatur sowie alle GPUs (Last, VRAM, Power, Temperatur), nicht mehr nur die erste GPU. Die Aufgabenübersicht eines Modells nennt Leistung und Höchsttemperatur.
+- Ältere Sitzungen ohne die neuen Zusammenfassungsfelder leiten Watt und °C in der Ergebnistabelle aus den gespeicherten Aufgabenmetriken ab (CPU-Werte gibt es dort erst ab 2.5.13).
+
 ### 2.5.14 — 06.12.2026
 
 - Intel-iGPUs: Fehlt `gt_busy_percent`, wird die GPU-Auslastung aus der RC6-Ruhezeit (`card*/power/rc6_residency_ms`, ersatzweise `card*/gt/gt*/rc6_residency_ms`) genähert; die erste Messung bleibt `n/a`. Nur auf Basis des sysfs-Layouts geprüft, nicht an echter Intel-Hardware.
