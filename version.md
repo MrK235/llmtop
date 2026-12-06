@@ -17,6 +17,21 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.18 — 06.12.2026
+
+Umsetzung des UI/UX- und Code-Reviews der Weboberfläche:
+
+- Sicherheit: Auch mit `--web-bind 0.0.0.0` wird der `Host`-Header geprüft (IP-Adressen, `localhost`, eigener Rechnername, neue Option `--web-allow-host`); DNS-Rebinding kann Seite und Token nicht mehr lesen.
+- Last: Die Run-History wird nur im Bereich Runs geladen und per ETag (`304`) abgeglichen statt alle 5 s 800 KB zu übertragen. `/api/bench/state` enthält die vollständige Sitzung nicht mehr (`session_status` statt `session`).
+- Bedienung: Ansichten werden per DOM-Abgleich aktualisiert statt neu erzeugt; Klicks gehen beim sekündlichen Aktualisieren nicht mehr verloren, Balken animieren wieder.
+- Benchmark-Fortschritt zählt im Server (`tasks_done`/`tasks_total`); er hängt nicht mehr bei über 400 Aufgaben und erreicht 100 %, wenn ein Modell nach Fehlern übersprungen wird.
+- Server nicht erreichbar: Abfrageabstand wächst bis 30 s, Anzeige wird abgeblendet und nennt den Zeitpunkt der letzten Werte.
+- API: POST-Bodies müssen JSON-Objekte sein (sonst 400 statt 500); Modellnamen müssen Text sein; `models` beim Benchmark-Start muss eine Liste sein.
+- Barrierefreiheit: Tabellenzeilen, Sitzungskarten und Sortierköpfe per Tastatur (Tab, Enter/Leertaste), Modellauswahl im Benchmark per Checkbox erreichbar, Reiter mit `tabpanel`/`aria-controls` und Pfeiltasten, Detailfenster als Dialog mit Fokusführung und `inert` im geschlossenen Zustand, Beschriftungen für Such- und Formularfelder; Kontrast von Hinweistexten (beide Themes) sowie Cyan/Amber im hellen Theme auf mindestens 4,5 : 1 angehoben.
+- Konfigurations-Snippet: ohne HTTPS/localhost wird der Text markiert (bzw. per Ersatzweg kopiert) statt „nicht möglich“.
+- Kleinigkeiten: Sitzungsliste zeigt `think an/aus` statt `true/false`; Aktionen der Ollama-Modellliste bleiben beim waagerechten Scrollen sichtbar, Tastenhinweise entfallen auf schmalen Bildschirmen; feste iGPU-Speicherbereiche werden neutral dargestellt und verfälschen den VRAM-Verlauf nicht; Runs-Bereich mit nur einem Scrollbereich; ein Download, der beim Abbrechen bereits fertig ist, bleibt „fertig“.
+- Tests: Host-Prüfung, ungültige Bodies, ETag, Fortschrittszähler, Download-Abschluss, VRAM-Verlauf ohne iGPU, Barrierefreiheits-Marker.
+
 ### 2.5.17 — 06.12.2026
 
 - Weboberfläche: neuer Reiter **Ollama** (Taste `4`) zur Verwaltung des Ollama-Servers. Modelle herunterladen (mit Fortschritt, Rate, Restzeit, Abbrechen), laden (wählbares `keep_alive`, Embedding-Modelle über `/api/embed`) und entladen, löschen (mit Rückfrage), kopieren und als Variante mit eigenen Parametern (`num_ctx`, `num_predict`, `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`, `num_gpu`, `num_thread`) und System-Prompt anlegen; Details aus `/api/show`. Laden, Entladen und Löschen sind während eines Benchmarks gesperrt.

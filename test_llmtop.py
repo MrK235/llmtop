@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -2383,7 +2384,10 @@ def test_web_bench_run_end_to_end():
                 break
             time.sleep(0.1)
         assert not state['running'] and state['phase'] == 'done' and state['error'] is None
-        assert state['session']['status'] == 'completed' and len(state['log']) >= 2
+        assert state['session_status'] == 'completed' and len(state['log']) >= 2
+        assert 'session' not in state  # vollständige Sitzung nur über /api/bench/sessions/<id>
+        assert state['tasks_total'] == 2 * len(llmtop_bench.select_tasks('quick', ['rechnen', 'logik']))
+        assert state['tasks_done'] == state['tasks_total']
         sessions = call('/api/bench/sessions')[1]['sessions']
         assert sessions[0]['bench_id'] == state['bench_id'] and sessions[0]['best_model'] == 'gut:1b'
         assert [m['model'] for m in sessions[0]['results']] == ['gut:1b', 'schlecht:1b']
@@ -2405,7 +2409,7 @@ def test_web_bench_cancel():
         while time.time() < deadline and call('/api/bench/state')[1]['running']:
             time.sleep(0.1)
         state = call('/api/bench/state')[1]
-        assert not state['running'] and state['session']['status'] == 'aborted'
+        assert not state['running'] and state['session_status'] == 'aborted'
 
 
 def test_web_history_groups_like_tui():
@@ -2735,8 +2739,89 @@ def test_ollama_server_config_sources():
     assert sources.valid_model_name('hf.co/user/repo:Q4_K_M') and sources.valid_model_name('qwen3:8b')
 
 
+def test_web_host_check_for_wildcard_bind():
+    app = llmtop_web.WebApp('http://127.0.0.1:9', 'test', use_nvidia=False, bind='0.0.0.0', port=11436,
+                            sampler=object(), bench=object(), admin=object(), allow_hosts=['llm.lan'])
+    allowed = ['192.168.1.20:11436', '192.168.1.20', '[fe80::1]:11436', 'localhost:11436',
+               'LLM.lan:11436', socket.gethostname() + ':11436', socket.gethostname() + '.local:11436']
+    for header in allowed:
+        assert app.host_allowed(header), header
+    for header in ('evil.example:11436', 'evil.example', '192.168.1.20:80', '', None, 'a:b', '[::1'):
+        assert not app.host_allowed(header), header
+    local = llmtop_web.WebApp('http://127.0.0.1:9', 'test', use_nvidia=False, port=11436, sampler=object(),
+                              bench=object(), admin=object(), allow_hosts=['llm.lan'])
+    assert local.host_allowed('llm.lan:11436') and not local.host_allowed('192.168.1.20:11436')
+
+
+def test_web_rejects_non_object_bodies_and_uses_etag():
+    import urllib.error
+    import urllib.request
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        app, call = web['app'], web['call']
+        base = f'http://127.0.0.1:{app.port}'
+        for raw in (b'[]', b'"x"', b'1'):
+            req = urllib.request.Request(base + '/api/ollama/pull', data=raw, method='POST',
+                                         headers={'X-Llmtop-Token': app.token})
+            try:
+                urllib.request.urlopen(req, timeout=5)
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 400 and 'Objekt' in json.loads(exc.read())['error']
+            else:
+                raise AssertionError('Body ohne JSON-Objekt muss abgelehnt werden')
+        status, body = call('/api/ollama/pull', {'model': 123})
+        assert status == 400 and 'Text' in body['error']
+        status, body = call('/api/bench/start', {'models': 'gut:1b'})
+        assert status == 400 and 'Liste' in body['error']
+        with urllib.request.urlopen(base + '/api/history?group=1', timeout=5) as res:
+            etag = res.headers['ETag']
+            assert etag and json.loads(res.read()) == {'groups': []}
+        req = urllib.request.Request(base + '/api/history?group=1', headers={'If-None-Match': etag})
+        try:
+            urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 304
+        else:
+            raise AssertionError('Unveränderte History muss 304 liefern')
+
+
+def test_web_pull_success_wins_over_late_cancel():
+    admin = llmtop_web.OllamaAdmin('http://x')
+    job = {'model': 'neu:1b', 'state': 'running', 'status': '', 'total': 0, 'completed': 0, 'rate': None,
+           'error': None, 'started': 0, 'finished': None, '_parts': {}}
+
+    def stream(*_args, **_kwargs):
+        yield {'status': 'pulling', 'digest': 'd', 'total': 10, 'completed': 10}
+        job['state'] = 'cancelling'  # Abbruch kommt, während Ollama schon fertig ist
+        yield {'status': 'success'}
+    saved = llmtop_sources.ollama_stream
+    try:
+        llmtop_sources.ollama_stream = stream
+        admin._pull_worker(job)
+    finally:
+        llmtop_sources.ollama_stream = saved
+    assert job['state'] == 'done' and job['finished']
+
+
+def test_web_vram_series_ignores_uma_igpu():
+    dgpu = {'source': 'nvidia-smi', 'mem_total': 8151, 'vram_pct': 5.0}
+    igpu = {'source': 'sysfs', 'mem_total': 512, 'vram_pct': 91.0}
+    assert llmtop_web._vram_values([dgpu, igpu]) == [5.0]
+    assert llmtop_web._vram_values([igpu]) == [91.0]
+    assert llmtop_web._sensor_totals({'gpus': [dgpu, igpu], 'cpu': {}})['vram'] == 5.0
+
+
+def test_web_page_accessibility_markers():
+    page = llmtop_web.PAGE
+    for t in ('monitor', 'runs', 'bench', 'ollama'):
+        assert f'aria-controls="tab-{t}"' in page and f'aria-labelledby="tabbtn-{t}"' in page
+    assert 'role="dialog"' in page and 'inert' in page
+    assert 'tabindex="-1" ${S.bench.selected' not in page
+    assert '<tr class="click' not in page and '<tr tabindex="0" class="click' in page
+    assert 'setInterval(' not in page  # Schleifen planen sich selbst (Backoff)
+
+
 def test_web_cli_options_require_web():
-    for argv in (['--web-port', '1'], ['--web-bind', '0.0.0.0']):
+    for argv in (['--web-port', '1'], ['--web-bind', '0.0.0.0'], ['--web-allow-host', 'llm.lan']):
         try:
             with contextlib.redirect_stderr(io.StringIO()):
                 llmtop_cli.main(argv)

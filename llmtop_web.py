@@ -10,10 +10,13 @@ Schutz: Standardmäßig nur Loopback. Der Host-Header wird gegen die erlaubten
 Namen geprüft (DNS-Rebinding), schreibende Endpunkte verlangen das zufällige
 Sitzungstoken aus der ausgelieferten Seite (CSRF).
 """
+import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import secrets
+import socket
 import threading
 import time
 import urllib.parse
@@ -118,7 +121,7 @@ class LiveSampler:
     def _record(self, sensors, runs):
         gpus = sensors.get("gpus") or []
         utils = [g["util"] for g in gpus if isinstance(g.get("util"), (int, float))]
-        vram = [g["vram_pct"] for g in gpus if isinstance(g.get("vram_pct"), (int, float))]
+        vram = _vram_values(gpus)
         watts = [g["power_watt"] for g in gpus if isinstance(g.get("power_watt"), (int, float))
                  and g.get("power_scope") != "cpu"]
         temps = [g["temp_c"] for g in gpus if isinstance(g.get("temp_c"), (int, float))]
@@ -141,11 +144,23 @@ class LiveSampler:
         return state
 
 
+def _is_uma(gpu):
+    """iGPU mit festem Speicherbereich (sysfs, ≤ 2 GiB): hohe Belegung ist normal."""
+    total = gpu.get("mem_total")
+    return gpu.get("source") == "sysfs" and isinstance(total, (int, float)) and total <= 2048
+
+
+def _vram_values(gpus):
+    """VRAM-Anteile für Verläufe; feste iGPU-Bereiche zählen nur ohne eigene Grafikkarte."""
+    values = [g["vram_pct"] for g in gpus if isinstance(g.get("vram_pct"), (int, float)) and not _is_uma(g)]
+    return values or [g["vram_pct"] for g in gpus if isinstance(g.get("vram_pct"), (int, float))]
+
+
 def _sensor_totals(sensors):
     """Verdichtet GPU- und CPU-Werte eines Sensordurchlaufs für die Run-Verläufe."""
     gpus = sensors.get("gpus") or []
     utils = [g["util"] for g in gpus if isinstance(g.get("util"), (int, float))]
-    vram = [g["vram_pct"] for g in gpus if isinstance(g.get("vram_pct"), (int, float))]
+    vram = _vram_values(gpus)
     gpu_w = [g["power_watt"] for g in gpus if isinstance(g.get("power_watt"), (int, float))
              and g.get("power_scope") != "cpu"]
     cpu = sensors.get("cpu") or {}
@@ -383,7 +398,8 @@ class WebBench:
     def _idle():
         return {"running": False, "phase": "idle", "progress": {}, "log": [], "session": None,
                 "started": None, "estimate_s": None, "config": None, "error": None,
-                "judge": None, "bench_id": None, "models_done": 0}
+                "judge": None, "bench_id": None, "models_done": 0,
+                "tasks_done": 0, "tasks_total": None, "per_model": None, "_model_tasks": 0}
 
     def options(self):
         """Modelle, Kategorien und Profile für das Auswahlformular."""
@@ -434,7 +450,9 @@ class WebBench:
         if not installed:
             raise ValueError("Keine Modelle installiert oder Ollama nicht erreichbar")
         wanted = config.get("models")
-        if not isinstance(wanted, list) or not wanted:
+        if wanted is not None and not isinstance(wanted, list):
+            raise ValueError("Modelle müssen als Liste angegeben werden")
+        if not wanted:
             raise ValueError("Mindestens ein Modell auswählen")
         unknown = [m for m in wanted if m not in installed]
         if unknown:
@@ -472,8 +490,10 @@ class WebBench:
             sessions = llmtop_bench.load_sessions(self.store_path)
             self.cancel = threading.Event()
             self.state = self._idle()
+            per_model = len(tasks) * normalized["repeat"]
             self.state.update(running=True, phase="start", started=time.time(),
-                              config=normalized,
+                              config=normalized, per_model=per_model,
+                              tasks_total=per_model * len(models),
                               estimate_s=llmtop_bench.estimate_seconds(
                                   tasks, normalized["repeat"], len(models), sessions))
             self.runner = self.runner_factory(
@@ -519,6 +539,8 @@ class WebBench:
             elif kind == "task_done":
                 entry = event.get("entry") or {}
                 metrics = entry.get("metrics") or {}
+                state["_model_tasks"] += 1
+                state["tasks_done"] += 1
                 state["log"].append({
                     "model": event.get("model"), "task_id": entry.get("task_id"),
                     "category": entry.get("category"), "rep": entry.get("rep"),
@@ -530,6 +552,10 @@ class WebBench:
                 del state["log"][:-MAX_BENCH_LOG]
             elif kind == "model_done":
                 state["models_done"] += 1
+                # Übersprungene Aufgaben (Abbruch nach Fehlern) zählen als erledigt.
+                if state["per_model"]:
+                    state["tasks_done"] = state["models_done"] * state["per_model"]
+                state["_model_tasks"] = 0
                 if self.runner is not None and self.runner.session is not None:
                     state["session"] = _json_copy(self.runner.session)
             elif kind == "judge_start":
@@ -552,8 +578,12 @@ class WebBench:
             return True
 
     def snapshot(self):
+        """Zustand für die Seite; ohne die vollständige Sitzung (die lädt die Ergebnisansicht)."""
         with self._lock:
-            state = _json_copy(self.state)
+            session = self.state.get("session") or {}
+            light = {k: v for k, v in self.state.items() if k != "session" and not k.startswith("_")}
+            state = _json_copy(light)
+            state["session_status"] = session.get("status")
         if state["started"]:
             state["elapsed_s"] = round(time.time() - state["started"], 1)
         return state
@@ -605,7 +635,9 @@ class OllamaAdmin:
 
     @staticmethod
     def _name(value, field="model"):
-        name = str(value or "").strip()
+        if not isinstance(value, str):
+            raise ValueError(f"{field}: Modellname als Text erwartet")
+        name = value.strip()
         if not llmtop_sources.valid_model_name(name):
             raise ValueError(f"{field}: ungültiger Modellname")
         return name
@@ -682,9 +714,12 @@ class OllamaAdmin:
         return self._job_view(job)
 
     def _pull_worker(self, job):
-        last_t, last_done = time.monotonic(), 0
+        last_t, last_done, success = time.monotonic(), 0, False
         try:
             for item in llmtop_sources.ollama_stream(self.host, "/api/pull", {"model": job["model"], "stream": True}):
+                if item.get("status") == "success":
+                    success = True
+                    break
                 if job["state"] == "cancelling":
                     break
                 if item.get("error"):
@@ -701,10 +736,8 @@ class OllamaAdmin:
                         rate = (job["completed"] - last_done) / (now - last_t)
                         job["rate"] = rate if job["rate"] is None else 0.6 * job["rate"] + 0.4 * rate
                         last_t, last_done = now, job["completed"]
-                if item.get("status") == "success":
-                    break
             with self.lock:
-                if job["state"] == "cancelling":
+                if job["state"] == "cancelling" and not success:
                     job["state"], job["status"] = "cancelled", "abgebrochen"
                 else:
                     job["state"], job["status"] = "done", "fertig"
@@ -712,7 +745,8 @@ class OllamaAdmin:
             with self.lock:
                 job["state"], job["error"] = "error", f"{exc}" if isinstance(exc, ValueError) else f"{type(exc).__name__}: {exc}"
         finally:
-            job["finished"] = time.time()
+            with self.lock:
+                job["finished"] = time.time()
 
     def cancel_pull(self, name):
         name = self._name(name)
@@ -826,20 +860,73 @@ class OllamaAdmin:
 
 # -------------------------------------------------------------------- HTTP --
 
-def allowed_host_names(bind, port):
+def allowed_host_names(bind, port, extra=()):
     """Host-Header, die der Server akzeptiert (Schutz gegen DNS-Rebinding)."""
     names = {"localhost", "127.0.0.1", "[::1]"}
     if bind not in ("", "0.0.0.0", "::"):
         names.add(f"[{bind}]" if ":" in bind else bind)
+    names |= {str(name).strip().lower() for name in extra if str(name).strip()}
     return names | {f"{name}:{port}" for name in names}
+
+
+def _host_part(header):
+    """Zerlegt einen Host-Header in (Name, Port); None bei ungültigem Wert."""
+    value = (header or "").strip().lower()
+    if not value:
+        return None
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            return None
+        name, rest = value[1:end], value[end + 1:]
+        port = rest[1:] if rest.startswith(":") else (None if not rest else "?")
+    else:
+        name, sep, port = value.partition(":")
+        port = port if sep else None
+    if port is not None and not port.isdigit():
+        return None
+    return name, (int(port) if port else None)
+
+
+def _local_host_names():
+    names = {"localhost"}
+    try:
+        hostname = socket.gethostname().lower()
+        names |= {hostname, hostname + ".local", socket.getfqdn().lower()}
+    except OSError:
+        pass
+    return {n for n in names if n}
+
+
+def wildcard_host_allowed(header, port, extra=()):
+    """Host-Prüfung für --web-bind 0.0.0.0/::.
+
+    Erlaubt sind IP-Adressen, `localhost`, der eigene Rechnername (auch `.local`)
+    und mit --web-allow-host freigegebene Namen. Fremde DNS-Namen werden
+    abgelehnt, damit eine Webseite per DNS-Rebinding weder Seite noch Token lesen kann.
+    """
+    parts = _host_part(header)
+    if parts is None:
+        return False
+    name, given_port = parts
+    if given_port is not None and given_port != port:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    allowed = _local_host_names() | {str(n).strip().lower() for n in extra if str(n).strip()}
+    return name in allowed
 
 
 class WebApp:
     """Bündelt Sampler, Benchmark und Zugriffsprüfung für den Handler."""
 
     def __init__(self, host, version, use_nvidia=True, bind=DEFAULT_WEB_BIND, port=DEFAULT_WEB_PORT,
-                 sampler=None, bench=None, collector_status=None, admin=None):
+                 sampler=None, bench=None, collector_status=None, admin=None, allow_hosts=()):
         self.host = host
+        self.allow_hosts = tuple(allow_hosts or ())
         self.version = version
         self.use_nvidia = use_nvidia
         self.bind = bind
@@ -852,9 +939,9 @@ class WebApp:
         self.admin = admin or OllamaAdmin(host, busy=lambda: self.bench.state.get("running", False))
 
     def host_allowed(self, header):
-        if self.bind in ("0.0.0.0", "::"):
-            return True  # bewusst für das LAN freigegeben
-        return bool(header) and header.lower() in allowed_host_names(self.bind, self.port)
+        if self.bind in ("0.0.0.0", "::", ""):
+            return wildcard_host_allowed(header, self.port, self.allow_hosts)
+        return bool(header) and header.lower() in allowed_host_names(self.bind, self.port, self.allow_hosts)
 
     def status(self):
         snap = self.sampler.snapshot()
@@ -892,9 +979,11 @@ def make_handler(app):
         def log_message(self, fmt, *args):
             log.debug("web %s - " + fmt, self.address_string(), *args)
 
-        def _send(self, status, body, content_type="application/json; charset=utf-8"):
+        def _send(self, status, body, content_type="application/json; charset=utf-8", extra_headers=None):
             data = body if isinstance(body, bytes) else body.encode("utf-8")
             self.send_response(status)
+            for key, value in (extra_headers or {}).items():
+                self.send_header(key, value)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
@@ -912,6 +1001,18 @@ def make_handler(app):
 
         def _json(self, status, value):
             self._send(status, json.dumps(value, ensure_ascii=False, default=str))
+
+        def _json_etag(self, value):
+            """JSON mit ETag; unveränderte Daten ergeben 304 ohne Inhalt."""
+            body = json.dumps(value, ensure_ascii=False, default=str).encode("utf-8")
+            etag = '"' + hashlib.sha1(body).hexdigest()[:20] + '"'
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            self._send(200, body, extra_headers={"ETag": etag})
 
         def _guard(self):
             if not app.host_allowed(self.headers.get("Host")):
@@ -937,10 +1038,9 @@ def make_handler(app):
                         limit = int((query.get("limit") or [HISTORY_LIMIT])[0])
                     except ValueError:
                         limit = HISTORY_LIMIT
-                    if (query.get("group") or ["0"])[0] == "1":
-                        self._json(200, {"groups": app.grouped_history(limit)})
-                    else:
-                        self._json(200, {"runs": app.history(limit)})
+                    value = ({"groups": app.grouped_history(limit)}
+                             if (query.get("group") or ["0"])[0] == "1" else {"runs": app.history(limit)})
+                    self._json_etag(value)
                 elif path == "/api/ollama/models":
                     try:
                         self._json(200, app.admin.models())
@@ -997,6 +1097,9 @@ def make_handler(app):
                 self._json(400, {"error": "ungültiges JSON"})
                 return
             path = urllib.parse.urlsplit(self.path).path
+            if not isinstance(body, dict):
+                self._json(400, {"error": "JSON-Objekt erwartet"})
+                return
             try:
                 self._post(path, body)
             except Exception as exc:  # pragma: no cover - Schutz des Serverthreads
@@ -1052,7 +1155,7 @@ def make_handler(app):
 
 
 def serve(host, version, bind=None, port=None, use_nvidia=True, rapl_reader=None,
-          collector_status=None, out=None, ready=None):
+          collector_status=None, out=None, ready=None, allow_hosts=()):
     """Startet den Webserver blockierend; Strg-C beendet ihn sauber."""
     import sys
     out = out or sys.stdout
@@ -1062,7 +1165,7 @@ def serve(host, version, bind=None, port=None, use_nvidia=True, rapl_reader=None
         raise ValueError("--web-port muss zwischen 0 und 65535 liegen")
     bench = WebBench(host, use_nvidia, rapl_reader=rapl_reader)
     app = WebApp(host, version, use_nvidia, bind, port, bench=bench,
-                 collector_status=collector_status)
+                 collector_status=collector_status, allow_hosts=allow_hosts)
     server = ThreadingHTTPServer((bind, port), make_handler(app))
     server.daemon_threads = True
     app.port = server.server_address[1]
@@ -1072,6 +1175,10 @@ def serve(host, version, bind=None, port=None, use_nvidia=True, rapl_reader=None
     if bind not in ("127.0.0.1", "::1", "localhost"):
         print("Hinweis: Die Oberfläche ist im Netzwerk erreichbar; Benchmarks und die "
               "Ollama-Verwaltung (auch Löschen) lassen sich von dort bedienen.", file=out, flush=True)
+        if bind in ("0.0.0.0", "::", ""):
+            names = ", ".join(sorted(_local_host_names() | set(allow_hosts or ()))) or "–"
+            print(f"Erlaubte Host-Namen: IP-Adressen, {names} (weitere mit --web-allow-host).",
+                  file=out, flush=True)
     if ready is not None:
         ready(app, server)
     try:
@@ -1100,7 +1207,7 @@ PAGE = r"""<!doctype html>
 <style>
 :root{
   --bg:#141718;--panel:#1b1f20;--panel2:#202526;--line:#2b3133;--line2:#353c3e;
-  --text:#d5dbdb;--dim:#8a9699;--faint:#5f6b6e;
+  --text:#d5dbdb;--dim:#8a9699;--faint:#838f92;
   --cyan:#00c7ae;--cyan-ink:#062b26;
   --green:#46c46c;--amber:#e8b13a;--orange:#ef8a3c;--red:#ef5b5b;--yellow:#d9c84a;
   --mono:ui-monospace,"JetBrains Mono","DejaVu Sans Mono","Cascadia Mono",Menlo,Consolas,monospace;
@@ -1109,12 +1216,12 @@ PAGE = r"""<!doctype html>
 }
 @media (prefers-color-scheme:light){:root:not([data-theme="dark"]){
   --bg:#f3f5f5;--panel:#ffffff;--panel2:#f7f9f9;--line:#dfe4e5;--line2:#cfd6d8;
-  --text:#1b2224;--dim:#5a676b;--faint:#8b979a;--cyan:#00897a;--cyan-ink:#e6f6f3;
-  --green:#23924a;--amber:#b7800f;--orange:#c4621a;--red:#cf3a3a;--yellow:#9a8a12;color-scheme:light;}}
+  --text:#1b2224;--dim:#4f5b5f;--faint:#667275;--cyan:#00796c;--cyan-ink:#e6f6f3;
+  --green:#1f8442;--amber:#8f6608;--orange:#c4621a;--red:#cf3a3a;--yellow:#9a8a12;color-scheme:light;}}
 :root[data-theme="light"]{
   --bg:#f3f5f5;--panel:#ffffff;--panel2:#f7f9f9;--line:#dfe4e5;--line2:#cfd6d8;
-  --text:#1b2224;--dim:#5a676b;--faint:#8b979a;--cyan:#00897a;--cyan-ink:#e6f6f3;
-  --green:#23924a;--amber:#b7800f;--orange:#c4621a;--red:#cf3a3a;--yellow:#9a8a12;color-scheme:light;}
+  --text:#1b2224;--dim:#4f5b5f;--faint:#667275;--cyan:#00796c;--cyan-ink:#e6f6f3;
+  --green:#1f8442;--amber:#8f6608;--orange:#c4621a;--red:#cf3a3a;--yellow:#9a8a12;color-scheme:light;}
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 var(--sans)}
 html{overflow-x:clip}
@@ -1390,6 +1497,19 @@ textarea{background:var(--panel2);border:1px solid var(--line);border-radius:4px
 .pgrid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
 .pgrid2 .field{grid-template-columns:100px minmax(0,1fr)}
 @media (max-width:640px){#bench-result .ph .right .hint{display:none}.pgrid2{grid-template-columns:1fr}}
+/* Aktionen der Modellliste bleiben auch bei waagerechtem Scrollen sichtbar */
+#adm-models td:last-child,#adm-models th:last-child{position:sticky;right:0;background:var(--panel);box-shadow:-1px 0 0 var(--line)}
+#adm-models tr.click:hover td:last-child{background:var(--panel2)}
+@media (max-width:640px){nav kbd{display:none}nav button{padding:6px 9px}#adm-models td.mono{min-width:170px}}
+/* Runs: ein Scrollbereich (Tabelle), keine zweite Seitenleiste */
+body[data-tab="runs"] footer{display:none}
+#run-table{overflow:auto}
+@media (min-width:641px){#tab-runs>.panel{display:flex;flex-direction:column;height:calc(100vh - var(--hdr, 57px) - 40px)}#run-table{flex:1;min-height:0}}
+/* Server nicht erreichbar: Werte als veraltet kennzeichnen */
+body.stale main{opacity:.55;filter:grayscale(.5)}
+.drawer:not(.open){visibility:hidden;transition:transform .2s ease,visibility 0s .2s}
+tr.click:focus-visible td,.srow:focus-visible,th.sort:focus-visible{outline:2px solid var(--cyan);outline-offset:-2px}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 #bench-result .kpis{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}
 @media (max-width:640px){.charts{grid-template-columns:repeat(2,minmax(0,1fr))}.chart{padding:10px}.chart .xa span:nth-child(2){display:none}main{padding:12px}.bar{padding:8px 12px;gap:10px}.status{margin-left:0}.meta{padding-left:0}}
 </style>
@@ -1398,11 +1518,11 @@ textarea{background:var(--panel2);border:1px solid var(--line);border-radius:4px
 <header>
  <div class="bar">
   <div class="brand"><div class="logo" aria-hidden="true">&gt;_</div>llmtop <span class="ver">__VERSION__</span></div>
-  <nav role="tablist">
-   <button role="tab" data-tab="monitor" aria-selected="true">Monitor<kbd>1</kbd></button>
-   <button role="tab" data-tab="runs" aria-selected="false">Runs<kbd>2</kbd></button>
-   <button role="tab" data-tab="bench" aria-selected="false">Benchmark<kbd>3</kbd></button>
-   <button role="tab" data-tab="ollama" aria-selected="false">Ollama<kbd>4</kbd></button>
+  <nav role="tablist" aria-label="Bereiche">
+   <button role="tab" id="tabbtn-monitor" aria-controls="tab-monitor" data-tab="monitor" aria-selected="true" tabindex="0">Monitor<kbd>1</kbd></button>
+   <button role="tab" id="tabbtn-runs" aria-controls="tab-runs" data-tab="runs" aria-selected="false" tabindex="-1">Runs<kbd>2</kbd></button>
+   <button role="tab" id="tabbtn-bench" aria-controls="tab-bench" data-tab="bench" aria-selected="false" tabindex="-1">Benchmark<kbd>3</kbd></button>
+   <button role="tab" id="tabbtn-ollama" aria-controls="tab-ollama" data-tab="ollama" aria-selected="false" tabindex="-1">Ollama<kbd>4</kbd></button>
   </nav>
   <div class="status">
    <span id="st-ollama"><span class="dot"></span>Ollama …</span>
@@ -1417,7 +1537,7 @@ textarea{background:var(--panel2);border:1px solid var(--line);border-radius:4px
 <main>
 <!-- ======================= Monitor ======================= -->
 <!-- Nur aktuelle Daten: Status, aktueller Run, geladene Modelle, Verlauf der letzten zwei Minuten. -->
-<section id="tab-monitor">
+<section id="tab-monitor" role="tabpanel" aria-labelledby="tabbtn-monitor">
  <div class="grid g-mon">
   <div class="panel" style="align-self:start">
    <div class="ph"><h2>Status</h2><span class="sub">aktuelle Werte</span></div>
@@ -1442,25 +1562,25 @@ textarea{background:var(--panel2);border:1px solid var(--line);border-radius:4px
 </section>
 
 <!-- ======================= Runs ======================= -->
-<section id="tab-runs" class="hidden">
+<section id="tab-runs" class="hidden" role="tabpanel" aria-labelledby="tabbtn-runs">
  <div class="panel">
   <div class="kpis" id="run-kpis"></div>
   <div class="toolbar">
-   <div class="seg" id="run-sources"></div>
-   <input type="search" id="run-filter" placeholder="Modell filtern" style="width:200px">
+   <div class="seg" id="run-sources" role="group" aria-label="Quelle"></div>
+   <input type="search" id="run-filter" placeholder="Modell filtern" aria-label="Runs nach Modell filtern" style="width:200px">
    <button class="iconbtn" id="grp-toggle">alle aufklappen</button>
    <span class="hint" id="run-count" style="margin-left:auto"></span>
   </div>
-  <div class="tbl-wrap" id="run-table" style="max-height:calc(100vh - 230px);overflow:auto"></div>
+  <div class="tbl-wrap" id="run-table"></div>
  </div>
 </section>
 
 <!-- ======================= Benchmark ======================= -->
-<section id="tab-bench" class="hidden">
+<section id="tab-bench" class="hidden" role="tabpanel" aria-labelledby="tabbtn-bench">
  <div class="grid g-bench">
   <aside class="panel side">
    <div class="ph"><h2>Benchmark</h2><span class="right"><button class="btn primary sm" id="nav-new">+ Neuer Lauf</button></span></div>
-   <div id="side-run" class="srow live hidden"></div>
+   <div id="side-run" class="srow live hidden" tabindex="0" role="button" aria-label="Laufenden Benchmark anzeigen"></div>
    <div class="sh" style="padding-bottom:8px"><span>Sitzungen</span><span class="sub" id="session-count"></span></div>
    <div class="sessions" id="sessions"><div class="empty">Keine Sitzungen.</div></div>
   </aside>
@@ -1522,20 +1642,20 @@ textarea{background:var(--panel2);border:1px solid var(--line);border-radius:4px
 </section>
 
 <!-- ======================= Ollama-Verwaltung ======================= -->
-<section id="tab-ollama" class="hidden">
+<section id="tab-ollama" class="hidden" role="tabpanel" aria-labelledby="tabbtn-ollama">
  <div class="grid g-adm">
   <div class="grid" style="align-content:start">
    <div class="panel">
     <div class="kpis" id="adm-kpis"></div>
     <div class="pullbar">
-     <input type="text" id="pull-name" list="pull-suggest" placeholder="Modell herunterladen, z. B. qwen3:8b oder hf.co/nutzer/repo:Q4_K_M" autocomplete="off" spellcheck="false">
+     <input type="text" id="pull-name" aria-label="Name des herunterzuladenden Modells" list="pull-suggest" placeholder="Modell herunterladen, z. B. qwen3:8b oder hf.co/nutzer/repo:Q4_K_M" autocomplete="off" spellcheck="false">
      <datalist id="pull-suggest"></datalist>
      <button class="btn primary sm" id="pull-start">Herunterladen</button>
      <span class="hint">Namen aus der Ollama-Bibliothek (ollama.com/library) oder von Hugging Face</span>
     </div>
     <div class="err" id="adm-error" style="padding:0 14px"></div>
     <div class="toolbar">
-     <input type="search" id="adm-filter" placeholder="Modelle filtern" style="width:220px">
+     <input type="search" id="adm-filter" placeholder="Modelle filtern" aria-label="Modelle filtern" style="width:220px">
      <span class="hint" id="adm-count" style="margin-left:auto"></span>
      <button class="iconbtn" id="adm-reload" title="Liste neu einlesen">neu einlesen</button>
     </div>
@@ -1554,8 +1674,8 @@ textarea{background:var(--panel2);border:1px solid var(--line);border-radius:4px
 </section>
 </main>
 
-<aside class="drawer" id="drawer" aria-hidden="true">
- <div class="ph"><h2 id="drawer-title">Details</h2><span class="right"><button class="iconbtn" id="drawer-close">Esc</button></span></div>
+<aside class="drawer" id="drawer" aria-hidden="true" role="dialog" aria-labelledby="drawer-title" inert>
+ <div class="ph"><h2 id="drawer-title">Details</h2><span class="right"><button class="iconbtn" id="drawer-close" aria-label="Details schließen (Esc)">Esc</button></span></div>
  <div class="pb" id="drawer-body"></div>
 </aside>
 
@@ -1579,6 +1699,9 @@ const whenLong = iso => { if (!iso) return "–"; const d = new Date(iso); retur
 const utilCls = p => !isNum(p) ? "dim" : p > 90 ? "red" : p >= 60 ? "orange" : p >= 30 ? "amber" : "green";
 const tempCls = t => !isNum(t) ? "dim" : t >= 85 ? "red" : t >= 70 ? "amber" : "green";
 const rateCls = r => !isNum(r) || r <= 0 ? "dim" : r < 10 ? "red" : r < 50 ? "amber" : "green";
+// iGPU mit festem Speicherbereich (UMA, ≤ 2 GiB laut sysfs): hohe Belegung ist normal.
+const isUma = g => g && g.source === "sysfs" && isNum(g.mem_total) && g.mem_total <= 2048;
+const vramCls = g => isUma(g) ? "cyan" : utilCls(g.vram_pct);
 const offCls = g => !isNum(g) ? "dim" : g > 55 ? "green" : g >= 45 ? "amber" : "red";
 const scoreCls = s => !isNum(s) ? "dim" : s >= .99 ? "green" : s >= .66 ? "amber" : s > 0 ? "orange" : "red";
 const qualCls = q => !isNum(q) ? "dim" : q >= 80 ? "green" : q >= 60 ? "amber" : q >= 40 ? "orange" : "red";
@@ -1597,6 +1720,36 @@ async function api(path, opts = {}) {
   return data;
 }
 
+// Gleicht neues HTML mit dem bestehenden DOM ab, statt alles neu zu erzeugen: Knöpfe,
+// Fokus und Klicks bleiben erhalten, CSS-Übergänge (Balken) laufen.
+function morph(el, html) {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  morphChildren(el, tpl.content);
+}
+function morphChildren(cur, next) {
+  const a = Array.from(cur.childNodes), b = Array.from(next.childNodes);
+  b.forEach((n, i) => {
+    const o = a[i];
+    if (!o) { cur.appendChild(n); return; }
+    if (o.nodeType !== n.nodeType || o.nodeName !== n.nodeName) { cur.replaceChild(n, o); return; }
+    if (n.nodeType !== 1) { if (o.nodeValue !== n.nodeValue) o.nodeValue = n.nodeValue; return; }
+    const focused = o === document.activeElement;
+    for (const at of Array.from(o.attributes)) if (!n.hasAttribute(at.name)) o.removeAttribute(at.name);
+    for (const at of Array.from(n.attributes)) if (o.getAttribute(at.name) !== at.value && !(focused && at.name === "value")) o.setAttribute(at.name, at.value);
+    if (o.tagName === "INPUT") {
+      if (o.type === "checkbox" || o.type === "radio") o.checked = n.hasAttribute("checked");
+      else if (!focused && n.hasAttribute("value")) o.value = n.getAttribute("value");
+    }
+    morphChildren(o, n);
+  });
+  for (let i = a.length - 1; i >= b.length; i--) cur.removeChild(a[i]);
+}
+Object.defineProperty(Element.prototype, "morphHTML", {set(v) { morph(this, v); }, configurable: true});
+function labelFields(root = document) {
+  $$(".field", root).forEach(f => { const sp = f.querySelector(":scope>span"), i = f.querySelector("input,select,textarea");
+    if (sp && i && !i.getAttribute("aria-label") && f.tagName !== "LABEL") i.setAttribute("aria-label", sp.textContent.trim()); });
+}
 function meter(label, pct, valText, cls, title) {
   const w = isNum(pct) ? Math.max(0, Math.min(100, pct)) : 0;
   return `<div class="meter"${title ? ` title="${esc(title)}"` : ""}><span class="lbl">${esc(label)}</span>
@@ -1636,7 +1789,7 @@ function chart(title, values, opts) {
 const niceMax = v => { const steps = [1, 2, 5, 10, 20, 50, 100, 150, 200, 300, 400, 500, 750, 1000, 2000, 5000, 10000, 20000, 50000, 100000]; return steps.find(x => x >= v) || Math.ceil(v / 50000) * 50000; };
 function renderCharts(st) {
   const s = st.sensors, ser = st.series || {};
-  if (!s) { $("#charts").innerHTML = `<div class="empty">Erste Messung läuft …</div>`; return; }
+  if (!s) { $("#charts").morphHTML = `<div class="empty">Erste Messung läuft …</div>`; return; }
   const has = k => (ser[k] || []).some(isNum);
   const gpus = s.gpus || [], multi = gpus.length > 1;
   const out = [chart("CPU-Last", ser.cpu, {unit: "%", max: 100, cls: utilCls}), chart("RAM", ser.ram, {unit: "%", max: 100, cls: utilCls})];
@@ -1647,7 +1800,7 @@ function renderCharts(st) {
     out.push(chart(multi ? "GPU-Power (Summe)" : "GPU-Power", ser.gpu_w, {unit: "W", max: niceMax(Math.max(lim, ...ser.gpu_w.filter(isNum)))})); }
   if (has("cpu_t")) out.push(chart("CPU-Temperatur", ser.cpu_t, {unit: "°C", max: 100, cls: tempCls}));
   if (has("gpu_t")) out.push(chart(multi ? "GPU-Temperatur (max)" : "GPU-Temperatur", ser.gpu_t, {unit: "°C", max: 100, cls: tempCls}));
-  $("#charts").innerHTML = out.join("");
+  $("#charts").morphHTML = out.join("");
 }
 
 /* ---------------- Zustand ---------------- */
@@ -1659,18 +1812,35 @@ const S = {tab: "monitor", status: null, runKey: null, history: [], groups: [], 
 /* ---------------- Tabs ---------------- */
 function setTab(t) {
   S.tab = t;
-  $$("nav button").forEach(b => b.setAttribute("aria-selected", String(b.dataset.tab === t)));
+  $$("nav button").forEach(b => { const on = b.dataset.tab === t; b.setAttribute("aria-selected", String(on)); b.tabIndex = on ? 0 : -1; });
+  document.body.dataset.tab = t;
   ["monitor", "runs", "bench", "ollama"].forEach(x => $("#tab-" + x).classList.toggle("hidden", x !== t));
   try { localStorage.setItem("llmtop-tab", t); } catch (e) {}
-  if (t === "runs") loadHistory();
+  if (t === "runs") {
+    if (S.histEtag) renderRuns(); else $("#run-table").innerHTML = `<div class="empty">Lade Runs …</div>`;
+    loadHistory(); setHdr();
+  }
   if (t === "bench") { if (!S.bench.options) loadBenchOptions(); loadSessions(); pollBench(); }
   if (t === "ollama") { loadAdmin(); loadPulls(); if (!S.adm.config) loadConfig(); }
 }
 $$("nav button").forEach(b => b.onclick = () => setTab(b.dataset.tab));
+$("nav").addEventListener("keydown", e => {  // Pfeiltasten zwischen den Reitern
+  const bs = $$("nav button"), i = bs.indexOf(document.activeElement);
+  if (i < 0 || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+  e.preventDefault();
+  const j = e.key === "Home" ? 0 : e.key === "End" ? bs.length - 1 : (i + (e.key === "ArrowRight" ? 1 : -1) + bs.length) % bs.length;
+  setTab(bs[j].dataset.tab); bs[j].focus();
+});
+// Klickbare Zeilen, Karten und Sortierköpfe mit Enter/Leertaste auslösen
+document.addEventListener("keydown", e => {
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches && e.target.matches("tr.click, .srow, th.sort")) { e.preventDefault(); e.target.click(); }
+});
+function setHdr() { document.documentElement.style.setProperty("--hdr", $("header").offsetHeight + "px"); }
+addEventListener("resize", setHdr);
 $$("[data-goto]").forEach(b => b.onclick = () => setTab(b.dataset.goto));
 document.addEventListener("keydown", e => {
-  if (e.target.matches("input,select,textarea")) return;
-  if (e.key === "Escape") return closeDrawer();
+  if (e.key === "Escape" && $("#drawer").classList.contains("open")) return closeDrawer();
+  if (e.target.matches("input,select,textarea") || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === "1") setTab("monitor"); else if (e.key === "2") setTab("runs"); else if (e.key === "3" || e.key === "b") setTab("bench"); else if (e.key === "4") setTab("ollama");
 });
 $("#theme").onclick = () => {
@@ -1682,8 +1852,26 @@ $("#theme").onclick = () => {
 try { const t = localStorage.getItem("llmtop-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
 
 /* ---------------- Drawer ---------------- */
-function openDrawer(title, html) { $("#drawer-title").textContent = title; $("#drawer-body").innerHTML = html; $("#drawer").classList.add("open"); $("#drawer").setAttribute("aria-hidden", "false"); }
-function closeDrawer() { $("#drawer").classList.remove("open"); $("#drawer").setAttribute("aria-hidden", "true"); }
+function openDrawer(title, html) {
+  const d = $("#drawer"), wasOpen = d.classList.contains("open");
+  $("#drawer-title").textContent = title; $("#drawer-body").innerHTML = html; labelFields($("#drawer-body"));
+  if (!wasOpen) S.drawerReturn = document.activeElement;
+  d.classList.add("open"); d.setAttribute("aria-hidden", "false"); d.inert = false;
+  if (!d.contains(document.activeElement)) $("#drawer-close").focus({preventScroll: true});
+}
+function closeDrawer() {
+  const d = $("#drawer"); if (!d.classList.contains("open")) return;
+  d.classList.remove("open"); d.setAttribute("aria-hidden", "true"); d.inert = true;
+  const back = S.drawerReturn; S.drawerReturn = null;
+  if (back && document.contains(back)) back.focus({preventScroll: true});
+}
+$("#drawer").addEventListener("keydown", e => {  // Tab bleibt im geöffneten Detailfenster
+  if (e.key !== "Tab") return;
+  const f = $$("button,input,select,textarea,a[href],[tabindex='0']", $("#drawer")).filter(x => !x.disabled && x.offsetParent !== null);
+  if (!f.length) return;
+  if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f[f.length - 1].focus(); }
+  else if (!e.shiftKey && document.activeElement === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
+});
 $("#drawer-close").onclick = closeDrawer;
 
 /* ---------------- Monitor ---------------- */
@@ -1702,7 +1890,7 @@ function renderHeader(st) {
 }
 function renderSystem(st) {
   const s = st.sensors;
-  if (!s) { $("#sys").innerHTML = `<div class="empty">Erste Messung läuft …</div>`; return; }
+  if (!s) { $("#sys").morphHTML = `<div class="empty">Erste Messung läuft …</div>`; return; }
   const cpu = s.cpu, ram = s.ram;
   $("#cpu-name").textContent = `${cpu.name || "CPU"} · ${cpu.cores || "?"} Kerne`;
   let h = `<div class="block">` + meter("CPU", cpu.pct, isNum(cpu.pct) ? cpu.pct.toFixed(1) + "%" : "n/a", utilCls(cpu.pct));
@@ -1715,15 +1903,16 @@ function renderSystem(st) {
   h += `</div><div class="block">` + meter("RAM", ram.pct, isNum(ram.pct) ? ram.pct.toFixed(1) + "%" : "n/a", utilCls(ram.pct));
   if (isNum(ram.total_gib)) h += `<div class="meta">${(ram.total_gib - ram.avail_gib).toFixed(1)} / ${ram.total_gib.toFixed(1)} GiB belegt · ${ram.avail_gib.toFixed(1)} GiB frei</div>`;
   h += `</div>`;
-  $("#sys").innerHTML = h;
+  $("#sys").morphHTML = h;
   const gpus = s.gpus || [];
   $("#gpu-count").textContent = gpus.length ? gpus.length + (gpus.length === 1 ? " Gerät" : " Geräte") : "";
-  if (!gpus.length) { $("#gpus").innerHTML = `<div class="empty">${esc(s.gpu_error || "keine GPU-Quelle gefunden")}</div>`; return; }
-  $("#gpus").innerHTML = gpus.map((g, i) => {
+  if (!gpus.length) { $("#gpus").morphHTML = `<div class="empty">${esc(s.gpu_error || "keine GPU-Quelle gefunden")}</div>`; return; }
+  $("#gpus").morphHTML = gpus.map((g, i) => {
     let b = `<div class="block"><div class="bhead"><span class="c-dim mono">GPU${i}</span><b>${esc(g.name)}</b><span class="src">${esc(g.source || "")}</span></div>`;
     b += meter("Last", g.util, isNum(g.util) ? g.util + "%" : "n/a", utilCls(g.util));
-    if (isNum(g.mem_total)) b += meter("VRAM", g.vram_pct, isNum(g.vram_pct) ? g.vram_pct.toFixed(1) + "%" : "n/a", utilCls(g.vram_pct)) +
-      `<div class="meta">${fx(g.mem_used, 0)} / ${fx(g.mem_total, 0)} MiB</div>`;
+    if (isNum(g.mem_total)) b += meter("VRAM", g.vram_pct, isNum(g.vram_pct) ? g.vram_pct.toFixed(1) + "%" : "n/a", vramCls(g),
+        isUma(g) ? "fester iGPU-Speicher (UMA); hohe Belegung ist normal" : "") +
+      `<div class="meta">${fx(g.mem_used, 0)} / ${fx(g.mem_total, 0)} MiB${isUma(g) ? " · fester iGPU-Bereich" : ""}</div>`;
     if (isNum(g.temp_c)) b += `<div class="meter"><span class="lbl">Temp</span><span></span><span class="val c-${tempCls(g.temp_c)}">${g.temp_c.toFixed(1)} °C</span></div>`;
     if (g.power_scope === "cpu" && isNum(s.cpu.power_w)) return b + `<div class="meta">Leistung als CPU-Power gezählt</div></div>`;
     if (isNum(g.power_watt)) {
@@ -1744,11 +1933,11 @@ function unloadText(exp) {
 function renderModels(st) {
   const o = st.ollama || {};
   $("#ollama-host").textContent = st.host;
-  if (!o.ok) { $("#models").innerHTML = `<div class="empty c-red">Ollama nicht erreichbar${o.error ? ": " + esc(o.error) : ""}</div>`; $("#ollama-count").textContent = ""; return; }
+  if (!o.ok) { $("#models").morphHTML = `<div class="empty c-red">Ollama nicht erreichbar${o.error ? ": " + esc(o.error) : ""}</div>`; $("#ollama-count").textContent = ""; return; }
   const ms = o.models || [];
   $("#ollama-count").textContent = ms.length === 1 ? "1 Modell geladen" : ms.length + " Modelle geladen";
-  if (!ms.length) { $("#models").innerHTML = `<div class="empty">Kein Modell geladen (/api/ps ist leer)</div>`; return; }
-  $("#models").innerHTML = ms.map(m => {
+  if (!ms.length) { $("#models").morphHTML = `<div class="empty">Kein Modell geladen (/api/ps ist leer)</div>`; return; }
+  $("#models").morphHTML = ms.map(m => {
     const d = m.details || {}, size = Math.max(0, m.size || 0), vram = size ? Math.max(0, Math.min(size, m.size_vram || 0)) : 0;
     const gp = size ? 100 * vram / size : null;
     return `<div class="model"><div class="top"><span class="name">${esc(m.name)}</span>
@@ -1773,15 +1962,15 @@ function renderCurrentRun(st) {
   const runs = (st.runs || []).slice().sort((a, b) => (a.status === "running" ? 0 : 1) - (b.status === "running" ? 0 : 1));
   const body = $("#cr-body"), pick = $("#cr-pick");
   if (!runs.length) {
-    $("#cr-sub").textContent = ""; pick.innerHTML = "";
-    body.innerHTML = `<div class="crempty"><b>Kein aktiver Run</b>Runs erscheinen hier live, sobald Open WebUI, Pi, Hermes, <span class="mono">--chat</span>/<span class="mono">--generate</span> oder der Benchmark eine Anfrage stellt.</div>`;
+    $("#cr-sub").textContent = ""; pick.morphHTML = "";
+    body.morphHTML = `<div class="crempty"><b>Kein aktiver Run</b>Runs erscheinen hier live, sobald Open WebUI, Pi, Hermes, <span class="mono">--chat</span>/<span class="mono">--generate</span> oder der Benchmark eine Anfrage stellt.</div>`;
     return;
   }
   if (!runs.some(r => r.track_key === S.runKey)) S.runKey = runs[0].track_key;
   const r = runs.find(x => x.track_key === S.runKey);
   const nRun = runs.filter(x => x.status === "running").length;
   $("#cr-sub").textContent = nRun ? (nRun === 1 ? "1 aktiv" : nRun + " aktiv") : "beendet";
-  pick.innerHTML = runs.length > 1 ? `<div class="seg">${runs.map((x, i) => `<button data-k="${esc(x.track_key)}" aria-pressed="${x.track_key === S.runKey}" title="${esc(x.model)}">${esc(({"open-webui": "WebUI", "ollama-cli": "CLI"})[x.source] || x.source_label.split(/[ /·]/)[0])} ${i + 1}</button>`).join("")}</div>` : "";
+  pick.morphHTML = runs.length > 1 ? `<div class="seg">${runs.map((x, i) => `<button data-k="${esc(x.track_key)}" aria-pressed="${x.track_key === S.runKey}" title="${esc(x.model)}">${esc(({"open-webui": "WebUI", "ollama-cli": "CLI"})[x.source] || x.source_label.split(/[ /·]/)[0])} ${i + 1}</button>`).join("")}</div>` : "";
   $$("#cr-pick button").forEach(b => b.onclick = () => { S.runKey = b.dataset.k; renderCurrentRun(S.status); });
   const tr = (st.run_series || {})[r.track_key] || {points: []}, P = tr.points || [];
   const t = liveSeconds(r), xmax = Math.max(30, isNum(t) ? t : 0, P.length ? P[P.length - 1].t : 0);
@@ -1803,7 +1992,7 @@ function renderCurrentRun(st) {
     lineChart("GPU-Last", series("gpu"), {xmax, ymax: 100, unit: "%", xlabels: xl, cls: utilCls, empty: "keine GPU-Quelle"}),
     lineChart("Leistung GPU+CPU", pw, {xmax, ymax: niceMax(Math.max(10, ...pw.map(p => p[1]).filter(isNum))), unit: "W", xlabels: xl, empty: "keine Powerquelle"}),
   ];
-  body.innerHTML = `<div class="crhead"><span class="name">${esc(r.model)}</span><span class="c-dim">${esc(r.source_label)}${r.identity ? " · " + esc(r.identity) : ""}</span>
+  body.morphHTML = `<div class="crhead"><span class="name">${esc(r.model)}</span><span class="c-dim">${esc(r.source_label)}${r.identity ? " · " + esc(r.identity) : ""}</span>
       <span class="pill c-${STATUS_CLS[r.status] || "dim"}" style="margin-left:auto">${esc(STATUS[r.status] || r.status)}</span></div>
     <div class="crkpis">${kp.map(([k, v]) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`).join("")}</div>
     <div class="charts">${charts.join("")}</div>`;
@@ -1853,24 +2042,24 @@ const RCOLS = [C.time, C.source, C.model, C.status, C.prompt, C.output, C.ctx, C
 function renderGroupTable(sel, groups, cols, sort, details = true) {
   const el = $(sel); if (!el) return;
   const head = cols.map(([k, l, n]) => sort
-    ? `<th class="sort${n ? " n" : ""}${k === sort.col ? " active" : ""}" data-k="${k}">${l}${k === sort.col ? (sort.desc ? " ▾" : " ▴") : ""}</th>`
+    ? `<th tabindex="0" class="sort${n ? " n" : ""}${k === sort.col ? " active" : ""}" data-k="${k}">${l}${k === sort.col ? (sort.desc ? " ▾" : " ▴") : ""}</th>`
     : `<th class="${n ? "n" : ""}">${l}</th>`).join("") + (details ? `<th></th>` : "");
   const rows = [], refs = [];
   for (const g of groups) {
     const open = S.expanded.has(g.id);
     if (g.grouped) {
       const a = Object.assign({}, g.aggregate, {_gid: g.id, _count: g.count});
-      refs.push({g}); rows.push(`<tr class="click grp${open ? " open" : ""}" data-r="${refs.length - 1}" aria-expanded="${open}">` +
+      refs.push({g}); rows.push(`<tr tabindex="0" class="click grp${open ? " open" : ""}" data-r="${refs.length - 1}" aria-expanded="${open}">` +
         cols.map(([, , n, f]) => `<td class="${n ? "n" : ""}">${f(a, "group")}</td>`).join("") +
         (details ? `<td class="n"><button class="iconbtn gd" title="Gruppendetails">Details</button></td>` : "") + `</tr>`);
       if (!open) continue;
     }
     for (const r of g.runs) {
-      refs.push({r}); rows.push(`<tr class="click${g.grouped ? " child" : ""}" data-r="${refs.length - 1}">` +
+      refs.push({r}); rows.push(`<tr tabindex="0" class="click${g.grouped ? " child" : ""}" data-r="${refs.length - 1}">` +
         cols.map(([, , n, f]) => `<td class="${n ? "n" : ""}">${f(r, "run")}</td>`).join("") + (details ? `<td></td>` : "") + `</tr>`);
     }
   }
-  el.innerHTML = `<table><thead><tr>${head}</tr></thead><tbody>${rows.join("")}</tbody></table>`;
+  el.morphHTML = `<table><thead><tr>${head}</tr></thead><tbody>${rows.join("")}</tbody></table>`;
   $$(sel + " tbody tr").forEach(tr => tr.onclick = e => {
     const ref = refs[+tr.dataset.r];
     if (ref.r) return showRun(ref.r);
@@ -1912,7 +2101,7 @@ function showGroup(g) {
     ["Energie gesamt", isNum(a.energy_j) ? (a.energy_j / 3600).toFixed(3) + " Wh" : "–"], ["Kompaktierungen", a.compactions || 0]];
   openDrawer("Gruppe · " + (a.identity || ""), `<dl class="kv">${kv.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>${tokenChart(rs)}
     <h3 class="dh">Runs</h3><div class="tbl-wrap"><table><thead><tr><th>Zeit</th><th>Status</th><th class="n">Tokens</th><th class="n">Tok/s</th><th class="n">Dauer</th></tr></thead><tbody>
-    ${rs.map((r, i) => `<tr class="click" data-i="${i}"><td class="mono c-dim">${esc(when(r.finished_at))}</td><td class="c-${STATUS_CLS[r.status] || "dim"}">${esc(STATUS[r.status] || r.status)}</td>
+    ${rs.map((r, i) => `<tr tabindex="0" class="click" data-i="${i}"><td class="mono c-dim">${esc(when(r.finished_at))}</td><td class="c-${STATUS_CLS[r.status] || "dim"}">${esc(STATUS[r.status] || r.status)}</td>
       <td class="n">${tok(r.total_tokens)}</td><td class="n c-${rateCls(r.rate)}">${fx(r.rate, 1)}</td><td class="n">${dur(r.total_duration_s)}</td></tr>`).join("")}</tbody></table></div>`);
   $$("#drawer-body tr.click").forEach(tr => tr.onclick = () => showRun(rs[+tr.dataset.i]));
 }
@@ -1935,7 +2124,7 @@ function filteredGroups() {
 function renderRuns() {
   const all = S.history;
   const srcs = [...new Set(all.map(r => r.source))];
-  $("#run-sources").innerHTML = [["", "Alle"], ...srcs.map(s => [s, (all.find(r => r.source === s) || {}).source_label?.split("/")[0] || s])]
+  $("#run-sources").morphHTML = [["", "Alle"], ...srcs.map(s => [s, (all.find(r => r.source === s) || {}).source_label?.split("/")[0] || s])]
     .map(([v, l]) => `<button data-v="${esc(v)}" aria-pressed="${S.runSource === v}">${esc(l)}</button>`).join("");
   $$("#run-sources button").forEach(b => b.onclick = () => { S.runSource = b.dataset.v; renderRuns(); });
   const groups = filteredGroups(), rs = groups.flatMap(g => g.runs);
@@ -1945,12 +2134,12 @@ function renderRuns() {
   const ej = rs.map(r => r.energy_j).filter(isNum), wh = ej.reduce((a, b) => a + b, 0) / 3600;
   const ttfts = rs.map(r => r.first_token_duration_s).filter(isNum).sort((a, b) => a - b);
   const nGroups = groups.filter(g => g.grouped).length;
-  $("#run-kpis").innerHTML = [["Runs", rs.length, nGroups ? `in ${nGroups} ${nGroups === 1 ? "Gruppe" : "Gruppen"}` : ""], ["Tokens", tok(toks), ""], ["Median Tok/s", fx(med, 1), ""],
+  $("#run-kpis").morphHTML = [["Runs", rs.length, nGroups ? `in ${nGroups} ${nGroups === 1 ? "Gruppe" : "Gruppen"}` : ""], ["Tokens", tok(toks), ""], ["Median Tok/s", fx(med, 1), ""],
     ["Median TTFT", ttfts.length ? secs(ttfts[Math.floor(ttfts.length / 2)]) : "–", ""], ["Energie", ej.length ? wh.toFixed(2) : "–", ej.length ? "Wh · " + ej.length + " Runs" : ""]]
     .map(([k, v, s]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}${s ? `<small>${s}</small>` : ""}</div></div>`).join("");
   $("#run-count").textContent = `${rs.length} von ${all.length} Runs`;
   $("#grp-toggle").textContent = groups.some(g => g.grouped && S.expanded.has(g.id)) ? "alle zuklappen" : "alle aufklappen";
-  if (!groups.length) { $("#run-table").innerHTML = `<div class="empty">Keine Runs${all.length ? " für diesen Filter" : " in der History"}.</div>`; return; }
+  if (!groups.length) { $("#run-table").morphHTML = `<div class="empty">Keine Runs${all.length ? " für diesen Filter" : " in der History"}.</div>`; return; }
   renderGroupTable("#run-table", groups, RCOLS, S.runSort);
 }
 $("#run-filter").oninput = e => { S.runFilter = e.target.value; renderRuns(); };
@@ -1960,7 +2149,12 @@ $("#grp-toggle").onclick = () => {
   renderRuns();
 };
 async function loadHistory() {
-  try { S.groups = (await api("/api/history?limit=500&group=1")).groups || []; } catch (e) { return; }
+  S.histAt = Date.now();
+  let res;
+  try { res = await fetch("/api/history?limit=500&group=1", {cache: "no-store", headers: S.histEtag ? {"If-None-Match": S.histEtag} : {}}); } catch (e) { return; }
+  if (res.status === 304 || !res.ok) return;  // unverändert: nichts neu zeichnen
+  const data = await res.json().catch(() => null); if (!data) return;
+  S.histEtag = res.headers.get("ETag"); S.groups = data.groups || [];
   S.history = S.groups.flatMap(g => g.runs);
   if (S.tab === "runs") renderRuns();
 }
@@ -2042,10 +2236,10 @@ try { if (localStorage.getItem("llmtop-adv") === "1") $("#adv").open = true; } c
 $("#param-reset").onclick = () => { S.bench.params = paramDefaults(); renderParams(); };
 function renderModelTable() {
   const ms = (S.bench.options || {}).models || [];
-  if (!ms.length) { $("#bench-models").innerHTML = `<div class="empty">Keine Modelle gefunden. Läuft Ollama?</div>`; return; }
+  if (!ms.length) { $("#bench-models").morphHTML = `<div class="empty">Keine Modelle gefunden. Läuft Ollama?</div>`; return; }
   const caps = m => (m.capabilities || []).filter(c => c !== "completion").map(c => `<span class="cap">${esc(c)}</span>`).join("") || `<span class="c-dim">–</span>`;
-  $("#bench-models").innerHTML = `<table><thead><tr><th style="width:30px"></th><th>Modell</th><th>Parameter</th><th>Quant.</th><th class="n">Größe</th><th class="n">Kontext max.</th><th>Fähigkeiten</th><th>VRAM</th></tr></thead><tbody>` +
-    ms.map((m, i) => `<tr class="click${S.bench.selected.has(m.model) ? " sel" : " off"}" data-i="${i}"><td><input type="checkbox" tabindex="-1" ${S.bench.selected.has(m.model) ? "checked" : ""}></td>
+  $("#bench-models").morphHTML = `<table><thead><tr><th style="width:30px"></th><th>Modell</th><th>Parameter</th><th>Quant.</th><th class="n">Größe</th><th class="n">Kontext max.</th><th>Fähigkeiten</th><th>VRAM</th></tr></thead><tbody>` +
+    ms.map((m, i) => `<tr tabindex="0" class="click${S.bench.selected.has(m.model) ? " sel" : " off"}" data-i="${i}"><td><input type="checkbox" aria-label="${esc(m.model)} auswählen" ${S.bench.selected.has(m.model) ? "checked" : ""}></td>
       <td class="mono">${esc(m.model)}</td><td class="mono">${esc(m.params || "–")}</td><td class="mono">${esc(m.quant || "–")}</td>
       <td class="n">${bytes(m.size_bytes)}</td><td class="n">${isNum(m.context_length) ? tok(m.context_length) : "–"}</td><td>${caps(m)}</td>
       <td class="${/passt/.test(m.hint || "") ? "c-green" : m.hint ? "c-amber" : "c-dim"}">${esc(m.hint || "–")}</td></tr>`).join("") + `</tbody></table>`;
@@ -2138,11 +2332,11 @@ async function loadSessions() {
         <span class="qb"><span class="bg-${qualCls(m.quality)}" style="width:${isNum(m.quality) ? m.quality : 0}%"></span></span>
         <span class="q c-${qualCls(m.quality)}">${fx(m.quality, 1)}</span>
         <span class="t" title="Median Decode-Rate">${isNum(m.tps) ? m.tps.toFixed(0) + " t/s" : "–"}</span>`).join("");
-    const params = Object.entries(s.changed_settings || {}).map(([k, v]) => `${k} ${v ?? "Modell"}`).join(", ");
+    const params = Object.entries(s.changed_settings || {}).map(([k, v]) => `${k} ${v === true ? "an" : v === false ? "aus" : v ?? "Modell"}`).join(", ");
     const meta = [`${s.task_count} Aufg.${s.repeat > 1 ? " × " + s.repeat : ""}`, `${s.model_count} ${s.model_count === 1 ? "Modell" : "Modelle"}`,
       isNum(s.duration_s) ? dur(s.duration_s) : null, s.judge ? "Judge " + s.judge + (isNum(s.judge_total) && s.judge_rated < s.judge_total ? ` ${s.judge_rated}/${s.judge_total}` : "") : null, s.warnings ? `${s.warnings} Hinweis${s.warnings > 1 ? "e" : ""}` : null]
       .filter(Boolean).map(x => `<span>${esc(x)}</span>`).join("");
-    return `<div class="srow scard${s.bench_id === S.bench.current && S.bench.view === "result" ? " sel" : ""}" data-id="${esc(s.bench_id)}">
+    return `<div tabindex="0" role="button" class="srow scard${s.bench_id === S.bench.current && S.bench.view === "result" ? " sel" : ""}" data-id="${esc(s.bench_id)}">
       <div class="l1"><span class="tm">${esc(new Date(s.started_at).toLocaleTimeString("de-DE", {hour: "2-digit", minute: "2-digit"}))}</span>
         <span class="c-dim">${esc(s.profile || "?")}</span><span class="hint" title="Suite-ID">${esc(String(s.suite_id || "").slice(0, 6))}</span>
         <span class="st c-${BSTATUS_CLS[s.status] || "dim"}">${esc(BSTATUS[s.status] || s.status)}</span></div>
@@ -2247,7 +2441,7 @@ function renderResult() {
       vram: isNum(m.vram_peak_mb) ? (m.vram_peak_mb / 1024).toFixed(1) + " G" : "–", gpu: `<span class="c-${offCls(m.offload_gpu_pct)}">${fx(m.offload_gpu_pct, 0)}</span>`, qwh: fx(s.quality_per_wh, 0)};
     return cols.map(([k, , n]) => `<td class="${n ? "n" : ""}">${out[k]}</td>`).join("");
   };
-  const head = cols.map(([k, l, n]) => `<th class="sort${n ? " n" : ""}${k === col ? " active" : ""}" data-k="${k}">${l}${k === col ? (desc ? " ▾" : " ▴") : ""}</th>`).join("");
+  const head = cols.map(([k, l, n]) => `<th tabindex="0" class="sort${n ? " n" : ""}${k === col ? " active" : ""}" data-k="${k}">${l}${k === col ? (desc ? " ▾" : " ▴") : ""}</th>`).join("");
   const cats = Object.keys(D.catalog ? Object.fromEntries(Object.values(D.catalog).map(t => [t.category, 1])) : {});
   const usedCats = cats.filter(c => models.some(m => isNum(((m.scores || {}).categories || (m.summary || {}).categories || {})[c])));
   const catNames = (S.bench.options || {}).categories || {};
@@ -2267,7 +2461,7 @@ function renderResult() {
     <div class="kpis">${meta.map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v" style="font-size:13px">${esc(v)}</div></div>`).join("")}</div>
     <div class="pb hint mono" style="border-bottom:1px solid var(--line)">Modellparameter: ${esc(settingsText(opt)) || "–"}${custom ? ` <span class="cap" style="color:var(--cyan)">angepasst</span>` : ""}</div>
     ${warn ? `<div class="pb">${warn}</div>` : ""}
-    <div class="tbl-wrap"><table id="lead"><thead><tr>${head}</tr></thead><tbody>${sorted.map((m, i) => `<tr class="click${m.model === S.bench.model ? " sel" : ""}" data-m="${esc(m.model)}">${cells(m)}</tr>`).join("") || `<tr><td class="empty" colspan="${cols.length}">Keine Modellergebnisse.</td></tr>`}</tbody></table></div>
+    <div class="tbl-wrap"><table id="lead"><thead><tr>${head}</tr></thead><tbody>${sorted.map((m, i) => `<tr tabindex="0" class="click${m.model === S.bench.model ? " sel" : ""}" data-m="${esc(m.model)}">${cells(m)}</tr>`).join("") || `<tr><td class="empty" colspan="${cols.length}">Keine Modellergebnisse.</td></tr>`}</tbody></table></div>
     <div class="pb hint">${esc(hw.cpu || "")}${hw.gpus && hw.gpus.length ? " · " + esc(hw.gpus.join(", ")) : ""}${isNum(hw.ram_gb) ? " · " + hw.ram_gb + " GB RAM" : ""} · Median je Aufgabe; Qualität = Mittel der Kategorien.</div>
    </div>${heat}<div id="task-panel"></div></div>`;
   $("#apply-session").onclick = () => applySession(s, D.catalog);
@@ -2282,7 +2476,7 @@ function renderTasks() {
   if (!m) { el.innerHTML = `<div class="hint" style="padding:2px 2px">Modellzeile anklicken für Aufgabendetails.</div>`; return; }
   const cold = m.cold || {}, sm = m.summary || {};
   const rows = (m.tasks || []).map((t, i) => { const x = t.metrics || {};
-    return `<tr class="click" data-i="${i}"><td><span class="sym c-${scoreCls(t.score)}">${sym(t.score)}</span></td><td class="mono">${esc(t.task_id)}${t.rep > 1 ? ` <span class="c-dim">#${t.rep}</span>` : ""}</td>
+    return `<tr tabindex="0" class="click" data-i="${i}"><td><span class="sym c-${scoreCls(t.score)}">${sym(t.score)}</span></td><td class="mono">${esc(t.task_id)}${t.rep > 1 ? ` <span class="c-dim">#${t.rep}</span>` : ""}</td>
      <td class="n c-${scoreCls(t.score)}">${isNum(t.score) ? (t.score * 100).toFixed(0) : "–"}</td><td class="n">${t.judge && isNum(t.judge.score) ? (t.judge.score * 100).toFixed(0) : t.judge_error ? `<span class="c-amber" title="${esc(t.judge_error)}">Fehler</span>` : "–"}</td>
      <td class="n">${tok(x.output_tokens)}</td><td class="n c-${rateCls(x.decode_tps)}">${fx(x.decode_tps, 1)}</td><td class="n">${secs(x.first_token_duration_s)}</td><td class="n">${secs(x.wall_s)}</td>
      <td class="trunc" style="max-width:340px" title="${esc(t.check)}">${esc(t.check)}${t.truncated ? ' <span class="pill c-amber">Tokenlimit</span>' : ""}</td></tr>`; }).join("");
@@ -2315,20 +2509,19 @@ function renderRun(b, st) {
   $("#bench-cancel").disabled = b.phase === "cancelling";
   $("#run-phase").textContent = PHASE[b.phase] || b.phase;
   const cfg = b.config || {}, p = b.progress || {}, nm = (cfg.models || []).length;
-  const perModel = p.total || null, done = b.log.length;
-  const totalAll = perModel ? perModel * nm : null;
+  const done = b.tasks_done || 0, totalAll = b.tasks_total || null;
   const frac = totalAll ? Math.min(1, done / totalAll) : 0;
-  side.innerHTML = `<div class="l1"><span><span class="dot live"></span>läuft</span><span class="st c-cyan">${totalAll ? `${done}/${totalAll}` : PHASE[b.phase] || ""}</span></div>
+  side.morphHTML = `<div class="l1"><span><span class="dot live"></span>läuft</span><span class="st c-cyan">${totalAll ? `${done}/${totalAll}` : PHASE[b.phase] || ""}</span></div>
     <div class="l2">${esc(p.model || "Vorbereitung …")}</div>`;
   side.onclick = () => setView("run");
   $("#run-bar").style.width = (frac * 100).toFixed(1) + "%";
   const remain = isNum(b.estimate_s) && isNum(b.elapsed_s) ? Math.max(0, b.estimate_s - b.elapsed_s) : null;
   const mi = Math.min(nm, (b.models_done || 0) + (b.phase === "judge" ? 0 : 1));
-  $("#run-head").innerHTML = [["Modell", `${esc(p.model || "–")} <span class="c-dim">${mi}/${nm}</span>`], ["Aufgabe", `${esc(p.task_id || "–")}${p.number ? ` <span class="c-dim">${p.number}/${p.total}</span>` : ""}`],
+  $("#run-head").morphHTML = [["Modell", `${esc(p.model || "–")} <span class="c-dim">${mi}/${nm}</span>`], ["Aufgabe", `${esc(p.task_id || "–")}${p.number ? ` <span class="c-dim">${p.number}/${p.total}</span>` : ""}`],
     ["Verstrichen", dur(b.elapsed_s)], ["Rest ca.", remain !== null ? dur(remain) : "–"], ["Fortschritt", totalAll ? `${done}/${totalAll}` : "–"],
     ["Parameter", `<span class="hint">${esc(settingsText(cfg.settings || {}))}</span>`]]
     .map(([k, v]) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
-  $("#run-log").innerHTML = b.log.slice().reverse().map(e => `<div><span class="c-${scoreCls(e.score)}">${sym(e.score)}</span><span class="mono" style="overflow:hidden;text-overflow:ellipsis">${esc(e.model)}</span>
+  $("#run-log").morphHTML = b.log.slice().reverse().map(e => `<div><span class="c-${scoreCls(e.score)}">${sym(e.score)}</span><span class="mono" style="overflow:hidden;text-overflow:ellipsis">${esc(e.model)}</span>
     <span>${esc(e.task_id)}</span><span class="c-${scoreCls(e.score)}">${isNum(e.score) ? (e.score * 100).toFixed(0) : "–"}</span><span class="c-${rateCls(e.decode_tps)}">${fx(e.decode_tps, 1)} t/s</span><span title="${esc(e.check)}">${esc(e.check)}</span></div>`).join("")
     || `<div style="display:block" class="c-dim">Warte auf erste Aufgabe …</div>`;
   const s = st && st.sensors;
@@ -2344,12 +2537,12 @@ function renderRun(b, st) {
     gpus.forEach((g, i) => {
       const tag = gpus.length > 1 ? `GPU${i}` : "GPU";
       h += meter(tag, g.util, isNum(g.util) ? g.util + "%" : "n/a", utilCls(g.util), g.name);
-      if (isNum(g.mem_total)) h += meter("VRAM", g.vram_pct, fx(g.vram_pct, 0, "%"), utilCls(g.vram_pct));
+      if (isNum(g.mem_total)) h += meter("VRAM", g.vram_pct, fx(g.vram_pct, 0, "%"), vramCls(g), isUma(g) ? "fester iGPU-Speicher (UMA)" : "");
       if (g.power_scope === "cpu") h += note("Power", "in CPU");
       else if (isNum(g.power_watt)) h += pwr(g.power_watt, g.power_limit, 115);
       if (isNum(g.temp_c)) h += tmp(g.temp_c);
     });
-    $("#run-sensors").innerHTML = h;
+    $("#run-sensors").morphHTML = h;
   }
 }
 async function pollBench() {
@@ -2391,22 +2584,22 @@ const ADM_COLS = [["name", "Modell"], ["family", "Familie", "opt"], ["params", "
   ["context_length", "Kontext", "n opt"], ["modified_at", "Geändert", "opt"], ["loaded", "Status"]];
 function renderAdmin() {
   const d = S.adm.models;
-  if (!d) { $("#adm-models").innerHTML = `<div class="empty c-red">Modellliste nicht verfügbar.</div>`; $("#adm-kpis").innerHTML = ""; return; }
+  if (!d) { $("#adm-models").morphHTML = `<div class="empty c-red">Modellliste nicht verfügbar.</div>`; $("#adm-kpis").innerHTML = ""; return; }
   const disk = d.disk;
-  $("#adm-kpis").innerHTML = [["Modelle", d.models.length], ["Belegt", bytes(d.total_size)], ["Geladen", d.loaded],
+  $("#adm-kpis").morphHTML = [["Modelle", d.models.length], ["Belegt", bytes(d.total_size)], ["Geladen", d.loaded],
     ["Frei", disk ? bytes(disk.free) + `<small>von ${bytes(disk.total)}</small>` : "–"]].map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
   $$("#adm-kpis .kpi")[3].title = disk ? "Dateisystem unter " + disk.path : "Speicherort unbekannt oder Ollama nicht lokal";
   const f = S.adm.filter.toLowerCase(), sort = S.adm.sort;
   const ms = d.models.filter(m => !f || m.name.toLowerCase().includes(f) || String(m.family || "").toLowerCase().includes(f));
   ms.sort((a, b) => { const x = a[sort.col] ?? "", y = b[sort.col] ?? ""; const c = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), "de", {numeric: true}); return sort.desc ? -c : c; });
   if (!S.adm.flashUntil || Date.now() > S.adm.flashUntil) $("#adm-count").textContent = ms.length === d.models.length ? "" : `${ms.length} von ${d.models.length}`;
-  if (!ms.length) { $("#adm-models").innerHTML = `<div class="empty">${d.models.length ? "Kein Modell passt zum Filter." : "Keine Modelle installiert – oben einen Namen eingeben und herunterladen."}</div>`; return; }
+  if (!ms.length) { $("#adm-models").morphHTML = `<div class="empty">${d.models.length ? "Kein Modell passt zum Filter." : "Keine Modelle installiert – oben einen Namen eingeben und herunterladen."}</div>`; return; }
   const lock = d.bench_running ? ` disabled title="während eines Benchmarks gesperrt"` : "";
-  const head = ADM_COLS.map(([k, l, c]) => `<th class="sort${c ? " " + c : ""}${sort.col === k ? " active" : ""}" data-k="${k}">${l}${sort.col === k ? (sort.desc ? " ↓" : " ↑") : ""}</th>`).join("") + `<th></th>`;
-  $("#adm-models").innerHTML = `<table><thead><tr>${head}</tr></thead><tbody>` + ms.map(m => {
+  const head = ADM_COLS.map(([k, l, c]) => `<th tabindex="0" class="sort${c ? " " + c : ""}${sort.col === k ? " active" : ""}" data-k="${k}">${l}${sort.col === k ? (sort.desc ? " ↓" : " ↑") : ""}</th>`).join("") + `<th></th>`;
+  $("#adm-models").morphHTML = `<table><thead><tr>${head}</tr></thead><tbody>` + ms.map(m => {
     const gp = m.loaded && m.loaded_size ? 100 * (m.size_vram || 0) / m.loaded_size : null;
     const st = m.loaded ? `<span class="c-${offCls(gp)}" title="geladen · ${fx(gp, 0)} % im VRAM · ${esc(unloadText(m.expires_at))}">● ${fx(gp, 0)} % GPU</span>` : `<span class="c-dim">–</span>`;
-    return `<tr class="click" data-n="${esc(m.name)}"><td class="mono">${esc(m.name)}${(m.capabilities || []).filter(c => c !== "completion").map(c => ` <span class="cap">${esc(c)}</span>`).join("")}</td>
+    return `<tr tabindex="0" class="click" data-n="${esc(m.name)}"><td class="mono">${esc(m.name)}${(m.capabilities || []).filter(c => c !== "completion").map(c => ` <span class="cap">${esc(c)}</span>`).join("")}</td>
       <td class="opt">${esc(m.family || "–")}</td><td>${esc(m.params || "–")}</td><td class="opt">${esc(m.quant || "–")}</td><td class="n">${bytes(m.size)}</td>
       <td class="n opt">${isNum(m.context_length) ? tok(m.context_length) : "–"}</td><td class="opt">${when(m.modified_at)}</td><td>${st}</td>
       <td><div class="acts">${m.loaded ? `<button class="iconbtn" data-a="unload"${lock}>Entladen</button>` : `<button class="iconbtn" data-a="load"${lock}>Laden</button>`}
@@ -2442,7 +2635,7 @@ async function showModel(name) {
   $("#drawer-body").innerHTML = `
     <div class="acts" style="justify-content:flex-start;gap:8px;margin-bottom:10px;flex-wrap:wrap">
       ${row.loaded ? `<button class="btn sm" id="mdl-unload"${lock}>Entladen</button>` : `<button class="btn sm" id="mdl-load"${lock}>Laden</button>
-      <select id="mdl-keep" title="keep_alive beim Laden"><option value="-1">dauerhaft</option><option value="5m">5 min</option><option value="30m">30 min</option><option value="1h">1 h</option><option value="4h">4 h</option></select>`}
+      <select id="mdl-keep" title="keep_alive beim Laden" aria-label="Verweildauer beim Laden"><option value="-1">dauerhaft</option><option value="5m">5 min</option><option value="30m">30 min</option><option value="1h">1 h</option><option value="4h">4 h</option></select>`}
       <button class="btn sm danger" id="mdl-delete" style="margin-left:auto"${lock}>Löschen</button></div>
     ${row.loaded ? `<div class="hint" style="margin-bottom:8px">Geladen · ${bytes(row.size_vram)} VRAM von ${bytes(row.loaded_size)} · ctx ${row.loaded_context ?? "–"} · ${esc(unloadText(row.expires_at))}</div>` : ""}
     <dl class="kv">${kv.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
@@ -2456,6 +2649,7 @@ async function showModel(name) {
     <div class="form"><div class="field" style="align-items:start"><span>System-Prompt</span><textarea id="var-system" rows="3" maxlength="4000" placeholder="${esc((m.system || "").slice(0, 120) || "optional")}"></textarea></div></div>
     <button class="btn sm primary" id="var-go">Variante erstellen</button> <span class="err" id="var-err"></span>
     ${pre("Parameter", m.parameters)}${pre("System", m.system)}${pre("Template", m.template)}${pre("Modelfile", m.modelfile)}${pre("Lizenz", m.license)}`;
+  labelFields($("#drawer-body"));
   const b = id => $("#" + id);
   if (b("mdl-load")) b("mdl-load").onclick = e => modelAction("load", name, e.target);
   if (b("mdl-unload")) b("mdl-unload").onclick = e => modelAction("unload", name, e.target);
@@ -2483,7 +2677,7 @@ const PULL_STATE = {running: ["läuft", "cyan"], cancelling: ["bricht ab", "ambe
 function renderPulls() {
   const jobs = S.adm.pulls;
   $("#adm-pulls-panel").classList.toggle("hidden", !jobs.length);
-  $("#adm-pulls").innerHTML = jobs.map(j => {
+  $("#adm-pulls").morphHTML = jobs.map(j => {
     const pct = j.total ? 100 * j.completed / j.total : (j.state === "done" ? 100 : 0);
     const [lbl, cls] = PULL_STATE[j.state] || [j.state, "dim"];
     const eta = j.state === "running" && j.rate > 0 && j.total ? secs((j.total - j.completed) / j.rate) : null;
@@ -2539,7 +2733,7 @@ function renderConfig() {
     <div class="tbl-wrap"><table class="envt"><thead><tr><th>Variable</th><th>Wert</th></tr></thead><tbody>${c.settings.map(x => {
       const e = S.adm.edits[x.name], chg = e !== undefined && e !== (x.value ?? "");
       return `<tr class="${chg ? "chg" : ""}"><td class="nm" title="${esc(x.help)}">${esc(x.name.replace(/^OLLAMA_/, ""))}<span class="h">${x.value != null ? `<span class="c-cyan">gesetzt</span>` : "Standard: " + esc(x.default)}</span></td>
-        <td class="cur"><input type="text" data-env="${esc(x.name)}" value="${esc(e !== undefined ? e : (x.value ?? ""))}" placeholder="${esc(x.default)}" spellcheck="false"><span class="h">${esc(x.help)}</span></td></tr>`;
+        <td class="cur"><input type="text" data-env="${esc(x.name)}" aria-label="${esc(x.name)}" value="${esc(e !== undefined ? e : (x.value ?? ""))}" placeholder="${esc(x.default)}" spellcheck="false"><span class="h">${esc(x.help)}</span></td></tr>`;
     }).join("")}</tbody></table></div>
     ${c.other && c.other.length ? `<div class="pb hint">Weitere gesetzte Variablen: ${c.other.map(esc).join(", ")}</div>` : ""}
     <div class="pb"><div class="ph" style="padding:0 0 4px;border:0"><h2>${changed ? "Geänderte Konfiguration" : "Aktuelle Konfiguration"}</h2>
@@ -2552,22 +2746,44 @@ function renderConfig() {
     renderConfig();
   });
   if ($("#cfg-reset")) $("#cfg-reset").onclick = () => { S.adm.edits = {}; renderConfig(); };
-  $("#cfg-copy").onclick = async () => { const t = $("#cfg-snip")?.textContent || ""; try { await navigator.clipboard.writeText(t); $("#cfg-copy").textContent = "kopiert ✓"; } catch (e) { $("#cfg-copy").textContent = "nicht möglich"; } setTimeout(() => { if ($("#cfg-copy")) $("#cfg-copy").textContent = "kopieren"; }, 1500); };
+  $("#cfg-copy").onclick = async () => {
+    const snip = $("#cfg-snip"), btn = $("#cfg-copy"); if (!snip) return;
+    let msg = "kopiert ✓";
+    try { if (!navigator.clipboard || !isSecureContext) throw new Error("unsicher"); await navigator.clipboard.writeText(snip.textContent); }
+    catch (e) {  // ohne HTTPS/localhost: Text markieren, damit Strg+C ihn kopiert
+      const r = document.createRange(); r.selectNodeContents(snip); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+      let copied = false; try { copied = document.execCommand("copy"); } catch (err) {}
+      msg = copied ? "kopiert ✓" : "markiert – Strg+C";
+    }
+    btn.textContent = msg; setTimeout(() => { if ($("#cfg-copy")) $("#cfg-copy").textContent = "kopieren"; }, 2500);
+  };
 }
 
 /* ---------------- Schleifen ---------------- */
+// Selbstplanende Schleife: keine überlappenden Anfragen; bei Ausfall wachsender Abstand bis 30 s.
 async function tick() {
-  try { S.status = await api("/api/status"); } catch (e) { $("#st-ollama").innerHTML = `<span class="dot err"></span>llmtop-Server nicht erreichbar`; return; }
+  let ok = true;
+  try { S.status = await api("/api/status"); } catch (e) { ok = false; }
+  if (!ok) {
+    S.fails = (S.fails || 0) + 1;
+    document.body.classList.add("stale");
+    $("#st-ollama").innerHTML = `<span class="dot err"></span>llmtop-Server nicht erreichbar${S.lastOk ? " · Werte von " + S.lastOk.toLocaleTimeString("de-DE") : ""}`;
+    $("#st-ollama").title = "Neuer Versuch in " + Math.min(30, 2 ** Math.min(S.fails, 5)) + " s";
+    setTimeout(tick, 1000 * Math.min(30, 2 ** Math.min(S.fails, 5)));
+    return;
+  }
+  S.fails = 0; S.lastOk = new Date(); document.body.classList.remove("stale");
+  setTimeout(tick, 1000);
   const st = S.status;
   renderHeader(st);
   if (S.tab === "monitor") { renderSystem(st); renderCurrentRun(st); renderModels(st); renderCharts(st); }
   if (S.tab === "bench" || st.bench_running || S.bench.lastRunning) pollBench();
+  if (S.tab === "runs" && Date.now() - (S.histAt || 0) > 5000) loadHistory();
   if (S.tab === "ollama") { if (Date.now() - S.adm.lastLoad > 5000) loadAdmin(); if (S.adm.pulls.some(j => /running|cancelling/.test(j.state))) loadPulls(); }
 }
-setInterval(tick, 1000);
-setInterval(loadHistory, 5000);
+labelFields(); setHdr();
 let startTab = "monitor"; try { startTab = localStorage.getItem("llmtop-tab") || "monitor"; } catch (e) {}
-tick(); loadHistory(); setTab(["monitor", "runs", "bench", "ollama"].includes(startTab) ? startTab : "monitor");
+tick(); setTab(["monitor", "runs", "bench", "ollama"].includes(startTab) ? startTab : "monitor");
 </script>
 </body>
 </html>

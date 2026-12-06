@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.17** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.18** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.17_all.deb
+sudo apt install ./llmtop_2.5.18_all.deb
 llmtop --version
 ```
 
@@ -99,6 +99,7 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--web` | lokale Weboberfläche mit Monitor, Runs, Benchmark und Ollama-Verwaltung starten (siehe [Weboberfläche](#weboberfläche)) |
 | `--web-bind ADRESSE` | Bind-Adresse der Weboberfläche; Standard `127.0.0.1` |
 | `--web-port PORT` | Port der Weboberfläche; Standard `11436` (`0` wählt einen freien Port) |
+| `--web-allow-host NAME` | zusätzlich erlaubter Host-Name der Weboberfläche (z. B. ein DNS-Name im LAN); mehrfach möglich |
 | `--collector` | lokalen Collector als blockierenden Dienst starten |
 | `--collector-bind ADRESSE` | Collector-Bind-Adresse; Standard `127.0.0.1` |
 | `--collector-port PORT` | Collector-Port; Standard `11435` |
@@ -123,7 +124,7 @@ python3 llmtop.py --emit event.json
 ```
 
 `--energy-rapl-sudo` ist ausschließlich mit `--chat`, `--generate`, `--bench` oder `--web`
-erlaubt; `--web-bind` und `--web-port` gelten nur zusammen mit `--web`; die `--bench-*`-Optionen gelten nur zusammen mit `--bench`. Ohne TTY
+erlaubt; `--web-bind`, `--web-port` und `--web-allow-host` gelten nur zusammen mit `--web`; die `--bench-*`-Optionen gelten nur zusammen mit `--bench`. Ohne TTY
 beendet sich der normale Vollbildmodus mit Exit-Code `1`; verwende dann `--once`.
 `--chat` und `--generate` lesen das JSON direkt aus dem Argument, mit `@DATEI`
 aus einer Datei oder mit `-` von stdin.
@@ -412,7 +413,15 @@ Grün/Gelb/Rot für Temperatur und Status) in einem hellen und dunklen Modus.
 | Ollama (`4`) | Verwaltung des Ollama-Servers: Kennzahlen (Modelle, belegter und freier Speicher, geladene Modelle), sortier- und filterbare Modelltabelle mit Fähigkeiten, Familie, Parametergröße, Quantisierung, Größe, maximalem Kontext und Ladezustand; **Herunterladen** per Name (`/api/pull`, mit Fortschritt, Rate, Restzeit und Abbrechen), **Laden** mit wählbarem `keep_alive` und **Entladen**, **Löschen** (mit Rückfrage); Klick auf ein Modell zeigt Details aus `/api/show` (Metadaten, Parameter, System-Prompt, Template, Modelfile, Lizenz), **Kopieren** unter neuem Namen und **Variante erstellen** (`/api/create` mit eigenen Parametern wie `num_ctx`, `temperature`, `num_gpu` und optionalem System-Prompt). Panel **Konfiguration**: Umgebungsvariablen des Servers (`OLLAMA_KEEP_ALIVE`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE` u. a.) samt Standardwert und Erklärung; geänderte Werte ergeben ein Snippet für Docker Compose, `docker run` oder `systemctl edit` |
 
 Sensoren werden jede Sekunde, Ollama alle zwei Sekunden in eigenen Threads
-gelesen. Wie die TUI startet `--web` bei Bedarf den lokalen Collector, damit
+gelesen. Die Seite fragt den Status jede Sekunde ab; ist der Server nicht
+erreichbar, wird die Anzeige abgeblendet („Werte von …“) und der Abstand bis
+auf 30 s verlängert. Die Run-History wird nur im Bereich Runs alle fünf
+Sekunden geladen, unveränderte Daten antworten mit `304` (ETag). Die Ansichten
+werden per DOM-Abgleich aktualisiert, sodass Fokus und Klicks erhalten bleiben.
+Bedienung per Tastatur: `1`–`4` und Pfeiltasten wechseln die Bereiche, Tab
+erreicht Tabellenzeilen, Sitzungen und Sortierköpfe, Enter/Leertaste öffnet sie.
+Feste iGPU-Speicherbereiche (sysfs, ≤ 2 GiB) erscheinen neutral (Cyan) und
+zählen im VRAM-Verlauf nur ohne eigene Grafikkarte. Wie die TUI startet `--web` bei Bedarf den lokalen Collector, damit
 Adapter-Runs live erscheinen. Ein Benchmark läuft über denselben Runner wie
 `--bench` und wird in `bench.jsonl` gespeichert; je Server läuft höchstens ein
 Benchmark gleichzeitig. Esc schließt das Detailfenster.
@@ -467,7 +476,12 @@ fremdem `Host`-Header werden abgewiesen (Schutz vor DNS-Rebinding); das Starten
 und Abbrechen eines Benchmarks sowie alle Aktionen der Ollama-Verwaltung verlangen das zufällige Sitzungstoken der
 ausgelieferten Seite. Mit `--web-bind 0.0.0.0` ist die Oberfläche bewusst im
 Netzwerk erreichbar, ohne Anmeldung – nur in vertrauenswürdigen Netzen
-verwenden.
+verwenden. Auch dann prüft der Server den `Host`-Header: erlaubt sind
+IP-Adressen, `localhost`, der eigene Rechnername (auch mit `.local`) und mit
+`--web-allow-host` freigegebene Namen. Fremde DNS-Namen werden abgewiesen,
+damit eine Webseite im Browser per DNS-Rebinding weder Seite noch Token lesen
+kann. Wer die Oberfläche über einen eigenen DNS-Namen öffnet, gibt ihn mit
+`--web-allow-host` frei.
 
 ## Collector und Adapter
 

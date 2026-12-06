@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.17** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.18** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -8,7 +8,7 @@
 Weboberfläche bereit (`llmtop_web.py`, Standard `127.0.0.1:11436`). Die Seite ist
 eingebettet und lädt keine externen Ressourcen. Der Server prüft den
 `Host`-Header und verlangt für Benchmark-Start und -Abbruch ein zufälliges
-Sitzungstoken; mit `--web-bind 0.0.0.0` gibt es keine Anmeldung. Der Monitor zeigt
+Sitzungstoken; mit `--web-bind 0.0.0.0` gibt es keine Anmeldung, der `Host`-Header muss aber eine IP-Adresse, der eigene Rechnername oder ein mit `--web-allow-host` freigegebener Name sein. Der Monitor zeigt
 nur aktuelle Daten (Status, aktueller Run mit Live-Graphen, Modelle, Verlauf);
 Token-Verläufe gibt es nur bei Quellen, die Tokens live melden. Benchmarks aus
 der Weboberfläche können die Modellparameter anpassen (eigene Suite-ID); die
@@ -120,7 +120,7 @@ Detail-Overlay stehen auch dort zur Verfügung.
   Standardwerte. Die Standardwerte stammen aus der Ollama-Dokumentation und können
   je Version abweichen. llmtop ändert die Konfiguration nicht selbst. Ein Abbruch
   eines Downloads greift erst mit der nächsten Fortschrittszeile von Ollama. Mit
-  `--web-bind 0.0.0.0` kann jeder im Netz Modelle löschen. Geprüft gegen
+  `--web-bind 0.0.0.0` kann jeder im Netz, der die Seite öffnen kann, Modelle löschen. Geprüft gegen
   Ollama 0.40.19 in Docker (Kopieren, Variante, Laden/Entladen eines
   Embedding-Modells, Löschen, fehlgeschlagener Download); ein echter Download
   wurde nicht ausgeführt.

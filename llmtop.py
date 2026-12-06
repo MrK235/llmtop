@@ -10,7 +10,7 @@ import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.5.17"  # Single Source of Truth; History in version.md
+VERSION = "2.5.18"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -182,7 +182,7 @@ def open_bench_from_tui(host, use_nvidia):
         return 1
 
 
-def run_web(host, bind, port, use_nvidia, rapl_sudo=False):
+def run_web(host, bind, port, use_nvidia, rapl_sudo=False, allow_hosts=()):
     """Startet die lokale Weboberfläche samt lokalem Collector (falls möglich)."""
     import llmtop_web
     from llmtop_adapters import ensure_local_collector
@@ -197,7 +197,8 @@ def run_web(host, bind, port, use_nvidia, rapl_sudo=False):
             rapl_reader = PrivilegedRaplReader.start(os.path.abspath(__file__))
         status = collector.status() if collector else None
         return llmtop_web.serve(host, VERSION, bind, port, use_nvidia=use_nvidia,
-                                rapl_reader=rapl_reader, collector_status=status)
+                                rapl_reader=rapl_reader, collector_status=status,
+                                allow_hosts=allow_hosts)
     except (OSError, PermissionError, ValueError) as exc:
         sys.stderr.write(f"Weboberfläche fehlgeschlagen: {type(exc).__name__}: {exc}\n")
         return 2
@@ -241,6 +242,8 @@ def main(argv=None):
                          "streuung, schnelltest; ausdrückliche --bench-*-Optionen haben Vorrang")
     ap.add_argument("--web-bind", metavar="ADRESSE", help="Bind-Adresse der Weboberfläche (Default 127.0.0.1)")
     ap.add_argument("--web-port", type=int, metavar="PORT", help="Port der Weboberfläche (Default 11436)")
+    ap.add_argument("--web-allow-host", action="append", metavar="NAME", default=None,
+                    help="zusätzlich erlaubter Host-Name der Weboberfläche, z. B. für einen DNS-Namen im LAN (mehrfach möglich)")
     ap.add_argument("--collector-bind", help="Collector-Bind-Adresse (Default 127.0.0.1)")
     ap.add_argument("--collector-port", type=int, help="Collector-Port (Default 11435)")
     ap.add_argument("--once", action="store_true", help="ein Einzel-Snapshot, kein Vollbild")
@@ -257,8 +260,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.energy_rapl_sudo and not (args.chat or args.generate or args.bench or args.web):
         ap.error("--energy-rapl-sudo ist nur mit --chat, --generate, --bench oder --web möglich")
-    if (args.web_bind is not None or args.web_port is not None) and not args.web:
-        ap.error("--web-bind und --web-port sind nur mit --web möglich")
+    if (args.web_bind is not None or args.web_port is not None or args.web_allow_host) and not args.web:
+        ap.error("--web-bind, --web-port und --web-allow-host sind nur mit --web möglich")
     if args.web_port is not None and not 0 <= args.web_port <= 65535:
         ap.error("--web-port muss zwischen 0 und 65535 liegen")
     bench_options = (args.bench_models, args.bench_categories, args.bench_profile, args.bench_repeat,
@@ -383,7 +386,8 @@ def main(argv=None):
             sys.stderr.write(f"Ollama-Run fehlgeschlagen: {type(exc).__name__}: {exc}\n")
             return 2
     if args.web:
-        return run_web(host, args.web_bind, args.web_port, not args.no_nvidia, args.energy_rapl_sudo)
+        return run_web(host, args.web_bind, args.web_port, not args.no_nvidia, args.energy_rapl_sudo,
+                       args.web_allow_host or ())
     if args.bench_list or args.bench_show or args.bench or args.bench_rejudge:
         import llmtop_bench
         if args.bench_list:
