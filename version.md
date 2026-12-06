@@ -17,6 +17,12 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.12 — 06.12.2026
+
+- Benchmark: Denkeinstellung modellabhängig (`think_plan()` in `llmtop_bench.py`). Modelle ohne Denkfähigkeit erhalten kein `think` mehr (zuvor HTTP-400-Abbrüche), gpt-oss wird bei „aus“ auf `low` gesetzt, bei HTTP 400 folgt eine Wiederholung ohne `think`.
+- Denkmodelle bekommen ohne ausdrückliches `num_predict` 4096 Tokens Reserve und das doppelte Zeitlimit je Aufgabe; der Cold-Start wartet bis 300 s auf das Laden. Das Preset `mit-denken` setzt nur noch `think an` (kein festes `num_predict`/`num_ctx` mehr), damit es für alle Modelle gilt.
+- Tests: Fähigkeitsabhängigkeit der Denkplanung; Mock-Modelle melden `thinking`.
+
 ### 2.5.11 — 06.12.2026
 
 - Benchmark-Judge: Der Aufruf schaltet das Denken aus (`think: false`) und erlaubt 1024 statt 400 Ausgabe-Tokens. Denkmodelle (etwa `gemma4:12b`) verbrauchten das alte Limit beim Nachdenken, lieferten eine leere Antwort und fielen als Judge komplett aus.

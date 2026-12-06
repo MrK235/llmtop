@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.11** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.12** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.11_all.deb
+sudo apt install ./llmtop_2.5.12_all.deb
 llmtop --version
 ```
 
@@ -92,7 +92,7 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--bench-cooldown S` | Pause in Sekunden zwischen Modellen (0–3600) |
 | `--bench-think an\|aus\|auto` | Denkmodus der Modelle: `aus` unterdrückt den Denkblock, `an` erzwingt ihn, `auto` (Standard) lässt den Modellstandard |
 | `--bench-preset NAME` | Vorbelegung für Profil, Aufgaben, Wiederholungen, Pause und Modellparameter (siehe [Presets](#presets)); ausdrücklich gesetzte `--bench-*`-Optionen haben Vorrang |
-| `--bench-num-predict N` | Ausgabelimit in Tokens für alle Aufgaben (1–131072); Standard je Aufgabe. Bei Denkmodellen mit `--bench-think an` oder `auto` höher setzen, z. B. 4096 |
+| `--bench-num-predict N` | Ausgabelimit in Tokens für alle Aufgaben (1–131072); Standard je Aufgabe. Ohne Angabe erhalten Denkmodelle automatisch 4096 Tokens Reserve für den Denkblock |
 | `--bench-list` | gespeicherte Benchmark-Sitzungen auflisten |
 | `--bench-show ID` | Bericht einer Sitzung ausgeben (`last` oder ID-Präfix) |
 | `--bench-rejudge ID` | gespeicherte Antworten nachträglich mit `--bench-judge` bewerten |
@@ -292,8 +292,8 @@ in die Felder, die danach frei änderbar sind.
 | Preset | Einstellungen | Zweck |
 |---|---|---|
 | `standard` | Katalogwerte, `quick`, 1 Wiederholung | Vergleich mit allen bisherigen Sitzungen (gleiche Suite-ID) |
-| `ohne-denken` | `think aus` | Antwortqualität ohne Denkaufwand, auch für Denkmodelle fair und schnell |
-| `mit-denken` | `think an`, `num_predict 6144`, `num_ctx 16384` | Qualität von Denkmodellen mit vollem Nachdenken |
+| `ohne-denken` | `think aus` | Antwortqualität ohne Denkaufwand; gpt-oss (nicht abschaltbar) läuft mit `low` |
+| `mit-denken` | `think an` | Qualität von Denkmodellen mit Nachdenken; Ausgabelimit und Zeitlimit wachsen automatisch mit |
 | `belastbar` | `full`, 3 Wiederholungen, 30 s Pause | verlässliche Tok/s- und Energiewerte (dauert lange) |
 | `streuung` | `temperature 0.7`, kein fester Seed, 5 Wiederholungen | wie zuverlässig löst ein Modell dieselbe Aufgabe |
 | `schnelltest` | nur Rechnen, JSON, Werkzeug | Funktionsprüfung in unter einer Minute je Modell |
@@ -425,8 +425,10 @@ Modellparameter im Benchmark (Weboberfläche): `temperature` (0–2), `top_p`
 Aufgaben; leer = Wert je Aufgabe), `keep_alive` (z. B. `10m`, `1h`, `0`,
 `-1`) und `think` (`auto` = Modellstandard, `an`, `aus`; wird als `think` an
 Ollama übergeben). Denkmodelle verbrauchen ihr Ausgabelimit sonst beim
-Nachdenken und erhalten 0 Punkte: dann `think aus` wählen oder `num_predict`
-erhöhen. Beides gibt es auch auf der Kommandozeile (`--bench-think`,
+Nachdenken. Deshalb passt der Benchmark `think` je Modell an: Modelle ohne
+Denkfähigkeit (`/api/show`) erhalten das Feld nicht, Denkmodelle bekommen ohne
+ausdrückliches `num_predict` 4096 Tokens Reserve und das doppelte Zeitlimit; bei
+HTTP 400 wird einmal ohne `think` wiederholt. Beides gibt es auch auf der Kommandozeile (`--bench-think`,
 `--bench-num-predict`). Standard sind die festen Werte des Katalogs (`temperature 0`, `top_p 1`,
 `seed 42`, `num_ctx 8192`, `keep_alive 10m`); ein geleertes Feld überlässt den
 Wert dem Modell. Alle Modelle eines Laufs erhalten dieselben Parameter.

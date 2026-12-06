@@ -1085,7 +1085,9 @@ class _MockOllama:
                 model = body.get('model')
                 behavior = outer.behaviors.get(model)
                 if self.path == '/api/show':
-                    caps = ['completion'] if behavior == 'notools' else ['completion', 'tools']
+                    caps = (['completion', 'thinking'] if behavior == 'notools' else
+                            ['completion', 'tools'] if behavior == 'nothink' else
+                            ['completion', 'tools', 'thinking'])
                     self._send({'capabilities': caps, 'model_info': {'test.context_length': 32768}})
                 elif self.path == '/api/generate':
                     outer.loaded.discard(model)
@@ -2363,6 +2365,21 @@ def test_bench_run_settings_defaults_keep_suite_id():
     assert llmtop_bench.build_payload('m', tasks[0]) == llmtop_bench.build_payload('m', tasks[0], *llmtop_bench.run_settings({}))
 
 
+def test_bench_think_plan_adapts_to_model_capabilities():
+    plan = llmtop_bench.think_plan
+    H = llmtop_bench.THINK_HEADROOM
+    thinker = {'model': 'qwen3:4b', 'capabilities': ['completion', 'thinking']}
+    plain = {'model': 'llama:1b', 'capabilities': ['completion']}
+    assert plan(thinker, True) == (True, H, True)
+    assert plan(thinker, False) == (False, 0, False)
+    assert plan(thinker, None) == (None, H, True)  # Modellstandard denkt: Reserve für den Denkblock
+    assert plan(thinker, True, 777) == (True, 0, True)  # ausdrückliches Limit bleibt unangetastet
+    assert plan(plain, True) == (None, 0, False) and plan(plain, False) == (None, 0, False)
+    assert plan({'model': 'x'}, False) == (False, 0, False)  # Fähigkeiten unbekannt: unverändert
+    gpt = {'model': 'gpt-oss:20b', 'capabilities': ['completion', 'thinking']}
+    assert plan(gpt, False) == ('low', H, True)  # gpt-oss lässt sich nicht abschalten
+
+
 def test_bench_think_setting_is_normalized_and_sent():
     tasks = llmtop_bench.select_tasks('quick')
     for value, expected in ((True, True), ('an', True), ('on', True), (False, False), ('aus', False),
@@ -2401,7 +2418,7 @@ def test_bench_presets_are_valid_and_overridable():
     plan = llmtop_bench.apply_preset('mit-denken', profile='full', repeat=2, cooldown=0.0,
                                      categories=['code'], settings={'num_predict': 1000, 'think': False})
     assert plan == {'profile': 'full', 'repeat': 2, 'cooldown': 0.0, 'categories': ['code'],
-                    'settings': {'think': False, 'num_predict': 1000, 'num_ctx': 16384}}
+                    'settings': {'think': False, 'num_predict': 1000}}
     for bad in ('gibtsnicht', ''):
         try:
             llmtop_bench.apply_preset(bad)

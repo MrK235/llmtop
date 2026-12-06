@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.11** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.12** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -116,11 +116,12 @@ Detail-Overlay stehen auch dort zur Verfügung.
 
 - Benchmark: Ergebnisse gelten nur für die eigene Hardware, Ollama-Version und
   `suite_id`. Der Faktenanteil ist klein; Trainingsdaten-Kontamination ist nicht
-  ausschließbar. Thinking-Modelle können ihr Ausgabelimit beim Nachdenken
-  aufbrauchen und erhalten 0 Punkte (Hinweis „Tokenlimit erreicht“); abhelfen
-  `--bench-think aus` oder ein höheres `--bench-num-predict` (in der
-  Weboberfläche `think` und `num_predict`). `think` kennt nur an/aus, keine
-  Stufen wie `low`/`high` bei gpt-oss. Der Judge
+  ausschließbar. Thinking-Modelle erhalten automatisch 4096 Tokens Reserve und das doppelte
+  Zeitlimit; ein ausdrückliches `--bench-num-predict` gilt unverändert und kann
+  beim Nachdenken trotzdem erschöpft werden (Hinweis „Tokenlimit erreicht“).
+  `think` kennt nur an/aus; gpt-oss wird bei „aus“ auf `low` gesetzt. Die
+  Reserve ändert nicht die Suite-ID, Läufe mit Denkmodellen sind daher nur mit
+  Läufen ab 2.5.12 vergleichbar. Der Judge
   ist selbst ein Modell, fließt nicht in die Qualität ein und kann irren.
   Die Code-Sandbox (`-I -S`, Ressourcenlimits) isoliert weder Netzwerk noch
   Dateisystem; gezielt manipulierender Modellcode kann sein Testergebnis im selben

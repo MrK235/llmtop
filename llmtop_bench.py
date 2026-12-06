@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 
@@ -56,6 +57,9 @@ MAX_SESSION_BYTES = 2 * 1024 * 1024
 ANSWER_LIMIT = 2000
 TASK_TIMEOUT = 300.0
 MAX_CONSECUTIVE_ERRORS = 3
+THINK_HEADROOM = 4096  # zusätzliche Ausgabe-Tokens, wenn ein Modell nachdenkt
+THINK_TIMEOUT_FACTOR = 2.0  # Zeitlimit je Aufgabe bei Denkmodellen
+COLD_TIMEOUT = 300  # Socket-Timeout (s) für das Laden großer Modelle
 COLD_PROMPT = "Antworte nur mit OK."
 BASELINE_SECONDS = 5.0
 EXIT_ABORTED = 130
@@ -332,6 +336,29 @@ def parse_think(value):
     raise ValueError("think muss an, aus oder auto (Modellstandard) sein")
 
 
+def think_plan(info, think, num_predict=None):
+    """Passt die Denkeinstellung an die Fähigkeiten des Modells an.
+
+    Rückgabe `(think_wert, extra_tokens, denkt)`: `think_wert` ist der an Ollama zu
+    sendende Wert (None = Feld weglassen), `extra_tokens` die Reserve für den Denkblock
+    (nur ohne ausdrückliches `num_predict`), `denkt` ob das Modell voraussichtlich
+    nachdenkt. Modelle ohne Denkfähigkeit erhalten kein `think` (Ollama antwortet sonst
+    mit HTTP 400); gpt-oss lässt sich nicht abschalten und bekommt dann `low`.
+    """
+    caps = (info or {}).get("capabilities")
+    capable = None if caps is None else "thinking" in caps
+    name = f"{(info or {}).get('model', '')} {(info or {}).get('family') or ''}".lower()
+    if capable is False:
+        value, active = None, False
+    elif think is None:
+        value, active = None, capable is True
+    elif think is False and "gpt-oss" in name:
+        value, active = "low", True
+    else:
+        value, active = think, think is True
+    return value, (THINK_HEADROOM if active and num_predict is None else 0), active
+
+
 def run_settings(overrides=None):
     """Normiert Modellparameter; liefert (options, keep_alive, num_predict, think) oder ValueError.
 
@@ -394,14 +421,14 @@ PRESETS = {
         "profile": "quick", "repeat": 1, "cooldown": 0.0, "categories": None, "settings": {}},
     "ohne-denken": {
         "label": "Ohne Denken",
-        "info": "think aus: Antwortqualität ohne Denkaufwand, auch für Denkmodelle fair und schnell.",
+        "info": "think aus, soweit das Modell es zulässt (gpt-oss: low): schnell und fair für Denkmodelle.",
         "profile": "quick", "repeat": 1, "cooldown": 0.0, "categories": None,
         "settings": {"think": False}},
     "mit-denken": {
         "label": "Mit Denken",
-        "info": "think an, Ausgabelimit 6144, Kontext 16384: Qualität von Denkmodellen mit vollem Nachdenken.",
+        "info": "think an (nur bei Denkmodellen), Ausgabelimit und Zeitlimit wachsen automatisch mit.",
         "profile": "quick", "repeat": 1, "cooldown": 0.0, "categories": None,
-        "settings": {"think": True, "num_predict": 6144, "num_ctx": 16384}},
+        "settings": {"think": True}},
     "belastbar": {
         "label": "Belastbar",
         "info": "full, 3 Wiederholungen, 30 s Pause: verlässliche Tok/s- und Energiewerte (dauert lange).",
@@ -1308,25 +1335,36 @@ class BenchRunner:
         stats = sampler.mark()
         return {key: stats[key] for key in ("cpu_mean_pct", "gpu_util_mean_pct", "gpu_power_mean_w")}
 
-    def _run_one(self, model, task, rep, bench_id, record=True):
+    def _run_one(self, model, task, rep, bench_id, record=True, info=None):
         """Ein Request; Rückgabe (run|None, response, error, wall_s)."""
         collector = {}
         started = time.monotonic()
-        try:
-            run = llmtop_metrics.run_ollama_request(
-                self.host, "/api/chat",
-                build_payload(model, task, self.options, self.keep_alive,
-                              None if task["id"] == "cold" else self.num_predict,
-                              None if task["id"] == "cold" else self.think),
-                use_nvidia=self.use_nvidia,
-                rapl_reader=self.rapl_reader, echo=False, source="bench",
-                extra={"session_id": bench_id}, collector=collector, cancel_event=self.cancel,
-                timeout=120, max_seconds=self.task_timeout, record_history=record)
-        except llmtop_metrics.RunCancelled:
-            return None, collector, "abgebrochen", time.monotonic() - started
-        except Exception as exc:
-            return None, collector, f"{type(exc).__name__}: {exc}"[:200], time.monotonic() - started
-        return run, collector, None, time.monotonic() - started
+        cold = task["id"] == "cold"
+        think, extra, active = (None, 0, False) if cold else think_plan(
+            info, self.think, self.num_predict)
+        predict = None if cold else (self.num_predict or task["num_predict"] + extra)
+        limit = self.task_timeout * (THINK_TIMEOUT_FACTOR if active else 1.0)
+        for attempt in (1, 2):
+            collector.clear()
+            try:
+                run = llmtop_metrics.run_ollama_request(
+                    self.host, "/api/chat",
+                    build_payload(model, task, self.options, self.keep_alive, predict, think),
+                    use_nvidia=self.use_nvidia,
+                    rapl_reader=self.rapl_reader, echo=False, source="bench",
+                    extra={"session_id": bench_id}, collector=collector, cancel_event=self.cancel,
+                    timeout=COLD_TIMEOUT if cold else 120, max_seconds=limit,
+                    record_history=record)
+            except llmtop_metrics.RunCancelled:
+                return None, collector, "abgebrochen", time.monotonic() - started
+            except urllib.error.HTTPError as exc:
+                if exc.code == 400 and think is not None and attempt == 1:
+                    think = None  # Modell kennt `think` nicht: ohne Feld wiederholen
+                    continue
+                return None, collector, f"HTTPError: {exc}"[:200], time.monotonic() - started
+            except Exception as exc:
+                return None, collector, f"{type(exc).__name__}: {exc}"[:200], time.monotonic() - started
+            return run, collector, None, time.monotonic() - started
 
     def _cold_start(self, model, bench_id):
         cold_task = {"id": "cold", "num_predict": 16, "prompt": COLD_PROMPT}
@@ -1343,7 +1381,7 @@ class BenchRunner:
                     "check": "Modell ohne Werkzeug-Unterstützung (n/a)", "answer": "",
                     "metrics": None, "error": None, "truncated": False}
         sampler.mark()
-        run, collector, error, wall = self._run_one(model, task, rep, bench_id)
+        run, collector, error, wall = self._run_one(model, task, rep, bench_id, info=info)
         system = sampler.mark()
         entry = {"task_id": task["id"], "category": task["category"], "rep": rep,
                  "score": None, "check": "", "answer": "", "metrics": None, "error": error,
