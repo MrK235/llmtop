@@ -17,6 +17,15 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.20 — 06.12.2026
+
+- Weboberfläche breiter: Inhalt nutzt die Fensterbreite bis 2400 px statt fest 1440 px, der Seitenrand wächst mit (`--page-max`, `--gutter`). Bei 1920 px liefen Runs-Tabelle, Benchmark-Modelltabelle, Ollama-Modellliste und Konfigurations-Snippet vorher über.
+- Monitor: Status-Spalte mit sinnvoller Breite (360–520 px), Verlauf in der rechten Spalte statt darunter – keine Leerfläche neben dem Status-Panel.
+- Benchmark: Sitzungsliste wächst mit (300–460 px); ab 2100 px stehen Ergebnis und Kategorien nebeneinander; Kategorienköpfe brechen um.
+- Ollama: Konfigurationsspalte wächst mit (420–620 px) und stapelt unter 1360 px; das Snippet bricht um statt zu scrollen.
+- Schmalere Fenster: Tabellenzellen kompakter; unter 1400 px entfallen Prompt/Prefill in den Runs sowie Prefill/Laden in der Rangliste; lange Quellen werden gekürzt (Tooltip), Fähigkeiten und VRAM-Hinweis brechen um. Detailfenster wächst auf breiten Bildschirmen bis 760 px.
+- Ohne waagerechtes Scrollen geprüft bei 375, 1280, 1440, 1920 und 2560 px.
+
 ### 2.5.19 — 06.12.2026
 
 Umsetzung des TUI-Reviews (Haupt-TUI und Benchmark-Ansicht):

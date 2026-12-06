@@ -1209,6 +1209,7 @@ PAGE = r"""<!doctype html>
 <title>llmtop</title>
 <style>
 :root{
+  --page-max:2400px;--gutter:clamp(12px,1.4vw,28px);
   --bg:#141718;--panel:#1b1f20;--panel2:#202526;--line:#2b3133;--line2:#353c3e;
   --text:#d5dbdb;--dim:#8a9699;--faint:#838f92;
   --cyan:#00c7ae;--cyan-ink:#062b26;
@@ -1234,7 +1235,7 @@ button,input,select{font:inherit;color:inherit}
 a{color:var(--cyan)}
 /* Kopfzeile */
 header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}
-.bar{display:flex;align-items:center;gap:20px;max-width:1440px;margin:0 auto;padding:10px 20px;flex-wrap:wrap}
+.bar{display:flex;align-items:center;gap:20px;max-width:var(--page-max);margin:0 auto;padding:10px var(--gutter);flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:10px;font-family:var(--mono);font-weight:700;letter-spacing:.02em}
 .logo{width:26px;height:26px;border:2px solid var(--cyan);outline:1px solid var(--cyan);outline-offset:-6px;
   display:grid;place-items:center;font-size:9px;color:var(--cyan);line-height:1}
@@ -1251,10 +1252,10 @@ nav kbd{font-family:var(--mono);font-size:11px;color:var(--faint);margin-left:6p
 @keyframes pulse{50%{opacity:.35}}
 .iconbtn{background:none;border:1px solid var(--line);border-radius:4px;padding:3px 8px;cursor:pointer;color:var(--dim)}
 .iconbtn:hover{color:var(--text);border-color:var(--line2)}
-main{max-width:1440px;margin:0 auto;padding:20px}
+main{max-width:var(--page-max);margin:0 auto;padding:20px var(--gutter)}
 /* Panels */
 .grid{display:grid;gap:16px}
-.g-mon{grid-template-columns:minmax(0,4fr) minmax(0,8fr)}
+.g-mon{grid-template-columns:minmax(340px,clamp(360px,28%,520px)) minmax(0,1fr)}
 @media (max-width:1000px){.g-mon{grid-template-columns:1fr}}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:6px}
 .ph{display:flex;align-items:baseline;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line)}
@@ -1307,12 +1308,13 @@ main{max-width:1440px;margin:0 auto;padding:20px}
 .tbl-wrap{overflow-x:auto}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th{font-weight:500;color:var(--dim);text-align:left;font-size:11.5px;letter-spacing:.04em;text-transform:uppercase;
-  padding:7px 10px;border-bottom:1px solid var(--line);white-space:nowrap;position:sticky;top:0;background:var(--panel)}
+  padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap;position:sticky;top:0;background:var(--panel)}
 th.n,td.n{text-align:right}
 th.sort{cursor:pointer;user-select:none}
 th.sort:hover{color:var(--text)}
 th.active{color:var(--cyan)}
-td{padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap;vertical-align:middle}
+td{padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap;vertical-align:middle}
+th:first-child,td:first-child{padding-left:12px}th:last-child,td:last-child{padding-right:12px}
 tbody tr:last-child td{border-bottom:0}
 tbody tr.click{cursor:pointer}
 tbody tr.click:hover td{background:var(--panel2)}
@@ -1350,8 +1352,17 @@ input[type=checkbox]{accent-color:var(--cyan);width:14px;height:14px;margin:0}
 .hint{color:var(--faint);font-size:12px}
 .err{color:var(--red);font-size:13px}
 /* Benchmark */
-.g-bench{grid-template-columns:390px minmax(0,1fr);align-items:start}
-@media (max-width:1280px){.g-bench{grid-template-columns:340px minmax(0,1fr)}}
+.g-bench{grid-template-columns:clamp(340px,22%,460px) minmax(0,1fr);align-items:start}
+.g-result{grid-template-columns:minmax(0,1fr)}
+/* Lange Texte kürzen (Tooltip zeigt alles), statt die Tabelle zu verbreitern */
+td.col-source_label{max-width:clamp(150px,17vw,380px);overflow:hidden;text-overflow:ellipsis}
+td.wrap{white-space:normal;min-width:110px}
+td.wrap .cap{display:inline-block;margin:1px 3px 1px 0}
+/* Schmalere Fenster: weniger wichtige Zahlenspalten ausblenden (Details im Detailfenster) */
+@media (max-width:1400px){.col-prefill_rate,.col-prompt_tokens,#lead .col-prefill,#lead .col-load{display:none}
+  .g-bench{grid-template-columns:clamp(300px,24%,330px) minmax(0,1fr)}#lead .mini{width:36px;margin-left:6px}}
+@media (min-width:2100px){.g-result.with-heat{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);align-items:start}.g-result #task-panel{grid-column:1/-1}}
+@media (max-width:1280px){.g-bench{grid-template-columns:310px minmax(0,1fr)}}
 .grid>*{min-width:0}
 @media (max-width:1000px){.g-bench{grid-template-columns:1fr}.side{position:static!important;max-height:none!important}.sessions{max-height:260px}}
 .side{position:sticky;top:72px;max-height:calc(100vh - 92px);display:flex;flex-direction:column;overflow:hidden}
@@ -1446,14 +1457,15 @@ input[type=text]{background:var(--panel2);border:1px solid var(--line);border-ra
 .log{max-height:360px;overflow:auto;font-family:var(--mono);font-size:12.5px}
 .log div{display:grid;grid-template-columns:20px minmax(120px,1.2fr) 120px 64px 70px minmax(0,2fr);gap:10px;padding:3px 14px;border-bottom:1px solid var(--line)}
 .log div span:last-child{color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.heat td.h{text-align:center;font-family:var(--mono);font-size:12px;min-width:56px}
+.heat td.h{text-align:center;font-family:var(--mono);font-size:12px;min-width:48px}
+.heat th{white-space:normal;hyphens:auto;overflow-wrap:anywhere;vertical-align:bottom;min-width:48px}
 .heat td.h span{display:block;padding:3px 0;border-radius:2px}
 .answer{white-space:pre-wrap;font-family:var(--mono);font-size:12px;background:var(--panel2);border:1px solid var(--line);
   border-radius:4px;padding:10px;max-height:300px;overflow:auto;margin:4px 0 8px}
 .kv{display:grid;grid-template-columns:170px 1fr;gap:2px 12px;font-size:13px}
 .kv dt{color:var(--dim)}.kv dd{margin:0;font-family:var(--mono);overflow-wrap:anywhere}
 .note{border-left:2px solid var(--amber);padding:6px 10px;color:var(--amber);font-size:12.5px;background:var(--panel2);margin:6px 0}
-.drawer{position:fixed;top:0;right:0;bottom:0;width:min(460px,100%);background:var(--panel);border-left:1px solid var(--line2);
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(clamp(460px,32vw,760px),100%);background:var(--panel);border-left:1px solid var(--line2);
   transform:translateX(100%);transition:transform .2s ease;z-index:20;display:flex;flex-direction:column}
 .drawer.open{transform:none}
 .drawer .ph{flex:none}
@@ -1469,10 +1481,10 @@ tr .gd{font-size:11.5px;padding:1px 6px;opacity:.75}
 tr:hover .gd{opacity:1}
 .dh{color:var(--cyan);font-size:12px;letter-spacing:.08em;text-transform:uppercase;margin:16px 0 6px}
 .sym{font-family:var(--mono);width:14px;display:inline-block;text-align:center}
-footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);font-size:12px;font-family:var(--mono)}
+footer{max-width:var(--page-max);margin:0 auto;padding:6px var(--gutter) 24px;color:var(--faint);font-size:12px;font-family:var(--mono)}
 /* Ollama-Verwaltung */
-.g-adm{grid-template-columns:minmax(0,1fr) 420px;align-items:start}
-@media (max-width:1200px){.g-adm{grid-template-columns:1fr}}
+.g-adm{grid-template-columns:minmax(0,1fr) clamp(420px,30%,620px);align-items:start}
+@media (max-width:1360px){.g-adm{grid-template-columns:1fr}}
 .pullbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--line)}
 .pullbar input[type=text]{flex:1 1 220px}
 .acts{display:flex;gap:4px;justify-content:flex-end}
@@ -1493,7 +1505,7 @@ footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);f
 .envt td .h{display:block;color:var(--faint);font-size:11.5px}
 .envt input{width:100%;font-family:var(--mono);font-size:12px}
 .envt tr.chg td.nm{color:var(--cyan)}
-.snip{white-space:pre;font-family:var(--mono);font-size:12px;background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:10px;overflow:auto;margin:6px 0}
+.snip{white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--mono);font-size:12px;background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:10px;overflow:auto;margin:6px 0}
 .form .field{grid-template-columns:120px minmax(0,1fr)}
 .form input,.form textarea,.form select{width:100%}
 textarea{background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:6px 8px;font:12px/1.4 var(--mono);color:inherit;resize:vertical}
@@ -1556,11 +1568,12 @@ tr.click:focus-visible td,.srow:focus-visible,th.sort:focus-visible{outline:2px 
     <div class="ph"><h2>Ollama</h2><span class="sub" id="ollama-host"></span><span class="right sub" id="ollama-count"></span></div>
     <div id="models"></div>
    </div>
+   <!-- Verlauf in der rechten Spalte: füllt den Platz neben dem Status-Panel -->
+   <div class="panel">
+    <div class="ph"><h2>Verlauf</h2><span class="sub">System · letzte 2 Minuten · 1 s</span></div>
+    <div class="charts" id="charts"></div>
+   </div>
   </div>
- </div>
- <div class="panel" style="margin-top:16px">
-  <div class="ph"><h2>Verlauf</h2><span class="sub">System · letzte 2 Minuten · 1 s</span></div>
-  <div class="charts" id="charts"></div>
  </div>
 </section>
 
@@ -2027,7 +2040,7 @@ const baseModel = m => String(m || "?").replace(/ ×\d+$/, "");
 const energyCell = r => isNum(r.energy_j) ? (r.energy_j / 3600).toFixed(3) + " Wh" : "–";
 const C = {
   time: ["finished_at", "Zeit", 0, (r, k) => `${k === "group" ? `<span class="caret">${S.expanded.has(r._gid) ? "▾" : "▸"}</span>` : ""}<span class="mono c-dim">${esc(when(r.finished_at))}</span>`],
-  source: ["source_label", "Quelle", 0, r => esc(r.source_label)],
+  source: ["source_label", "Quelle", 0, r => `<span title="${esc(r.source_label)}">${esc(r.source_label)}</span>`],
   model: ["model", "Modell", 0, (r, k) => `<span class="mono">${esc(k === "group" ? baseModel(r.model) : r.model)}</span>${k === "group" ? ` <span class="gcnt">×${r._count}</span>` : ""}`],
   status: ["status", "Status", 0, r => `<span class="c-${STATUS_CLS[r.status] || "dim"}">${esc(STATUS[r.status] || r.status)}</span>`],
   total: ["total_tokens", "Tokens", 1, r => tok(r.total_tokens)],
@@ -2045,21 +2058,21 @@ const RCOLS = [C.time, C.source, C.model, C.status, C.prompt, C.output, C.ctx, C
 function renderGroupTable(sel, groups, cols, sort, details = true) {
   const el = $(sel); if (!el) return;
   const head = cols.map(([k, l, n]) => sort
-    ? `<th tabindex="0" class="sort${n ? " n" : ""}${k === sort.col ? " active" : ""}" data-k="${k}">${l}${k === sort.col ? (sort.desc ? " ▾" : " ▴") : ""}</th>`
-    : `<th class="${n ? "n" : ""}">${l}</th>`).join("") + (details ? `<th></th>` : "");
+    ? `<th tabindex="0" class="sort${n ? " n" : ""}${k === sort.col ? " active" : ""} col-${k}" data-k="${k}">${l}${k === sort.col ? (sort.desc ? " ▾" : " ▴") : ""}</th>`
+    : `<th class="${n ? "n " : ""}col-${k}">${l}</th>`).join("") + (details ? `<th></th>` : "");
   const rows = [], refs = [];
   for (const g of groups) {
     const open = S.expanded.has(g.id);
     if (g.grouped) {
       const a = Object.assign({}, g.aggregate, {_gid: g.id, _count: g.count});
       refs.push({g}); rows.push(`<tr tabindex="0" class="click grp${open ? " open" : ""}" data-r="${refs.length - 1}" aria-expanded="${open}">` +
-        cols.map(([, , n, f]) => `<td class="${n ? "n" : ""}">${f(a, "group")}</td>`).join("") +
+        cols.map(([k, , n, f]) => `<td class="${n ? "n " : ""}col-${k}">${f(a, "group")}</td>`).join("") +
         (details ? `<td class="n"><button class="iconbtn gd" title="Gruppendetails">Details</button></td>` : "") + `</tr>`);
       if (!open) continue;
     }
     for (const r of g.runs) {
       refs.push({r}); rows.push(`<tr tabindex="0" class="click${g.grouped ? " child" : ""}" data-r="${refs.length - 1}">` +
-        cols.map(([, , n, f]) => `<td class="${n ? "n" : ""}">${f(r, "run")}</td>`).join("") + (details ? `<td></td>` : "") + `</tr>`);
+        cols.map(([k, , n, f]) => `<td class="${n ? "n " : ""}col-${k}">${f(r, "run")}</td>`).join("") + (details ? `<td></td>` : "") + `</tr>`);
     }
   }
   el.morphHTML = `<table><thead><tr>${head}</tr></thead><tbody>${rows.join("")}</tbody></table>`;
@@ -2244,8 +2257,8 @@ function renderModelTable() {
   $("#bench-models").morphHTML = `<table><thead><tr><th style="width:30px"></th><th>Modell</th><th>Parameter</th><th>Quant.</th><th class="n">Größe</th><th class="n">Kontext max.</th><th>Fähigkeiten</th><th>VRAM</th></tr></thead><tbody>` +
     ms.map((m, i) => `<tr tabindex="0" class="click${S.bench.selected.has(m.model) ? " sel" : " off"}" data-i="${i}"${m.embedding_only ? ' aria-disabled="true" title="reines Embedding-Modell – nicht testbar"' : ""}><td><input type="checkbox" aria-label="${esc(m.model)} auswählen" ${S.bench.selected.has(m.model) ? "checked" : ""}${m.embedding_only ? " disabled" : ""}></td>
       <td class="mono">${esc(m.model)}</td><td class="mono">${esc(m.params || "–")}</td><td class="mono">${esc(m.quant || "–")}</td>
-      <td class="n">${bytes(m.size_bytes)}</td><td class="n">${isNum(m.context_length) ? tok(m.context_length) : "–"}</td><td>${caps(m)}</td>
-      <td class="${/passt/.test(m.hint || "") ? "c-green" : m.hint ? "c-amber" : "c-dim"}">${esc(m.hint || "–")}</td></tr>`).join("") + `</tbody></table>`;
+      <td class="n">${bytes(m.size_bytes)}</td><td class="n">${isNum(m.context_length) ? tok(m.context_length) : "–"}</td><td class="wrap">${caps(m)}</td>
+      <td class="wrap ${/passt/.test(m.hint || "") ? "c-green" : m.hint ? "c-amber" : "c-dim"}">${esc(m.hint || "–")}</td></tr>`).join("") + `</tbody></table>`;
   $$("#bench-models tbody tr").forEach(tr => tr.onclick = () => {
     if (ms[+tr.dataset.i].embedding_only) { $("#bench-error").textContent = ms[+tr.dataset.i].model + " ist ein reines Embedding-Modell und nicht testbar."; return; }
     const m = ms[+tr.dataset.i].model;
@@ -2443,9 +2456,9 @@ function renderResult() {
       power: `<span title="${esc(sensorTip(s, "power"))}">${fx(pick(s.gpu_power_med_w, s.cpu_power_med_w), 0)}</span>`,
       temp: `<span class="c-${tempCls(pick(s.gpu_temp_max_c, s.cpu_temp_max_c))}" title="${esc(sensorTip(s, "temp"))}">${fx(pick(s.gpu_temp_max_c, s.cpu_temp_max_c), 0)}</span>`,
       vram: isNum(m.vram_peak_mb) ? (m.vram_peak_mb / 1024).toFixed(1) + " G" : "–", gpu: `<span class="c-${offCls(m.offload_gpu_pct)}">${fx(m.offload_gpu_pct, 0)}</span>`, qwh: fx(s.quality_per_wh, 0)};
-    return cols.map(([k, , n]) => `<td class="${n ? "n" : ""}">${out[k]}</td>`).join("");
+    return cols.map(([k, , n]) => `<td class="${n ? "n " : ""}col-${k}">${out[k]}</td>`).join("");
   };
-  const head = cols.map(([k, l, n]) => `<th tabindex="0" class="sort${n ? " n" : ""}${k === col ? " active" : ""}" data-k="${k}">${l}${k === col ? (desc ? " ▾" : " ▴") : ""}</th>`).join("");
+  const head = cols.map(([k, l, n]) => `<th tabindex="0" class="sort${n ? " n" : ""}${k === col ? " active" : ""} col-${k}" data-k="${k}">${l}${k === col ? (desc ? " ▾" : " ▴") : ""}</th>`).join("");
   const cats = Object.keys(D.catalog ? Object.fromEntries(Object.values(D.catalog).map(t => [t.category, 1])) : {});
   const usedCats = cats.filter(c => models.some(m => isNum(((m.scores || {}).categories || (m.summary || {}).categories || {})[c])));
   const catNames = (S.bench.options || {}).categories || {};
@@ -2459,7 +2472,7 @@ function renderResult() {
   const meta = [["Gestartet", when(s.started_at)], ["Dauer", dur((S.bench.sessions.find(x => x.bench_id === s.bench_id) || {}).duration_s)], ["Status", BSTATUS[s.status] || s.status], ["Profil", `${suite.profile || "?"} · ${(suite.tasks || []).length} × ${opt.repeat || 1}`],
     ["Suite", String(suite.id || "").slice(0, 12)], ["Ollama", hw.ollama_version || "–"], ["Judge", s.judge ? `${s.judge.model}${isNum(s.judge.total) ? ` · ${s.judge.rated}/${s.judge.total} bewertet` : ""}` : "–"]];
   const custom = (S.bench.sessions.find(x => x.bench_id === s.bench_id) || {}).custom_settings;
-  $("#bench-result").innerHTML = `<div class="grid">
+  $("#bench-result").innerHTML = `<div class="grid g-result${heat ? " with-heat" : ""}">
    <div class="panel"><div class="ph"><h2>Ergebnis</h2><span class="sub">${esc(String(s.bench_id).slice(0, 8))}</span>
      <span class="right"><span class="hint">${prev}</span><button class="iconbtn" id="apply-session" title="Modelle, Aufgaben und Parameter in einen neuen Lauf übernehmen">Einstellungen übernehmen</button></span></div>
     <div class="kpis">${meta.map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v" style="font-size:13px">${esc(v)}</div></div>`).join("")}</div>

@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.19** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.20** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.19_all.deb
+sudo apt install ./llmtop_2.5.20_all.deb
 llmtop --version
 ```
 
@@ -424,6 +424,14 @@ Grün/Gelb/Rot für Temperatur und Status) in einem hellen und dunklen Modus.
 | Runs (`2`) | sortier- und filterbare Run-History (bis 500 Runs) mit Kennzahlen zu Tokens, Kontext, Tok/s, Prefill, TTFT, Dauer und Energie, gruppiert wie in der TUI; Klick auf einen Run öffnet alle Details |
 | Benchmark (`3`, `b`) | Ergebnisliste links (mit „+ Neuer Lauf“ und laufendem Benchmark; Sitzungen nach Tagen gruppiert, je Sitzung Uhrzeit, Profil, Suite-ID, Status, die besten drei Modelle mit Qualitätsbalken, Qualität und Tok/s, Aufgaben, Modellzahl, Dauer, Judge, Hinweise und angepasste Parameter), Hauptbereich mit drei Ansichten: **Neuer Lauf** (Modelltabelle mit Parametergröße, Quantisierung, Größe, maximalem Kontext, Fähigkeiten und VRAM-Hinweis; Aufgaben und Ablauf; Modellparameter eingeklappt unter **Erweiterte Einstellungen**, die Kopfzeile nennt geänderte Werte auch im geschlossenen Zustand; Laufzeitschätzung), **Laufender Benchmark** (Fortschritt, Aufgabenprotokoll, Sensoren, Abbrechen) und **Ergebnis** (sortierbare Rangliste, Vergleich zur vorherigen Sitzung gleicher Suite, verwendete Modellparameter, Kategorie-Matrix, Aufgabendetails samt gespeicherter Antwort; „Einstellungen übernehmen“ lädt Modelle, Aufgaben und Parameter in einen neuen Lauf) |
 | Ollama (`4`) | Verwaltung des Ollama-Servers: Kennzahlen (Modelle, belegter und freier Speicher, geladene Modelle), sortier- und filterbare Modelltabelle mit Fähigkeiten, Familie, Parametergröße, Quantisierung, Größe, maximalem Kontext und Ladezustand; **Herunterladen** per Name (`/api/pull`, mit Fortschritt, Rate, Restzeit und Abbrechen), **Laden** mit wählbarem `keep_alive` und **Entladen**, **Löschen** (mit Rückfrage); Klick auf ein Modell zeigt Details aus `/api/show` (Metadaten, Parameter, System-Prompt, Template, Modelfile, Lizenz), **Kopieren** unter neuem Namen und **Variante erstellen** (`/api/create` mit eigenen Parametern wie `num_ctx`, `temperature`, `num_gpu` und optionalem System-Prompt). Panel **Konfiguration**: Umgebungsvariablen des Servers (`OLLAMA_KEEP_ALIVE`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE` u. a.) samt Standardwert und Erklärung; geänderte Werte ergeben ein Snippet für Docker Compose, `docker run` oder `systemctl edit` |
+
+Die Seite nutzt die Fensterbreite bis 2400 px (Rand wächst mit). Der Monitor
+zeigt Status links und aktuellen Run, Ollama und Verlauf rechts; im Benchmark
+stehen Ergebnis und Kategorien ab 2100 px nebeneinander, die Konfiguration der
+Ollama-Verwaltung wächst mit. Unter 1400 px entfallen in Runs und Rangliste
+weniger wichtige Zahlenspalten (Prompt, Prefill, Laden; Werte bleiben in den
+Details), lange Quellen werden mit Tooltip gekürzt, Fähigkeiten und Hinweise
+brechen um. Geprüft ohne waagerechtes Scrollen bei 1280, 1440, 1920 und 2560 px.
 
 Sensoren werden jede Sekunde, Ollama alle zwei Sekunden in eigenen Threads
 gelesen. Die Seite fragt den Status jede Sekunde ab; ist der Server nicht

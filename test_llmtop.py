@@ -3035,6 +3035,16 @@ class _GridScreen:
         return '\n'.join(''.join(row).rstrip() for row in self.grid)
 
 
+def test_web_page_uses_wide_layout():
+    page = llmtop_web.PAGE
+    assert 'max-width:1440px' not in page and '--page-max:2400px' in page
+    assert 'max-width:var(--page-max)' in page
+    monitor = page[page.index('id="tab-monitor"'):page.index('id="tab-runs"')]
+    # Verlauf steht in der rechten Spalte neben dem Status-Panel
+    assert monitor.index('id="charts"') < monitor.rindex('</div>\n </div>\n</section>')
+    assert 'g-result' in page and 'col-source_label' in page and '.heat th{white-space:normal' in page
+
+
 def test_web_cli_options_require_web():
     for argv in (['--web-port', '1'], ['--web-bind', '0.0.0.0'], ['--web-allow-host', 'llm.lan']):
         try:
