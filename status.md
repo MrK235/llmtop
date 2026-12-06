@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.24** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.25** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -27,7 +27,7 @@ Modelle aus. Alle Modelle erhalten dieselben Anfragen und Optionen; die
 `suite_id` hält fest, welche Ergebnisse vergleichbar sind. Erfasst werden
 Kaltstart, TTFT, Prefill- und Decode-Rate, Energie je Quelle, VRAM-Anteil und
 -Spitze, Auslastung und Temperatur. Deterministische Prüfer bewerten jede
-Aufgabe mit 0 bis 1; ein optionales Judge-Modell bewertet offene Aufgaben
+Aufgabe mit 0 bis 1; ein optionaler Judge (Ollama-Modell oder lokal installiertes Codex CLI) bewertet offene Aufgaben
 getrennt von der Qualität. Die Ansicht (Auswahl, Lauf, Ergebnis mit Overlay und
 Vergleich) läuft in `llmtop_bench.py` ab 40×18 und ist auch aus der Haupt-TUI
 per Taste `b` erreichbar (`q` kehrt zurück, der Collector läuft weiter); ohne
@@ -146,6 +146,14 @@ Detail-Overlay stehen auch dort zur Verfügung.
   Reserve ändert nicht die Suite-ID, Läufe mit Denkmodellen sind daher nur mit
   Läufen ab 2.5.12 vergleichbar. Der Judge
   ist selbst ein Modell, fließt nicht in die Qualität ein und kann irren.
+  Der CLI-Judge (`--bench-judge codex`) ist extern: Aufgabe und gekürzte Antwort gehen
+  an den Dienst hinter dem CLI, die Temperatur ist nicht festlegbar (Werte schwanken
+  stärker als bei Ollama mit Temperatur 0), und der Agent-Rahmen von Codex kostet rund
+  11 000 Eingabe-Tokens je Bewertung. Die Codex-Konfiguration (`config.toml`, eigene
+  Provider) wird bewusst ignoriert; nur die Anmeldung zählt. Der Anmeldestatus kommt aus
+  `codex login status`, ältere CLIs ohne diesen Befehl gelten als „Anmeldung unbekannt“.
+  Weitere Agent-CLIs (Pi, Claude Code) sind nicht angebunden; das Claude-Code-Login der
+  Desktop-App ist für eine eigenständige Binary nicht nutzbar.
   Die Code-Sandbox (`-I -S`, Ressourcenlimits) isoliert weder Netzwerk noch
   Dateisystem; gezielt manipulierender Modellcode kann sein Testergebnis im selben
   Prozess weiterhin beeinflussen (höchstens bis zur vollen Punktzahl der Aufgabe); `--bench-no-exec` schaltet die Ausführung ab. Die Energiemessung

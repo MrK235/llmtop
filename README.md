@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.24** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.25** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.24_all.deb
+sudo apt install ./llmtop_2.5.25_all.deb
 llmtop --version
 ```
 
@@ -87,7 +87,8 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--bench-categories X,Y` | Kategorien einschränken; Standard alle |
 | `--bench-profile quick\|full\|hard` | Aufgabenumfang; Standard `quick`; `hard` = schwere Aufgaben mit Teilpunkten |
 | `--bench-repeat N` | Wiederholungen je Aufgabe (1–10); Standard 1 |
-| `--bench-judge MODELL` | optionales Judge-Modell für offene Aufgaben; nur mit `--bench` oder `--bench-rejudge` |
+| `--bench-judge QUELLE` | optionaler Judge für offene Aufgaben: Ollama-Modell oder lokal installiertes Agent-CLI (`codex`, `codex:MODELL`, extern; siehe [Judge](#judge-optional)); nur mit `--bench` oder `--bench-rejudge` |
+| `--bench-judges` | verfügbare Judge-Quellen mit Status anzeigen (Ollama-Modelle, Agent-CLIs) |
 | `--bench-no-exec` | Code-Aufgaben nicht ausführen, nur Syntax prüfen |
 | `--bench-cooldown S` | Pause in Sekunden zwischen Modellen (0–3600) |
 | `--bench-think an\|aus\|auto` | Denkmodus der Modelle: `aus` unterdrückt den Denkblock, `an` erzwingt ihn, `auto` (Standard) lässt den Modellstandard |
@@ -285,6 +286,8 @@ python3 llmtop.py --bench                                   # TUI: Auswahl, Lauf
 python3 llmtop.py --bench --bench-models qwen3.5:4b,llama3.2:3b --once   # Textmodus
 python3 llmtop.py --bench --bench-models all --bench-profile full --bench-repeat 3
 python3 llmtop.py --bench --bench-models a:1b --bench-judge b:7b
+python3 llmtop.py --bench --bench-models a:1b --bench-judge codex   # CLI als Judge (extern)
+python3 llmtop.py --bench-judges                                    # Judge-Quellen anzeigen
 python3 llmtop.py --bench-list
 python3 llmtop.py --bench-show last
 ```
@@ -388,16 +391,48 @@ Quantisierung und Größe. Fehlende Sensoren oder Rechte bleiben `n/a`.
 
 ### Judge (optional)
 
-`--bench-judge MODELL` lässt ein lokales Modell die offenen Aufgaben (Zusammenfassen,
+`--bench-judge QUELLE` lässt einen Judge die offenen Aufgaben (Zusammenfassen,
 Schreiben) nach festem Raster bewerten: Korrektheit, Vollständigkeit, Format,
 Sprache, je 1–5, mit strukturierter JSON-Antwort bei Temperatur 0. Der Judge
 läuft erst nach allen Modellen. Seine Werte erscheinen getrennt in der Spalte
 `Judge` (0–100) und fließen nie in `Qual.` ein. Bewertet der Judge sich selbst,
-steht eine Warnung in der Sitzung. `--bench-rejudge ID --bench-judge MODELL`
+steht eine Warnung in der Sitzung. `--bench-rejudge ID --bench-judge QUELLE`
 bewertet gespeicherte Antworten nachträglich neu; Hinweise früherer Judge-Läufe
 werden dabei ersetzt.
 
-Der Judge-Aufruf schaltet das Denken aus (`think: false`) und erlaubt bis zu 1024
+**Judge-Quellen.** `QUELLE` ist ein installiertes Ollama-Modell (lokal, wie bisher) oder
+ein auf dem Rechner vorhandenes Agent-CLI mit eigener Anmeldung. Unterstützt ist
+`codex` (Codex CLI, `codex:MODELL` wählt ein Modell; ohne Angabe gilt der Standard des
+CLI). Ein installiertes Ollama-Modell gleichen Namens hat Vorrang; `ollama:NAME` erzwingt
+das Ollama-Modell. `--bench-judges` zeigt alle Quellen mit Status (`bereit`,
+`nicht gefunden`, `nicht angemeldet`, `defekt`), Version und Fundort; die TUI zeigt sie
+in der Zeile „Judge-Quellen“ der Auswahl (Taste `j` wechselt durch Ollama-Modelle und
+bereite CLIs), die Weboberfläche im Formular „Neuer Lauf“ (gruppierte Auswahl, Feld für
+das CLI-Modell, Liste der Quellen mit Status).
+
+- *Auffinden:* nichts ist an ein System gebunden. Reihenfolge: `LLMTOP_CODEX_BIN`
+  (Pfad oder Name; gesetzt zählt nur dieser Eintrag, auch in `.env`), `codex` im `PATH`,
+  dann übliche Orte (`~/.local/bin`, `~/.npm-global/bin`, `~/.bun/bin`, `~/.volta/bin`,
+  `~/.cargo/bin`, `~/.nvm/versions/node/*/bin`, `/usr/local/bin`, `/usr/lib/*/resources`,
+  `/opt/*/resources`, `~/.codex/plugins/.plugin-appserver`). Geprüft werden `--version`,
+  `exec --help` (welche Optionen das CLI kennt; nicht Unterstütztes entfällt) und
+  `login status`. Das Ergebnis gilt 60 Sekunden; `r` in der TUI und das Neuladen der
+  Weboberfläche prüfen neu.
+- *Aufruf:* `codex exec` je Antwort, Prompt über stdin, in einem leeren temporären
+  Ordner, mit `-s read-only`, `--ephemeral`, `--ignore-user-config`, `--ignore-rules`
+  und strengem `--output-schema` (nur wenn das CLI sie kennt). Die Codex-Konfiguration
+  (`config.toml`) wird bewusst nicht gelesen, die Anmeldung schon. Der Prompt untersagt
+  Werkzeuge; `LLMTOP_*`-Variablen (etwa das Collector-Token) bleiben dem Prozess
+  verborgen. Zeitlimit 180 s je Bewertung; Abbruch beendet die ganze Prozessgruppe.
+- *Extern:* Aufgabe und Antwort (je höchstens 2 000 Zeichen) gehen an den Dienst hinter
+  dem CLI (Codex: OpenAI). Das ist nur mit ausdrücklicher Wahl der Fall; Textmodus,
+  TUI und Weboberfläche weisen darauf hin, die Sitzung vermerkt `external`, die
+  CLI-Version und den Tokenverbrauch (`judge.usage`, etwa 11 000 Eingabe-Tokens je
+  Bewertung durch den Agent-Rahmen von Codex; die Abrechnung zählt gegen den Tarif
+  des CLI). Die Temperatur lässt sich bei CLIs nicht festlegen, Judge-Werte
+  schwanken daher stärker als bei einem lokalen Modell mit Temperatur 0.
+
+Der Aufruf eines Ollama-Judges schaltet das Denken aus (`think: false`) und erlaubt bis zu 1024
 Ausgabe-Tokens, damit auch Denkmodelle eine gültige Bewertung liefern. Fällt eine
 Bewertung aus, steht der Grund je Aufgabe in der Sitzung (`judge_error`, etwa
 „leere Antwort (Ausgabelimit erreicht, Denkmodell?)“ oder „keine gültige Bewertung
@@ -450,7 +485,7 @@ Grün/Gelb/Rot für Temperatur und Status) in einem hellen und dunklen Modus.
 |---|---|
 | Monitor (`1`) | nur aktuelle Daten, keine vergangenen Runs: Panel **Status** mit den aktuellen Werten als Balken (CPU, CPU-Power, Temperatur, RAM, jede GPU mit Last, VRAM, Temperatur und Power); Panel **Aktueller Run** mit Kennzahlen (Laufzeit, TTFT, Prompt, Ausgabe, Tok/s, Kontext, Energie) und Liniendiagrammen über die Laufzeit des Runs (Ausgabe-Tokens, Tok/s, GPU-Last, Leistung GPU+CPU), bei mehreren aktiven Runs umschaltbar; geladene Ollama-Modelle mit VRAM-/RAM-Aufteilung und Entladezeit; Panel **Verlauf** über die volle Breite mit Liniendiagrammen der letzten zwei Minuten (CPU-Last, RAM, GPU-Last, VRAM, CPU-/GPU-Power, CPU-/GPU-Temperatur; nur vorhandene Quellen, feste Skalen) |
 | Runs (`2`) | sortier- und filterbare Run-History (bis 500 Runs) mit Kennzahlen zu Tokens, Kontext, Tok/s, Prefill, TTFT, Dauer und Energie, gruppiert wie in der TUI; Klick auf einen Run öffnet alle Details |
-| Benchmark (`3`, `b`) | Ergebnisliste links (mit „+ Neuer Lauf“ und laufendem Benchmark; Sitzungen nach Tagen gruppiert, je Sitzung Uhrzeit, Profil, Suite-ID, Status, die besten drei Modelle mit Qualitätsbalken, Qualität und Tok/s, Aufgaben, Modellzahl, Dauer, Judge, Hinweise und angepasste Parameter), Hauptbereich mit drei Ansichten: **Neuer Lauf** (nach Spaltenkopf sortierbare Modelltabelle, Standard: Name aufsteigend mit Parametergröße, Quantisierung, Größe, maximalem Kontext, Fähigkeiten und VRAM-Hinweis; Aufgaben und Ablauf; Modellparameter eingeklappt unter **Erweiterte Einstellungen**, die Kopfzeile nennt geänderte Werte auch im geschlossenen Zustand; Laufzeitschätzung), **Laufender Benchmark** (Fortschritt mit Kategorie, Wiederholung, Ø Score und Ø t/s des aktuellen Modells, Warteschlange aller gewählten Modelle mit Status, Aufgabenprotokoll, Sensoren, Abbrechen) und **Ergebnis** (sortierbare Rangliste, Vergleich zur vorherigen Sitzung gleicher Suite, verwendete Modellparameter, Kategorie-Matrix, Aufgabendetails samt gespeicherter Antwort; „Einstellungen übernehmen“ lädt Modelle, Aufgaben und Parameter in einen neuen Lauf) |
+| Benchmark (`3`, `b`) | Ergebnisliste links (mit „+ Neuer Lauf“ und laufendem Benchmark; Sitzungen nach Tagen gruppiert, je Sitzung Uhrzeit, Profil, Suite-ID, Status, die besten drei Modelle mit Qualitätsbalken, Qualität und Tok/s, Aufgaben, Modellzahl, Dauer, Judge, Hinweise und angepasste Parameter), Hauptbereich mit drei Ansichten: **Neuer Lauf** (nach Spaltenkopf sortierbare Modelltabelle, Standard: Name aufsteigend mit Parametergröße, Quantisierung, Größe, maximalem Kontext, Fähigkeiten und VRAM-Hinweis; Aufgaben und Ablauf mit gruppierter Judge-Auswahl (Ollama lokal, Agent-CLI extern), Feld für das CLI-Modell, Hinweis zur Datenweitergabe und Liste der Judge-Quellen mit Status; Modellparameter eingeklappt unter **Erweiterte Einstellungen**, die Kopfzeile nennt geänderte Werte auch im geschlossenen Zustand; Laufzeitschätzung), **Laufender Benchmark** (Fortschritt mit Kategorie, Wiederholung, Ø Score und Ø t/s des aktuellen Modells, Warteschlange aller gewählten Modelle mit Status, Aufgabenprotokoll, Sensoren, Abbrechen) und **Ergebnis** (Judge-Quelle mit „extern“, CLI-Version, Bewertungen und Tokenverbrauch, sortierbare Rangliste, Vergleich zur vorherigen Sitzung gleicher Suite, verwendete Modellparameter, Kategorie-Matrix, Aufgabendetails samt gespeicherter Antwort; „Einstellungen übernehmen“ lädt Modelle, Aufgaben und Parameter in einen neuen Lauf) |
 | Ollama (`4`) | Verwaltung des Ollama-Servers: Kennzahlen (Modelle, belegter und freier Speicher, geladene Modelle), sortier- und filterbare Modelltabelle mit Fähigkeiten, Familie, Parametergröße, Quantisierung, Größe, maximalem Kontext und Ladezustand; **Herunterladen** per Name (`/api/pull`, mit Fortschritt, Rate, Restzeit und Abbrechen) sowie **Alle aktualisieren** (lädt jedes installierte Modell nacheinander neu; Ollama überträgt nur Geändertes, der Download-Eintrag zeigt „aktualisiert“ oder „bereits aktuell“, lokal erstellte Varianten ohne Registry-Eintrag melden einen Fehler), **Laden** mit wählbarem `keep_alive` und **Entladen**, **Löschen** (mit Rückfrage); Klick auf ein Modell zeigt Details aus `/api/show` (Metadaten, Parameter, System-Prompt, Template, Modelfile, Lizenz), **Kopieren** unter neuem Namen und **Variante erstellen** (`/api/create` mit eigenen Parametern wie `num_ctx`, `temperature`, `num_gpu` und optionalem System-Prompt). Panel **Konfiguration**: Umgebungsvariablen des Servers (`OLLAMA_KEEP_ALIVE`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE` u. a.) samt Standardwert und Erklärung; geänderte Werte ergeben ein Snippet für Docker Compose, `docker run` oder `systemctl edit` |
 
 Die Seite nutzt die Fensterbreite bis 2400 px (Rand wächst mit). Der Monitor
@@ -685,6 +720,7 @@ kommen aus `.env` oder der Umgebung:
 | `LLMTOP_RUN_FILE` | Live-Run-Datei überschreiben |
 | `LLMTOP_RUN_HISTORY_FILE` | Run-History-Datei überschreiben |
 | `LLMTOP_BENCH_FILE` | Benchmark-Datei überschreiben |
+| `LLMTOP_CODEX_BIN` | Pfad oder Name des Codex-CLI für den Judge (`--bench-judge codex`); gesetzt zählt nur dieser Eintrag, sonst PATH und übliche Orte |
 | `LLMTOP_OPEN_WEBUI_DB` | optionaler lesender Open-WebUI-Datenbank-Fallback |
 | `XDG_STATE_HOME` | Basisverzeichnis für llmtop-Zustandsdaten |
 | `OPEN_WEBUI_URL` | Open-WebUI-Adresse; wird beim Onboarding automatisch ermittelt |
@@ -735,7 +771,8 @@ sie sperren gleichzeitige Schreibzugriffe mehrerer llmtop-Prozesse (`fcntl.flock
   `suite_id`. Der Faktenanteil ist klein und ersetzt keine öffentlichen
   Benchmarks; Thinking-Modelle können ihr Ausgabelimit beim Nachdenken
   aufbrauchen und erhalten dann 0 Punkte. Ein Judge ist selbst ein Modell und
-  kann irren. Die Code-Sandbox begrenzt Ressourcen, isoliert aber weder Netzwerk
+  kann irren; ein CLI-Judge (`codex`) ist extern, nicht auf Temperatur 0 festlegbar
+  und verbraucht Kontingent des CLI-Tarifs. Die Code-Sandbox begrenzt Ressourcen, isoliert aber weder Netzwerk
   noch Dateisystem.
 - Der Datenbank-Fallback für Open WebUI ergänzt nur eindeutig zuordenbare Werte.
 

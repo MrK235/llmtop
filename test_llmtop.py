@@ -1210,12 +1210,15 @@ class _MockOllama:
 
 @contextlib.contextmanager
 def _bench_environment():
-    names = ('LLMTOP_HISTORY_FILE', 'LLMTOP_RUN_FILE', 'LLMTOP_RUN_HISTORY_FILE', 'LLMTOP_BENCH_FILE')
+    names = ('LLMTOP_HISTORY_FILE', 'LLMTOP_RUN_FILE', 'LLMTOP_RUN_HISTORY_FILE', 'LLMTOP_BENCH_FILE',
+             'LLMTOP_CODEX_BIN')
     saved = {name: os.environ.get(name) for name in names}
     with tempfile.TemporaryDirectory() as tmp:
         os.environ['LLMTOP_HISTORY_FILE'] = os.path.join(tmp, 'history.jsonl')
         for name in names[1:]:
             os.environ.pop(name, None)
+        # Tests dürfen nie ein echtes Codex des Rechners ansprechen: ausdrücklich nicht vorhanden.
+        os.environ['LLMTOP_CODEX_BIN'] = os.path.join(tmp, 'kein-codex')
         try:
             yield Path(tmp)
         finally:
@@ -2030,6 +2033,412 @@ def test_bench_select_key_cycles_judge():
     screen = BenchScreen(24, 100)
     llmtop_bench.draw_select(screen, state, BENCH_COLORS)
     assert 'Judge a:1b' in screen.text() and screen.oob == []
+
+
+
+_FAKE_CODEX = r"""#!@@PY@@
+import json, os, sys, time
+BEHAVIOR, LOG, FLAGS = @@BEHAVIOR@@, @@LOG@@, @@FLAGS@@
+args = sys.argv[1:]
+if BEHAVIOR == 'broken':
+    sys.exit(3)
+if args == ['--version']:
+    print('codex-cli 9.9.9-test')
+    sys.exit(0)
+if args[:2] == ['exec', '--help']:
+    print('Run Codex non-interactively\n\nOptions:')
+    for flag in FLAGS:
+        print('      ' + flag + ' <X>')
+    sys.exit(0)
+if args[:2] == ['login', 'status']:
+    if BEHAVIOR == 'loggedout':
+        print('Not logged in', file=sys.stderr)
+        sys.exit(1)
+    print('Logged in using ChatGPT')
+    sys.exit(0)
+if args[:1] == ['exec']:
+    prompt = sys.stdin.read()
+    schema = None
+    if '--output-schema' in args:
+        with open(args[args.index('--output-schema') + 1]) as fh:
+            schema = json.load(fh)
+    with open(LOG, 'a') as fh:
+        fh.write(json.dumps({'argv': args, 'prompt': prompt, 'cwd': os.getcwd(), 'pid': os.getpid(),
+                             'schema': schema,
+                             'llmtop_env': sorted(k for k in os.environ if k.startswith('LLMTOP_'))}) + '\n')
+    if BEHAVIOR == 'slow':
+        time.sleep(60)
+    if BEHAVIOR == 'fail':
+        message = json.dumps({'type': 'error', 'status': 400, 'error': {
+            'type': 'invalid_request_error', 'message': "Das Modell 'xyz' wird nicht unterstützt.",
+            'code': 'model_not_found'}})
+        print(json.dumps({'type': 'error', 'message': 'Reconnecting... 1/5'}))
+        print(json.dumps({'type': 'turn.failed', 'error': {'message': message}}))
+        sys.exit(1)
+    points = {'judge1': 1}.get(BEHAVIOR, 5)
+    text = json.dumps({'korrektheit': points, 'vollstaendigkeit': points, 'format': points,
+                       'sprache': points, 'begruendung': 'schlecht' if points == 1 else 'sehr gut'})
+    if BEHAVIOR == 'bad':
+        text = 'kein JSON'
+    if BEHAVIOR != 'nofile':
+        with open(args[args.index('-o') + 1], 'w') as fh:
+            fh.write(text)
+    print(json.dumps({'type': 'thread.started', 'thread_id': 'x'}))
+    print(json.dumps({'type': 'item.completed', 'item': {'id': 'i', 'type': 'agent_message', 'text': text}}))
+    print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1000, 'output_tokens': 20}}))
+    sys.exit(0)
+sys.exit(2)
+"""
+_CODEX_FLAGS = ('--skip-git-repo-check', '--ephemeral', '--ignore-user-config', '--ignore-rules',
+                '--json', '--output-schema')
+
+
+@contextlib.contextmanager
+def _fake_codex(behavior='judge5', flags=_CODEX_FLAGS, as_override=True):
+    """Legt ein Codex-Ersatzprogramm an und zeigt `LLMTOP_CODEX_BIN` darauf (sonst nur Pfad)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'codex')
+        log = os.path.join(tmp, 'calls.jsonl')
+        script = (_FAKE_CODEX.replace('@@PY@@', sys.executable).replace('@@BEHAVIOR@@', repr(behavior))
+                  .replace('@@LOG@@', repr(log)).replace('@@FLAGS@@', repr(tuple(flags))))
+        with open(path, 'w') as fh:
+            fh.write(script)
+        os.chmod(path, 0o755)
+        if as_override:
+            os.environ['LLMTOP_CODEX_BIN'] = path
+
+        def calls():
+            if not os.path.exists(log):
+                return []
+            with open(log) as fh:
+                return [json.loads(line) for line in fh if line.strip()]
+        yield {'path': path, 'dir': tmp, 'calls': calls}
+
+
+def test_bench_judge_spec_parsing_and_resolution():
+    split = llmtop_bench.split_judge_spec
+    assert split('codex') == ('codex', '') and split(' Codex:gpt-x ') == ('codex', 'gpt-x')
+    assert split('qwen3:4b') == (None, 'qwen3:4b') and split('codex-helfer:1b') == (None, 'codex-helfer:1b')
+    assert split('ollama:codex:7b') == (None, 'codex:7b') and split(None) == (None, '')
+    assert llmtop_bench.judge_label('codex') == 'Codex CLI' and llmtop_bench.judge_label('codex:m1') == 'Codex CLI · m1'
+    assert llmtop_bench.judge_label('ollama:codex:7b') == 'codex:7b' and llmtop_bench.judge_label('a:1b') == 'a:1b'
+    assert llmtop_bench.judge_event_info('a:1b') == {}
+    assert llmtop_bench.judge_event_info('codex:m')['external'] is True
+    resolve = llmtop_bench.resolve_judge
+    ready = {'id': 'codex', 'label': 'Codex CLI', 'available': True, 'detail': ''}
+    off = {'id': 'codex', 'label': 'Codex CLI', 'available': False, 'detail': 'nicht angemeldet (codex login)'}
+    assert resolve('a:1b', ['a:1b']) == 'a:1b'
+    assert resolve('codex', ['a:1b'], sources=[ready]) == 'codex'
+    assert resolve('Codex:gpt-5.1', [], sources=[ready]) == 'codex:gpt-5.1'
+    # ein installiertes Ollama-Modell gleichen Namens hat Vorrang und wird eindeutig geschrieben
+    assert resolve('codex:7b', ['codex:7b'], sources=[ready]) == 'ollama:codex:7b'
+    assert resolve('ollama:codex:7b', ['codex:7b']) == 'ollama:codex:7b'
+    for spec, names, sources, text in (('fehlt:1b', ['a:1b'], None, 'nicht installiert'),
+                                       ('ollama:codex:7b', [], None, 'nicht installiert'),
+                                       ('codex', [], [off], 'nicht angemeldet'),
+                                       ('codex', [], [], 'nicht verfügbar'),
+                                       ('codex:--bad', [], [ready], 'Ungültiger Modellname'),
+                                       ('codex:a b', [], [ready], 'Ungültiger Modellname'),
+                                       ('', [], [ready], 'leer')):
+        try:
+            resolve(spec, names, sources=sources)
+        except ValueError as exc:
+            assert text in str(exc), (spec, str(exc))
+        else:
+            raise AssertionError(spec)
+
+
+def test_bench_cli_judge_discovery_is_system_independent():
+    probe = llmtop_bench.probe_cli_judge
+    with _bench_environment(), _fake_codex() as fake:
+        info = probe('codex')
+        assert info['status'] == 'ready' and info['available'] and info['path'] == fake['path']
+        assert info['version'] == 'codex-cli 9.9.9-test' and info['login'] == 'Logged in using ChatGPT'
+        assert info['flags'] == list(_CODEX_FLAGS) and info['external'] is True
+        # ältere CLI-Version: nur erkannte Optionen werden später verwendet
+    with _bench_environment(), _fake_codex(flags=('--skip-git-repo-check',)):
+        assert probe('codex')['flags'] == ['--skip-git-repo-check']
+    with _bench_environment(), _fake_codex('loggedout'):
+        info = probe('codex')
+        assert info['status'] == 'not_logged_in' and not info['available'] and 'codex login' in info['detail']
+    with _bench_environment(), _fake_codex('broken'):
+        info = probe('codex')
+        assert info['status'] == 'broken' and not info['available'] and '--version' in info['detail']
+    with _bench_environment():  # Umgebungsvariable zeigt ins Leere: kein Rückfall auf PATH
+        info = probe('codex')
+        assert info['status'] == 'missing' and 'LLMTOP_CODEX_BIN' in info['detail'] and info['path'] is None
+    # ohne Umgebungsvariable: PATH, dann übliche Orte unter dem Home-Verzeichnis
+    with _bench_environment(), _fake_codex(as_override=False) as fake:
+        os.environ['LLMTOP_CODEX_BIN'] = ''
+        os.environ['PATH'] = fake['dir']
+        assert llmtop_bench.find_cli_binary('codex') == fake['path']
+        home = Path(fake['dir']) / 'home'
+        (home / '.local' / 'bin').mkdir(parents=True)
+        os.replace(fake['path'], home / '.local' / 'bin' / 'codex')
+        os.environ['PATH'] = os.path.join(fake['dir'], 'leer')
+        os.environ['HOME'] = str(home)
+        assert llmtop_bench.find_cli_binary('codex') == str(home / '.local' / 'bin' / 'codex')
+        assert probe('codex')['available']
+    # Zwischenspeicher: gleicher Zustand liefert dasselbe Ergebnis, `refresh` prüft neu
+    with _bench_environment(), _fake_codex() as fake:
+        first = llmtop_bench.cli_judge_info('codex')
+        os.remove(fake['path'])
+        assert llmtop_bench.cli_judge_info('codex')['available'] == first['available'] is True
+        assert llmtop_bench.cli_judge_info('codex', refresh=True)['status'] == 'missing'
+        assert [s['id'] for s in llmtop_bench.judge_sources()] == ['codex']
+
+
+def test_bench_codex_judge_session_runs_through_cli_and_stays_external():
+    behaviors = {'gut:1b': 'good'}
+    with _bench_environment(), _fake_codex('judge5') as fake, _MockOllama(behaviors) as mock:
+        os.environ['LLMTOP_COLLECTOR_TOKEN'] = 'geheim'
+        tasks = llmtop_bench.select_tasks('full', ['zusammenfassen', 'schreiben', 'rechnen'])
+        events = []
+        session = llmtop_bench.BenchRunner(
+            mock.url, ['gut:1b'], tasks, use_nvidia=False, baseline_s=0, sampler_interval=0.2,
+            judge_model='codex', on_event=events.append).run()
+        model = session['models'][0]
+        judge = session['judge']
+        assert judge['model'] == 'codex' and judge['source'] == 'codex' and judge['external'] is True
+        assert judge['label'] == 'Codex CLI' and judge['version'] == 'codex-cli 9.9.9-test'
+        assert (judge['rated'], judge['failed'], judge['total']) == (2, 0, 2)
+        assert judge['usage'] == {'calls': 2, 'input': 2000, 'output': 40}
+        assert model['scores']['judge'] == 100.0 and model['scores']['quality'] == 100.0
+        start = next(e for e in events if e['type'] == 'judge_start')
+        assert start['label'] == 'Codex CLI' and start['external'] is True and start['source'] == 'codex'
+        # Ollama bekommt keine Judge-Anfrage und kein Entladen eines Modells namens codex
+        assert mock.judge_calls == [] and all(b.get('model') != 'codex' for _p, b in mock.requests)
+        calls = fake['calls']()
+        assert len(calls) == 2
+        argv = calls[0]['argv']
+        assert argv[:1] == ['exec'] and argv[-1] == '-' and '-m' not in argv
+        assert argv[argv.index('-s') + 1] == 'read-only'
+        for flag in ('--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check', '--json'):
+            assert flag in argv, flag
+        assert calls[0]['schema']['additionalProperties'] is False
+        assert calls[0]['schema']['required'][:4] == list(llmtop_bench.JUDGE_CRITERIA)
+        # Prompt: Raster, Aufgabe und gespeicherte Antwort; läuft in einem eigenen, danach entfernten Ordner
+        assert llmtop_bench.JUDGE_SYSTEM in calls[0]['prompt'] and 'ANTWORT DES MODELLS:' in calls[0]['prompt']
+        assert 'keine Werkzeuge' in calls[0]['prompt']
+        assert not os.path.exists(calls[0]['cwd']) and calls[0]['llmtop_env'] == []  # Token bleibt verborgen
+        report = '\n'.join(llmtop_bench.format_results(session))
+        assert 'Judge: Codex CLI (extern, codex-cli 9.9.9-test, 2.000 Tokens ein, 40 aus)' in report
+        assert llmtop_bench.load_sessions()[0]['judge']['external'] is True
+    # Modell durchreichen: codex:MODELL -> -m MODELL
+    with _bench_environment(), _fake_codex('judge1') as fake:
+        session = {'models': [{'model': 'x:1b', 'summary': {}, 'scores': {},
+                               'tasks': [{'task_id': 'zusammenfassen.1', 'answer': 'text'}]}], 'warnings': []}
+        assert llmtop_bench.judge_session('http://127.0.0.1:9', session, 'codex:gpt-test') == 1
+        argv = fake['calls']()[0]['argv']
+        assert argv[argv.index('-m') + 1] == 'gpt-test'
+        assert session['judge']['label'] == 'Codex CLI · gpt-test'
+        assert session['models'][0]['scores']['judge'] == 0.0
+    # Ohne unterstützte Optionen (älteres CLI) entfallen sie, der Ablauf bleibt gleich
+    with _bench_environment(), _fake_codex('judge5', flags=('--skip-git-repo-check',)) as fake:
+        session = {'models': [{'model': 'x:1b', 'summary': {}, 'scores': {},
+                               'tasks': [{'task_id': 'zusammenfassen.1', 'answer': 'text'}]}], 'warnings': []}
+        assert llmtop_bench.judge_session('http://127.0.0.1:9', session, 'codex') == 1
+        argv = fake['calls']()[0]['argv']
+        assert '--output-schema' not in argv and '--ephemeral' not in argv and '--skip-git-repo-check' in argv
+
+
+def test_bench_codex_judge_failures_are_readable():
+    def judged(behavior, count=1):
+        session = {'models': [{'model': f'm{i}:1b', 'summary': {}, 'scores': {},
+                               'tasks': [{'task_id': 'zusammenfassen.1', 'answer': 'text'}]} for i in range(count)],
+                   'warnings': []}
+        with _bench_environment(), _fake_codex(behavior) as fake:
+            rated = llmtop_bench.judge_session('http://127.0.0.1:9', session, 'codex')
+            return rated, session, fake['calls']()
+    rated, session, _calls = judged('fail')
+    error = session['models'][0]['tasks'][0]['judge_error']
+    assert rated == 0 and error == "Codex CLI: Das Modell 'xyz' wird nicht unterstützt."
+    assert any('Judge Codex CLI: 0 von 1' in w for w in session['warnings'])
+    rated, session, _calls = judged('bad')
+    assert session['models'][0]['tasks'][0]['judge_error'] == 'keine gültige Bewertung im Raster'
+    # Antwort nur im Ereignisstrom (Datei fehlt): wird trotzdem gelesen
+    rated, session, _calls = judged('nofile')
+    assert rated == 1 and session['models'][0]['tasks'][0]['judge']['score'] == 1.0
+    # Nach drei Fehlern in Folge versucht der Judge nichts mehr
+    rated, session, calls = judged('fail', count=5)
+    errors = [m['tasks'][0]['judge_error'] for m in session['models']]
+    assert rated == 0 and len(calls) == 3 and all('nicht versucht' in e for e in errors[3:])
+    # nicht angemeldet / nicht vorhanden: Grund je Aufgabe, ohne Prozess je Antwort
+    rated, session, calls = judged('loggedout')
+    assert 'nicht angemeldet' in session['models'][0]['tasks'][0]['judge_error'] and calls == []
+    session = {'models': [{'model': 'x:1b', 'summary': {}, 'scores': {},
+                           'tasks': [{'task_id': 'zusammenfassen.1', 'answer': 'text'}]}], 'warnings': []}
+    with _bench_environment():
+        assert llmtop_bench.judge_session('http://127.0.0.1:9', session, 'codex') == 0
+    assert 'nicht gefunden' in session['models'][0]['tasks'][0]['judge_error']
+
+
+def test_bench_codex_judge_timeout_and_cancel_kill_the_process():
+    task = _bench_task('zusammenfassen.1')
+
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+    with _bench_environment(), _fake_codex('slow') as fake:
+        info = llmtop_bench.cli_judge_info('codex')
+        started = time.monotonic()
+        try:
+            llmtop_bench.cli_judge_answer('codex', '', task, 'Antwort', info=info, timeout=0.8)
+        except ValueError as exc:
+            assert 'Zeitüberschreitung' in str(exc)
+        else:
+            raise AssertionError('Zeitüberschreitung erwartet')
+        assert time.monotonic() - started < 10
+        pid = fake['calls']()[0]['pid']
+        time.sleep(0.2)
+        assert not alive(pid)
+        cancel = threading.Event()
+        threading.Timer(0.8, cancel.set).start()
+        started = time.monotonic()
+        try:
+            llmtop_bench.cli_judge_answer('codex', '', task, 'Antwort', cancel=cancel, info=info, timeout=30)
+        except ValueError as exc:
+            assert str(exc) == 'abgebrochen'
+        else:
+            raise AssertionError('Abbruch erwartet')
+        assert time.monotonic() - started < 10
+        time.sleep(0.2)
+        assert not alive(fake['calls']()[1]['pid'])
+
+
+def test_bench_cli_codex_judge_notice_listing_and_rejudge():
+    original = llmtop_bench.BASELINE_SECONDS
+    llmtop_bench.BASELINE_SECONDS = 0
+    try:
+        with _bench_environment(), _fake_codex('judge5'), _MockOllama({'gut:1b': 'good'}) as mock:
+            code, out, err = _bench_cli(['--bench', '--host', mock.url, '--no-nvidia', '--bench-models', 'gut:1b',
+                                         '--bench-categories', 'zusammenfassen', '--bench-judge', 'codex'])
+            assert code == 0 and 'sendet Aufgabe und Antwort' in err and 'OpenAI' in err
+            assert '== Judge Codex CLI (extern)' in err and 'Judge: Codex CLI (extern, codex-cli 9.9.9-test' in out
+            assert llmtop_bench.load_sessions()[0]['models'][0]['scores']['judge'] == 100.0
+            code, out, err = _bench_cli(['--bench-rejudge', 'last', '--bench-judge', 'codex:modell-x',
+                                         '--host', mock.url])
+            assert code == 0 and 'Codex CLI · modell-x' in out and 'sendet Aufgabe' in err
+            code, out, _err = _bench_cli(['--bench-judges', '--host', mock.url])
+            assert code == 0 and 'gut:1b' in out and 'codex  Codex CLI · bereit · codex-cli 9.9.9-test' in out
+            assert 'Aufgabe und Antwort verlassen den Rechner' in out and 'codex:MODELL' in out
+        with _bench_environment(), _fake_codex('loggedout'), _MockOllama({'gut:1b': 'good'}) as mock:
+            code, _out, err = _bench_cli(['--bench', '--host', mock.url, '--bench-models', 'gut:1b',
+                                          '--bench-judge', 'codex'])
+            assert code == 1 and 'nicht angemeldet' in err and 'codex login' in err
+            code, out, _err = _bench_cli(['--bench-judges', '--host', mock.url])
+            assert code == 0 and 'nicht angemeldet' in out
+        with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock:
+            code, _out, err = _bench_cli(['--bench', '--host', mock.url, '--bench-models', 'gut:1b',
+                                          '--bench-judge', 'codex'])
+            assert code == 1 and 'nicht verfügbar' in err and 'nicht gefunden' in err and 'LLMTOP_CODEX_BIN' in err
+            code, out, _err = _bench_cli(['--bench-judges', '--host', mock.url])
+            assert code == 0 and 'nicht gefunden' in out
+    finally:
+        llmtop_bench.BASELINE_SECONDS = original
+    code, _out, err = _bench_cli(['--bench-judges', '--bench'])
+    assert code == 2 and 'usage:' in err
+
+
+def test_bench_select_view_shows_and_cycles_judge_sources():
+    ready = {'id': 'codex', 'kind': 'cli', 'label': 'Codex CLI', 'service': 'OpenAI', 'external': True,
+             'available': True, 'status': 'ready', 'version': 'codex-cli 9.9.9-test'}
+    off = dict(ready, available=False, status='not_logged_in', version=None)
+    installed = [{'model': name, 'params': '4B', 'quant': 'Q4_K_M', 'size_bytes': 3_000_000_000,
+                  'hint': 'passt in VRAM'} for name in ('a:1b', 'b:2b')]
+    new = lambda judges, **preset: llmtop_bench.new_state('http://127.0.0.1:9', False, preset, installed, '2.5', judges)
+    # Voreinstellung nur, wenn die Quelle wirklich verfügbar ist
+    assert new([ready], judge='codex')['judge'] == 'codex' and new([ready], judge='codex:m1')['judge'] == 'codex:m1'
+    assert new([off], judge='codex')['judge'] is None and new([], judge='codex')['judge'] is None
+    state = new([ready])
+    handle = llmtop_bench.handle_select_key
+    seen = []
+    for _ in range(5):
+        handle(state, ord('j'))
+        seen.append(state['judge'])
+    assert seen == ['a:1b', 'b:2b', 'codex', None, 'a:1b']
+    assert llmtop_bench.judge_choices(new([off])) == [None, 'a:1b', 'b:2b']  # nicht verfügbar: nicht wählbar
+    state = new([ready], judge='codex:m1')
+    assert llmtop_bench.judge_choices(state) == [None, 'a:1b', 'b:2b', 'codex', 'codex:m1']
+    state['judge'] = 'codex'
+    screen = BenchScreen(24, 100)
+    llmtop_bench.draw_select(screen, state, BENCH_COLORS)
+    text = screen.text()
+    assert 'Judge Codex CLI (extern)' in text and screen.oob == []
+    line = next(item[0] for item in screen.frames[-1] if item[2].startswith('Judge-Quellen:'))
+    row = ''.join(item[2] for item in screen.frames[-1] if item[0] == line)
+    assert 'Judge-Quellen: Ollama lokal (2) · Codex CLI bereit · extern (codex-cli 9.9.9-test)' in row
+    for judges, expected in (([off], 'Codex CLI nicht angemeldet'), ([], 'Ollama lokal (2)')):
+        screen = BenchScreen(18, 40)  # Mindestgröße: nichts darf überlaufen
+        llmtop_bench.draw_select(screen, new(judges), BENCH_COLORS)
+        assert 'Judge-Quellen: ' in screen.text() and 'Ollama lokal (2)' in screen.text() and screen.oob == []
+        wide = BenchScreen(24, 100)
+        llmtop_bench.draw_select(wide, new(judges), BENCH_COLORS)
+        assert expected in wide.text()
+    # Ergebnisansicht nennt die Quelle
+    session = _bench_session()
+    session['judge'] = {'model': 'codex', 'label': 'Codex CLI', 'external': True, 'source': 'codex'}
+    state = new([ready])
+    llmtop_bench._show_session(state, session)
+    screen = BenchScreen(24, 120)
+    llmtop_bench.draw_result(screen, state, BENCH_COLORS)
+    assert '· Judge Codex CLI (extern)' in screen.text() and screen.oob == []
+    # `r` liest auch die Judge-Quellen neu und verwirft eine verschwundene Quelle
+    state = new([ready], judge='codex')
+    screen = BenchScreen(24, 100, keys=[ord('r')])
+    llmtop_bench.ui_loop(screen, state, BENCH_COLORS, rescan=lambda: installed, judge_scan=lambda: [off])
+    assert state['judges'] == [off] and state['judge'] is None
+
+
+def test_web_judge_sources_in_options_validation_and_run():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        call = web['call']
+        body = call('/api/bench/options')[1]
+        assert body['judges'][0]['id'] == 'codex' and body['judges'][0]['status'] == 'missing'
+        assert 'flags' not in body['judges'][0] and body['answer_limit'] == llmtop_bench.ANSWER_LIMIT
+        status, error = call('/api/bench/start', {'models': ['gut:1b'], 'judge': 'codex'})
+        assert status == 400 and 'nicht verfügbar' in error['error']
+        page = call('/')[1]
+        assert 'bench-judge-model' in page and 'judge-sources' in page and 'http://' not in page
+    with _bench_environment(), _fake_codex('loggedout'), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        body = web['call']('/api/bench/options')[1]
+        assert body['judges'][0]['status'] == 'not_logged_in' and body['judges'][0]['available'] is False
+        status, error = web['call']('/api/bench/start', {'models': ['gut:1b'], 'judge': 'codex'})
+        assert status == 400 and 'nicht angemeldet' in error['error']
+    with _bench_environment(), _fake_codex('judge5'), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        call = web['call']
+        body = call('/api/bench/options')[1]
+        assert body['judges'][0]['status'] == 'ready' and body['judges'][0]['version'] == 'codex-cli 9.9.9-test'
+        assert call('/api/bench/start', {'models': ['gut:1b'], 'judge': 'codex:--bad'})[0] == 400
+        assert call('/api/bench/start', {'models': ['gut:1b'], 'judge': 5})[0] == 400
+        status, started = call('/api/bench/start', {'models': ['gut:1b'], 'categories': ['zusammenfassen'],
+                                                    'judge': 'codex'})
+        assert status == 202 and started['config']['judge'] == 'codex'
+        assert started['config']['judge_label'] == 'Codex CLI' and started['config']['judge_external'] is True
+        deadline = time.time() + 30
+        state = {}
+        while time.time() < deadline:
+            state = call('/api/bench/state')[1]
+            if not state['running']:
+                break
+            time.sleep(0.1)
+        assert not state['running'] and state['error'] is None
+        assert state['judge'] == {'model': 'codex', 'label': 'Codex CLI', 'external': True, 'rated': 1, 'failed': 0}
+        summary = call('/api/bench/sessions')[1]['sessions'][0]
+        assert summary['judge'] == 'codex' and summary['judge_label'] == 'Codex CLI'
+        assert summary['judge_external'] is True and summary['judge_rated'] == 1 and summary['results'][0]['judge'] == 100.0
+        detail = call('/api/bench/sessions/' + summary['bench_id'][:8])[1]['session']['judge']
+        assert detail['version'] == 'codex-cli 9.9.9-test' and detail['usage']['calls'] == 1
+    with _bench_environment(), _MockOllama({'gut:1b': 'good', 'richter:1b': 'judge5'}) as mock, _web_server(mock.url) as web:
+        summary = web['call']('/api/bench/start', {'models': ['gut:1b'], 'judge': 'richter:1b'})
+        assert summary[0] == 202 and summary[1]['config']['judge_label'] == 'richter:1b'
+        assert summary[1]['config']['judge_external'] is False
+        deadline = time.time() + 30
+        while time.time() < deadline and web['call']('/api/bench/state')[1]['running']:
+            time.sleep(0.1)
 
 
 class _SizedScreen:

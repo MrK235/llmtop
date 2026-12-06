@@ -17,6 +17,17 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.25 — 06.12.2026
+
+- Benchmark-Judge: neben Ollama-Modellen kann ein lokal installiertes Agent-CLI bewerten. Angebunden ist Codex (`--bench-judge codex` oder `codex:MODELL`). Die Schicht ist tabellengesteuert (`CLI_JUDGES`); ein weiteres CLI braucht nur Fundorte, Prüfaufrufe, Aufruf und Ausgabeleser.
+- Systemunabhängige Erkennung: `LLMTOP_CODEX_BIN` (auch in `.env`), `PATH`, dann übliche Orte (`~/.local/bin`, npm-, bun-, volta-, cargo-, nvm-Verzeichnisse, `/usr/local/bin`, Desktop-App-Ordner unter `/usr/lib/*/resources` und `/opt/*/resources`). Geprüft werden Version, `exec --help` (nur unterstützte Optionen werden verwendet, so laufen ältere und neuere Codex-Versionen) und `login status`; Status `bereit`, `nicht gefunden`, `nicht angemeldet` oder `defekt`, 60 Sekunden zwischengespeichert.
+- Aufruf: `codex exec` mit Prompt über stdin in leerem Temp-Ordner, `-s read-only`, `--ephemeral`, `--ignore-user-config`, `--ignore-rules`, strengem `--output-schema`, `--json` für Verbrauch und Fehlergründe. Eigene Prozessgruppe, Zeitlimit 180 s, Abbruch beendet die ganze Gruppe; `LLMTOP_*` bleibt dem Kindprozess verborgen. Fehlergründe (etwa nicht unterstütztes Modell) erscheinen lesbar je Aufgabe.
+- Extern gekennzeichnet: Hinweis vor dem Lauf im Textmodus, in der TUI und in der Weboberfläche; die Sitzung speichert `source`, `label`, `external`, CLI-Version und Verbrauch (`usage`: Aufrufe, Eingabe-/Ausgabe-Tokens). Ollama-Judges bleiben unverändert (auch das Sitzungsformat).
+- Neue Option `--bench-judges` zeigt alle Judge-Quellen mit Status, Version und Fundort. `--bench-judge` und `--bench-rejudge` prüfen die Quelle vor dem Start („nicht angemeldet (codex login)“ statt Fehlern je Aufgabe).
+- TUI: Zeile „Judge-Quellen“ in der Auswahl; Taste `j` wechselt durch „ohne“, Ollama-Modelle und bereite CLIs; `r` prüft die CLIs neu; die Ergebnisansicht nennt den Judge im Kopf.
+- Weboberfläche: Judge-Auswahl gruppiert (Ollama lokal / Agent-CLI extern, nicht verfügbare Quellen ausgegraut), Feld für das CLI-Modell, Hinweiszeile zur Datenweitergabe, Liste der Quellen mit Status und Fundort. Lauf, Warteschlange, Sitzungsliste und Ergebnis zeigen „extern“, CLI-Version, Bewertungszähler und Tokenverbrauch. `/api/bench/options` liefert `judges` und `answer_limit`, `/api/bench/start` und die Sitzungsliste `judge_label`/`judge_external`.
+- Tests: 8 neue Tests mit einem Codex-Ersatzprogramm (Erkennung über Variable, PATH und Home, ältere Versionen, nicht angemeldet, defekt, Fehlergründe, Zeitlimit und Abbruch mit Prozessende, Textmodus, TUI-Ansicht, Web-API); `_bench_environment` verweist `LLMTOP_CODEX_BIN` auf eine nicht vorhandene Datei, damit Tests nie das echte Codex ansprechen.
+
 ### 2.5.24 — 06.12.2026
 
 - Weboberfläche, laufender Benchmark: neue Tabelle „Warteschlange“ mit allen gewählten Modellen (fertig / läuft / wartet, Aufgaben je Modell, Ø Score, Ø t/s, Fehler; Judge-Modell als letzte Zeile). Der Kopf zeigt zusätzlich Kategorie, Wiederholung, Ø Score und Ø t/s des aktuellen Modells, Profil, Pause, Judge-Fortschritt und Code-Ausführung. `/api/bench/state` liefert dafür `model_stats`.

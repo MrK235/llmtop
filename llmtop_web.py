@@ -297,6 +297,12 @@ def history_groups(runs, models=()):
 
 # ---------------------------------------------------------------- Benchmark --
 
+def judge_sources_view():
+    """CLI-Judge-Quellen für die Seite, frisch geprüft und ohne die interne Optionsliste."""
+    return [{key: value for key, value in source.items() if key != "flags"}
+            for source in llmtop_bench.judge_sources(refresh=True)]
+
+
 def session_summary(session):
     """Kurzeintrag einer Sitzung für die Liste."""
     models = [m for m in session.get("models", []) if isinstance(m, dict)]
@@ -311,6 +317,9 @@ def session_summary(session):
             "models": [m.get("model") for m in models],
             "best_model": best[1] if best else None, "best_quality": best[0] if best else None,
             "judge": (session.get("judge") or {}).get("model"),
+            "judge_label": (session.get("judge") or {}).get("label")
+            or llmtop_bench.judge_label((session.get("judge") or {}).get("model")) or None,
+            "judge_external": bool((session.get("judge") or {}).get("external")),
             "judge_rated": (session.get("judge") or {}).get("rated"),
             "judge_total": (session.get("judge") or {}).get("total"),
             "custom_settings": _custom_settings(session.get("options") or {}),
@@ -423,7 +432,8 @@ class WebBench:
                  for t in m.get("tasks", []) if (t.get("metrics") or {}).get("wall_s")]
         per_task = (sorted(walls)[len(walls) // 2] if walls
                     else llmtop_bench.DEFAULT_SECONDS_PER_TASK)
-        return {"models": installed, "categories": llmtop_bench.CATEGORIES, "profiles": profiles,
+        return {"models": installed, "judges": judge_sources_view(), "answer_limit": llmtop_bench.ANSWER_LIMIT,
+                "categories": llmtop_bench.CATEGORIES, "profiles": profiles,
                 "seconds_per_task": per_task,
                 "seconds_per_model": llmtop_bench.SECONDS_PER_MODEL_OVERHEAD,
                 "baseline_s": self.baseline_s, "vram_mb": llmtop_bench._total_vram_mb(self.use_nvidia),
@@ -476,12 +486,16 @@ class WebBench:
             raise ValueError("Modellparameter müssen ein Objekt sein")
         options, keep_alive, num_predict, think = llmtop_bench.run_settings(settings)
         judge = config.get("judge") or None
-        if judge is not None and judge not in installed:
-            raise ValueError(f"Judge-Modell {judge} ist nicht installiert")
+        if judge is not None:
+            if not isinstance(judge, str):
+                raise ValueError("Judge muss ein Text sein")
+            judge = llmtop_bench.resolve_judge(judge, installed, refresh=True)
         normalized = {"models": models, "profile": profile,
                       "categories": categories or list(llmtop_bench.CATEGORIES),
                       "repeat": repeat, "cooldown": cooldown,
                       "execute": bool(config.get("execute", True)), "judge": judge,
+                      "judge_label": llmtop_bench.judge_label(judge) if judge else None,
+                      "judge_external": bool(judge) and llmtop_bench.split_judge_spec(judge)[0] is not None,
                       "settings": dict(options, keep_alive=keep_alive, num_predict=num_predict,
                                        think=think)}
         return models, tasks, normalized
@@ -574,7 +588,8 @@ class WebBench:
                     state["session"] = _json_copy(self.runner.session)
             elif kind == "judge_start":
                 state["phase"] = "judge"
-                state["judge"] = {"model": event.get("model"), "rated": 0, "failed": 0}
+                state["judge"] = {"model": event.get("model"), "label": event.get("label") or event.get("model"),
+                                  "external": bool(event.get("external")), "rated": 0, "failed": 0}
                 state["progress"] = dict(state["progress"], task_id="Judge-Bewertung")
             elif kind == "judge_done":
                 if state["judge"] is not None:
@@ -1466,6 +1481,10 @@ input[type=text]{background:var(--panel2);border:1px solid var(--line);border-ra
 .cats{display:grid;grid-template-columns:1fr 1fr;gap:0 14px;margin-top:4px}
 .cats label.chk{padding:2px 0;font-size:13px}
 .cats .cnt{color:var(--faint);font-family:var(--mono);font-size:11px;margin-left:auto}
+.jsrc{display:grid;gap:3px;margin:6px 0 2px;padding:6px 8px;border:1px solid var(--line);border-radius:4px;background:var(--panel2);font-size:12.5px}
+.jsrc .r{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:baseline}
+.jsrc .r .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#judge-info:empty,#judge-sources:empty{display:none}
 .srow{padding:8px 14px;border-bottom:1px solid var(--line);cursor:pointer}
 .sday{padding:6px 14px 4px;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--faint);
   background:var(--panel);position:sticky;top:0;z-index:1;border-bottom:1px solid var(--line)}
@@ -1677,7 +1696,10 @@ tr.click:focus-visible td,.srow:focus-visible,th.sort:focus-visible{outline:2px 
       <div class="hint" id="preset-info"></div>
       <div class="field"><span>Wiederholungen</span><input type="number" id="bench-repeat" min="1" max="10" value="1"></div>
       <div class="field"><span>Pause (s)</span><input type="number" id="bench-cooldown" min="0" max="3600" value="0"></div>
-      <div class="field"><span>Judge</span><select id="bench-judge"><option value="">ohne</option></select></div>
+      <div class="field"><span>Judge</span><select id="bench-judge" title="Bewertet offene Aufgaben: lokales Ollama-Modell oder lokal installiertes Agent-CLI"><option value="">ohne</option></select></div>
+      <div class="field hidden" id="judge-model-field"><span>Judge-Modell</span><input type="text" id="bench-judge-model" placeholder="leer = Standard des CLI" autocomplete="off" spellcheck="false" maxlength="100"></div>
+      <div class="hint" id="judge-info"></div>
+      <div class="jsrc" id="judge-sources" aria-label="Judge-Quellen"></div>
       <div class="field"><span>Code</span><label class="chk"><input type="checkbox" id="bench-exec" checked>ausführen</label></div>
      </section>
     </div>
@@ -2367,11 +2389,39 @@ function renderBenchForm() {
   $("#bench-cats").innerHTML = Object.entries(o.categories).map(([k, l]) => `<label class="chk"><input type="checkbox" data-k="${k}" ${cats.includes(k) ? "checked" : ""}>${esc(l)}<span class="cnt">${per[k] || 0}</span></label>`).join("");
   $$("#bench-cats input").forEach(inp => inp.onchange = () => { S.bench.cats = $$("#bench-cats input").filter(x => x.checked).map(x => x.dataset.k); renderBenchForm(); });
   $$("#bench-profile button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === S.bench.profile)));
-  const judge = $("#bench-judge"), jv = S.bench.judge ?? judge.value;
-  judge.innerHTML = `<option value="">ohne</option>` + o.models.map(m => `<option value="${esc(m.model)}">${esc(m.model)}${S.bench.selected.has(m.model) ? " (bewertet sich selbst)" : ""}</option>`).join("");
-  judge.value = o.models.some(m => m.model === jv) ? jv : "";
+  renderJudge();
   if (!S.bench.paramsRendered) { renderParams(); S.bench.paramsRendered = true; } else updateParamState();
   updateBenchSummary();
+}
+const JUDGE_ST = {ready: "bereit", missing: "nicht gefunden", broken: "defekt", not_logged_in: "nicht angemeldet"};
+const judgeSources = () => (S.bench.options || {}).judges || [];
+const isCliJudge = v => judgeSources().some(s => s.id === v);
+function renderJudge() {
+  const o = S.bench.options; if (!o) return;
+  const sel = $("#bench-judge"), jv = S.bench.judge ?? sel.value, srcs = judgeSources();
+  const spec = n => srcs.some(s => s.id === n.split(":")[0].toLowerCase()) ? "ollama:" + n : n;
+  sel.innerHTML = `<option value="">ohne</option><optgroup label="Ollama · lokal">${o.models.map(m => `<option value="${esc(spec(m.model))}">${esc(m.model)}${S.bench.selected.has(m.model) ? " (bewertet sich selbst)" : ""}</option>`).join("")}</optgroup>`
+    + (srcs.length ? `<optgroup label="Agent-CLI · extern">${srcs.map(s => `<option value="${esc(s.id)}"${s.available ? "" : " disabled"}>${esc(s.label)} · ${esc(JUDGE_ST[s.status] || s.status)}</option>`).join("")}</optgroup>` : "");
+  sel.value = [...sel.options].some(x => x.value === jv && !x.disabled) ? jv : "";
+  const cli = srcs.find(s => s.id === sel.value), n = o.models.length;
+  $("#judge-model-field").classList.toggle("hidden", !cli);
+  $("#judge-info").innerHTML = !sel.value ? "" : cli
+    ? `<span class="c-amber">extern</span> · Aufgabe und Antwort (je höchstens ${(o.answer_limit || 2000).toLocaleString("de-DE")} Zeichen) gehen an ${esc(cli.service)}; der Verbrauch steht im Ergebnis.`
+    : `<span class="c-green">lokal</span> · bewertet über den Ollama-Host`;
+  const row = (cls, name, detail, tag, title) => `<div class="r" title="${esc(title || "")}"><span class="t"><span class="dot ${cls}"></span>${esc(name)} <span class="hint">${esc(detail)}</span></span><span class="pill c-${tag === "extern" ? "amber" : "dim"}">${tag}</span></div>`;
+  $("#judge-sources").innerHTML = row(n ? "ok" : "err", "Ollama", n ? `${n} ${n === 1 ? "Modell" : "Modelle"}` : "keine Modelle", "lokal")
+    + srcs.map(s => row(s.available ? "ok" : "warn", s.label, [JUDGE_ST[s.status] || s.status, s.version, s.login, s.detail].filter(Boolean).join(" · "), "extern", s.path || "")).join("");
+}
+function judgeSpec() {
+  const v = $("#bench-judge").value; if (!v) return null;
+  const m = $("#bench-judge-model").value.trim();
+  return isCliJudge(v) && m ? `${v}:${m}` : v;
+}
+function judgeFromSpec(spec) {
+  spec = spec || "";
+  const head = spec.split(":")[0].toLowerCase();
+  if (spec.startsWith("ollama:") || !isCliJudge(head) || ((S.bench.options || {}).models || []).some(m => m.model === spec)) return [spec, ""];
+  return [head, spec.slice(head.length + 1)];
 }
 function updateBenchSummary() {
   const o = S.bench.options; if (!o) return;
@@ -2386,7 +2436,7 @@ function updateBenchSummary() {
 }
 $$("#bench-profile button").forEach(b => b.onclick = () => { S.bench.profile = b.dataset.v; renderBenchForm(); });
 $("#bench-repeat").oninput = updateBenchSummary;
-$("#bench-judge").onchange = e => { S.bench.judge = e.target.value; };
+$("#bench-judge").onchange = e => { S.bench.judge = e.target.value; renderJudge(); };
 $("#sel-all").onclick = () => { (S.bench.options?.models || []).filter(m => !m.embedding_only).forEach(m => S.bench.selected.add(m.model)); renderBenchForm(); };
 $("#sel-none").onclick = () => { S.bench.selected.clear(); renderBenchForm(); };
 $("#bench-rescan").onclick = () => loadBenchOptions();
@@ -2401,7 +2451,7 @@ $("#bench-start").onclick = async () => {
   $("#bench-error").textContent = "";
   const body = {models: [...S.bench.selected], profile: S.bench.profile, categories: catList(),
     repeat: +$("#bench-repeat").value || 1, cooldown: +$("#bench-cooldown").value || 0,
-    judge: $("#bench-judge").value || null, execute: $("#bench-exec").checked, settings: paramPayload()};
+    judge: judgeSpec(), execute: $("#bench-exec").checked, settings: paramPayload()};
   try { await api("/api/bench/start", {body}); S.bench.current = null; setView("run"); pollBench(); }
   catch (e) { $("#bench-error").textContent = e.message; }
 };
@@ -2427,7 +2477,7 @@ async function loadSessions() {
         <span class="t" title="Median Decode-Rate">${isNum(m.tps) ? m.tps.toFixed(0) + " t/s" : "–"}</span>`).join("");
     const params = Object.entries(s.changed_settings || {}).map(([k, v]) => `${k} ${v === true ? "an" : v === false ? "aus" : v ?? "Modell"}`).join(", ");
     const meta = [`${s.task_count} Aufg.${s.repeat > 1 ? " × " + s.repeat : ""}`, `${s.model_count} ${s.model_count === 1 ? "Modell" : "Modelle"}`,
-      isNum(s.duration_s) ? dur(s.duration_s) : null, s.judge ? "Judge " + s.judge + (isNum(s.judge_total) && s.judge_rated < s.judge_total ? ` ${s.judge_rated}/${s.judge_total}` : "") : null, s.warnings ? `${s.warnings} Hinweis${s.warnings > 1 ? "e" : ""}` : null]
+      isNum(s.duration_s) ? dur(s.duration_s) : null, s.judge ? "Judge " + (s.judge_label || s.judge) + (s.judge_external ? " (extern)" : "") + (isNum(s.judge_total) && s.judge_rated < s.judge_total ? ` ${s.judge_rated}/${s.judge_total}` : "") : null, s.warnings ? `${s.warnings} Hinweis${s.warnings > 1 ? "e" : ""}` : null]
       .filter(Boolean).map(x => `<span>${esc(x)}</span>`).join("");
     return `<div tabindex="0" role="button" class="srow scard${s.bench_id === S.bench.current && S.bench.view === "result" ? " sel" : ""}" data-id="${esc(s.bench_id)}">
       <div class="l1"><span class="tm">${esc(new Date(s.started_at).toLocaleTimeString("de-DE", {hour: "2-digit", minute: "2-digit"}))}</span>
@@ -2465,7 +2515,8 @@ async function applySession(s, catalog) {
   S.bench.cats = cs.length ? cs : null;
   $("#bench-repeat").value = op.repeat || 1;
   $("#bench-exec").checked = op.execute !== false;
-  S.bench.judge = (s.judge || {}).model || "";
+  const [jv, jm] = judgeFromSpec((s.judge || {}).model);
+  S.bench.judge = jv;
   const d = paramDefaults(), modern = "keep_alive" in op;
   S.bench.params = {};
   PARAMS.forEach(([k]) => {
@@ -2475,6 +2526,7 @@ async function applySession(s, catalog) {
     else S.bench.params[k] = modern ? (op[k] ?? "") : (op[k] ?? d[k]);
   });
   renderParams(); renderBenchForm();
+  $("#bench-judge-model").value = jm;
   if (changedParams().length) $("#adv").open = true;
   setView("new");
 }
@@ -2547,7 +2599,13 @@ function renderResult() {
     + (D.ceiling ? `<div class="note ceiling">${esc(D.ceiling)}</div>` : "");
   const prev = D.previous ? `Vergleich mit ${esc(whenLong(D.previous.started_at))}` : "keine frühere Sitzung mit gleicher Suite";
   const meta = [["Gestartet", when(s.started_at)], ["Dauer", dur((S.bench.sessions.find(x => x.bench_id === s.bench_id) || {}).duration_s)], ["Status", BSTATUS[s.status] || s.status], ["Profil", `${suite.profile || "?"} · ${(suite.tasks || []).length} × ${opt.repeat || 1}`],
-    ["Suite", String(suite.id || "").slice(0, 12)], ["Ollama", hw.ollama_version || "–"], ["Judge", s.judge ? `${s.judge.model}${isNum(s.judge.total) ? ` · ${s.judge.rated}/${s.judge.total} bewertet` : ""}` : "–"]];
+    ["Suite", String(suite.id || "").slice(0, 12)], ["Ollama", hw.ollama_version || "–"], ["Judge", s.judge ? (s.judge.external ? `${s.judge.label || s.judge.model} · extern` : `${s.judge.model}${isNum(s.judge.total) ? ` · ${s.judge.rated}/${s.judge.total} bewertet` : ""}`) : "–"]];
+  const jd = s.judge, ju = jd && jd.usage;
+  if (jd && jd.external) {  // Quelle des externen Judges: Bewertungen, CLI-Version, Verbrauch
+    if (isNum(jd.total)) meta.push(["Bewertet", `${jd.rated}/${jd.total}`]);
+    if (jd.version) meta.push(["Judge-CLI", jd.version]);
+    if (ju && isNum(ju.input)) meta.push(["Judge-Tokens", `${tok(ju.input)} ein · ${tok(ju.output)} aus · ${ju.calls || 0} ${ju.calls === 1 ? "Aufruf" : "Aufrufe"}`]);
+  }
   const custom = (S.bench.sessions.find(x => x.bench_id === s.bench_id) || {}).custom_settings;
   $("#bench-result").innerHTML = `<div class="grid g-result${heat ? " with-heat" : ""}">
    <div class="panel"><div class="ph"><h2>Ergebnis</h2><span class="sub">${esc(String(s.bench_id).slice(0, 8))}</span>
@@ -2620,7 +2678,7 @@ function renderRun(b, st) {
     ["Ø Score (Modell)", avgScore(cur)], ["Ø t/s (Modell)", avgTps(cur)],
     ["Verstrichen", dur(b.elapsed_s)], ["Rest ca.", remain !== null ? dur(remain) : "–"], ["Fortschritt", totalAll ? `${done}/${totalAll}` : "–"],
     ["Profil", esc(profileLabel)], ["Pause", cfg.cooldown ? dur(cfg.cooldown) : "keine"],
-    ["Judge", cfg.judge ? esc(cfg.judge) + (b.judge ? ` <span class="c-dim">${b.judge.rated} bewertet${b.judge.failed ? `, ${b.judge.failed} Fehler` : ""}</span>` : "") : "–"],
+    ["Judge", cfg.judge ? esc(cfg.judge_label || cfg.judge) + (cfg.judge_external ? ' <span class="pill c-amber">extern</span>' : "") + (b.judge ? ` <span class="c-dim">${b.judge.rated} bewertet${b.judge.failed ? `, ${b.judge.failed} Fehler` : ""}</span>` : "") : "–"],
     ["Code ausführen", cfg.execute === false ? "aus" : "an"],
     ["Parameter", `<span class="hint">${esc(settingsText(cfg.settings || {}))}</span>`]]
     .map(([k, v]) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
@@ -2630,7 +2688,7 @@ function renderRun(b, st) {
     models.map((m, i) => { const q = qState(m, i), x = stats[m] || {}, d = i < (b.models_done || 0) && perModel ? Math.max(x.done || 0, perModel) : (x.done || 0);
       return `<tr class="${q[0] === "wartet" ? "off" : ""}"><td class="c-${q[1]}">${q[2]}</td><td class="mono">${esc(m)}</td><td class="c-${q[1]}">${q[0]}</td>
         <td class="n">${q[0] === "wartet" ? "–" : perModel ? `${d}/${perModel}` : d}</td><td class="n">${avgScore(x)}</td><td class="n">${avgTps(x)}</td><td class="n ${x.errors ? "c-red" : ""}">${x.errors || 0}</td></tr>`; }).join("") +
-    (cfg.judge ? `<tr class="${b.phase === "judge" ? "" : "off"}"><td class="c-${b.phase === "judge" ? "cyan" : "dim"}">${b.phase === "judge" ? "▶" : "·"}</td><td class="mono">${esc(cfg.judge)} <span class="c-dim">(Judge)</span></td><td class="c-${b.phase === "judge" ? "cyan" : "dim"}">${b.phase === "judge" ? "läuft" : "wartet"}</td><td class="n">${b.judge ? b.judge.rated : "–"}</td><td></td><td></td><td class="n">${b.judge && b.judge.failed ? b.judge.failed : ""}</td></tr>` : "") + `</tbody></table>`;
+    (cfg.judge ? `<tr class="${b.phase === "judge" ? "" : "off"}"><td class="c-${b.phase === "judge" ? "cyan" : "dim"}">${b.phase === "judge" ? "▶" : "·"}</td><td class="mono">${esc(cfg.judge_label || cfg.judge)} <span class="c-dim">(Judge${cfg.judge_external ? ", extern" : ""})</span></td><td class="c-${b.phase === "judge" ? "cyan" : "dim"}">${b.phase === "judge" ? "läuft" : "wartet"}</td><td class="n">${b.judge ? b.judge.rated : "–"}</td><td></td><td></td><td class="n">${b.judge && b.judge.failed ? b.judge.failed : ""}</td></tr>` : "") + `</tbody></table>`;
   $("#run-log").morphHTML = b.log.slice().reverse().map(e => `<div><span class="c-${scoreCls(e.score)}">${sym(e.score)}</span><span class="mono" style="overflow:hidden;text-overflow:ellipsis">${esc(e.model)}</span>
     <span>${esc(e.task_id)}</span><span class="c-${scoreCls(e.score)}">${isNum(e.score) ? (e.score * 100).toFixed(0) : "–"}</span><span class="c-${rateCls(e.decode_tps)}">${fx(e.decode_tps, 1)} t/s</span><span title="${esc(e.check)}">${esc(e.check)}</span></div>`).join("")
     || `<div style="display:block" class="c-dim">Warte auf erste Aufgabe …</div>`;

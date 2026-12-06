@@ -10,7 +10,7 @@ import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.5.24"  # Single Source of Truth; History in version.md
+VERSION = "2.5.25"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -225,8 +225,11 @@ def main(argv=None):
     request_group.add_argument("--bench-list", action="store_true", help="gespeicherte Benchmark-Sitzungen auflisten")
     request_group.add_argument("--bench-show", metavar="ID", help="Ergebnisbericht einer Sitzung ('last' oder ID-Präfix)")
     request_group.add_argument("--bench-rejudge", metavar="ID", help="gespeicherte Antworten einer Sitzung nachträglich mit --bench-judge bewerten")
+    request_group.add_argument("--bench-judges", action="store_true", help="verfügbare Judge-Quellen anzeigen (Ollama-Modelle und Agent-CLIs wie Codex)")
     request_group.add_argument("--web", action="store_true", help="lokale Weboberfläche mit Monitor, Runs, Benchmark und Ollama-Verwaltung starten")
-    ap.add_argument("--bench-judge", metavar="MODELL", help="Judge-Modell für offene Aufgaben (getrennt von der Qualität)")
+    ap.add_argument("--bench-judge", metavar="QUELLE",
+                    help="Judge für offene Aufgaben (getrennt von der Qualität): Ollama-Modell oder lokal "
+                         "installiertes Agent-CLI, z. B. codex oder codex:MODELL (extern, siehe --bench-judges)")
     ap.add_argument("--bench-models", metavar="A,B", help="Modelle für --bench (kommagetrennt oder 'all')")
     ap.add_argument("--bench-categories", metavar="X,Y", help="Kategorien einschränken; Standard alle")
     ap.add_argument("--bench-profile", choices=("quick", "full", "hard"),
@@ -289,7 +292,8 @@ def main(argv=None):
         ap.error("--bench-cooldown muss zwischen 0 und 3600 Sekunden liegen")
     is_tui = not (args.install_open_webui_adapter or args.install_hermes_adapter or args.collector or args.emit
                   or args.chat or args.generate or args.once or args.rapl_helper
-                  or args.bench or args.bench_list or args.bench_show or args.bench_rejudge or args.web
+                  or args.bench or args.bench_list or args.bench_show or args.bench_rejudge
+                  or args.bench_judges or args.web
                   or args.setup or args.discover or args.reset_setup)
     bench_interactive = bool(args.bench and not args.once and sys.stdin.isatty() and sys.stdout.isatty())
     is_tui = is_tui or bench_interactive
@@ -389,8 +393,10 @@ def main(argv=None):
     if args.web:
         return run_web(host, args.web_bind, args.web_port, not args.no_nvidia, args.energy_rapl_sudo,
                        args.web_allow_host or ())
-    if args.bench_list or args.bench_show or args.bench or args.bench_rejudge:
+    if args.bench_list or args.bench_show or args.bench or args.bench_rejudge or args.bench_judges:
         import llmtop_bench
+        if args.bench_judges:
+            return llmtop_bench.cli_judges(host)
         if args.bench_list:
             return llmtop_bench.cli_list()
         if args.bench_show:
