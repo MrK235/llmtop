@@ -2395,6 +2395,8 @@ def test_web_bench_run_end_to_end():
         assert 'session' not in state  # vollständige Sitzung nur über /api/bench/sessions/<id>
         assert state['tasks_total'] == 2 * len(llmtop_bench.select_tasks('quick', ['rechnen', 'logik']))
         assert state['tasks_done'] == state['tasks_total']
+        per_model = state['per_model']
+        assert {m: x['done'] for m, x in state['model_stats'].items()} == {'gut:1b': per_model, 'schlecht:1b': per_model}
         sessions = call('/api/bench/sessions')[1]['sessions']
         assert sessions[0]['bench_id'] == state['bench_id'] and sessions[0]['best_model'] == 'gut:1b'
         assert [m['model'] for m in sessions[0]['results']] == ['gut:1b', 'schlecht:1b']

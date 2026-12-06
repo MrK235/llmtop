@@ -17,6 +17,10 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.24 — 06.12.2026
+
+- Weboberfläche, laufender Benchmark: neue Tabelle „Warteschlange“ mit allen gewählten Modellen (fertig / läuft / wartet, Aufgaben je Modell, Ø Score, Ø t/s, Fehler; Judge-Modell als letzte Zeile). Der Kopf zeigt zusätzlich Kategorie, Wiederholung, Ø Score und Ø t/s des aktuellen Modells, Profil, Pause, Judge-Fortschritt und Code-Ausführung. `/api/bench/state` liefert dafür `model_stats`.
+
 ### 2.5.23 — 06.12.2026
 
 - Weboberfläche, Benchmark „Neuer Lauf“: Modelltabelle per Klick auf den Spaltenkopf sortierbar (Modell, Parameter numerisch, Quantisierung, Größe, Kontext, Fähigkeiten, VRAM); Standard ist Name aufsteigend statt der zufälligen Ollama-Reihenfolge. Fehlende Werte stehen immer am Ende.

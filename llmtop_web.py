@@ -397,7 +397,8 @@ class WebBench:
         return {"running": False, "phase": "idle", "progress": {}, "log": [], "session": None,
                 "started": None, "estimate_s": None, "config": None, "error": None,
                 "judge": None, "bench_id": None, "models_done": 0,
-                "tasks_done": 0, "tasks_total": None, "per_model": None, "_model_tasks": 0}
+                "tasks_done": 0, "tasks_total": None, "per_model": None, "_model_tasks": 0,
+                "model_stats": {}}
 
     def options(self):
         """Modelle, Kategorien und Profile für das Auswahlformular."""
@@ -544,6 +545,16 @@ class WebBench:
                 metrics = entry.get("metrics") or {}
                 state["_model_tasks"] += 1
                 state["tasks_done"] += 1
+                stats = state["model_stats"].setdefault(event.get("model"), {})
+                stats["done"] = stats.get("done", 0) + 1
+                if isinstance(entry.get("score"), (int, float)):
+                    stats["score_sum"] = stats.get("score_sum", 0.0) + entry["score"]
+                    stats["scored"] = stats.get("scored", 0) + 1
+                if isinstance(metrics.get("decode_tps"), (int, float)) and metrics["decode_tps"] > 0:
+                    stats["tps_sum"] = stats.get("tps_sum", 0.0) + metrics["decode_tps"]
+                    stats["tps_n"] = stats.get("tps_n", 0) + 1
+                if entry.get("error"):
+                    stats["errors"] = stats.get("errors", 0) + 1
                 state["log"].append({
                     "model": event.get("model"), "task_id": entry.get("task_id"),
                     "category": entry.get("category"), "rep": entry.get("rep"),
@@ -1692,6 +1703,7 @@ tr.click:focus-visible td,.srow:focus-visible,th.sort:focus-visible{outline:2px 
      <div class="progress"><span id="run-bar" style="width:0"></span></div>
      <div class="runhead" id="run-head"></div>
     </div>
+    <div class="tbl-wrap" id="run-queue" style="border-top:1px solid var(--line)"></div>
     <div class="grid runsplit">
      <div class="log" id="run-log"></div>
      <div class="pb" id="run-sensors"></div>
@@ -2599,10 +2611,26 @@ function renderRun(b, st) {
   $("#run-bar").style.width = (frac * 100).toFixed(1) + "%";
   const remain = isNum(b.estimate_s) && isNum(b.elapsed_s) ? Math.max(0, b.estimate_s - b.elapsed_s) : null;
   const mi = Math.min(nm, (b.models_done || 0) + (b.phase === "judge" ? 0 : 1));
+  const stats = b.model_stats || {}, cur = stats[p.model] || {};
+  const avgScore = st2 => st2.scored ? (100 * st2.score_sum / st2.scored).toFixed(0) : "–";
+  const avgTps = st2 => st2.tps_n ? (st2.tps_sum / st2.tps_n).toFixed(1) : "–";
+  const profileLabel = {quick: "quick", full: "full", hard: "hard"}[cfg.profile] || cfg.profile || "–";
   $("#run-head").morphHTML = [["Modell", `${esc(p.model || "–")} <span class="c-dim">${mi}/${nm}</span>`], ["Aufgabe", `${esc(p.task_id || "–")}${p.number ? ` <span class="c-dim">${p.number}/${p.total}</span>` : ""}`],
+    ["Kategorie", esc(p.category || "–")], ["Wiederholung", p.rep != null && cfg.repeat > 1 ? `${p.rep}/${cfg.repeat}` : (cfg.repeat > 1 ? "–" : "1/1")],
+    ["Ø Score (Modell)", avgScore(cur)], ["Ø t/s (Modell)", avgTps(cur)],
     ["Verstrichen", dur(b.elapsed_s)], ["Rest ca.", remain !== null ? dur(remain) : "–"], ["Fortschritt", totalAll ? `${done}/${totalAll}` : "–"],
+    ["Profil", esc(profileLabel)], ["Pause", cfg.cooldown ? dur(cfg.cooldown) : "keine"],
+    ["Judge", cfg.judge ? esc(cfg.judge) + (b.judge ? ` <span class="c-dim">${b.judge.rated} bewertet${b.judge.failed ? `, ${b.judge.failed} Fehler` : ""}</span>` : "") : "–"],
+    ["Code ausführen", cfg.execute === false ? "aus" : "an"],
     ["Parameter", `<span class="hint">${esc(settingsText(cfg.settings || {}))}</span>`]]
     .map(([k, v]) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
+  const perModel = b.per_model || 0, models = cfg.models || [];
+  const qState = (m, i) => i < (b.models_done || 0) ? ["fertig", "green", "✓"] : m === p.model && b.phase !== "judge" && i === (b.models_done || 0) ? ["läuft", "cyan", "▶"] : b.phase === "judge" ? ["fertig", "green", "✓"] : ["wartet", "dim", "·"];
+  $("#run-queue").morphHTML = `<table><thead><tr><th style="width:30px"></th><th>Warteschlange</th><th>Status</th><th class="n">Aufgaben</th><th class="n">Ø Score</th><th class="n">Ø t/s</th><th class="n">Fehler</th></tr></thead><tbody>` +
+    models.map((m, i) => { const q = qState(m, i), x = stats[m] || {}, d = i < (b.models_done || 0) && perModel ? Math.max(x.done || 0, perModel) : (x.done || 0);
+      return `<tr class="${q[0] === "wartet" ? "off" : ""}"><td class="c-${q[1]}">${q[2]}</td><td class="mono">${esc(m)}</td><td class="c-${q[1]}">${q[0]}</td>
+        <td class="n">${q[0] === "wartet" ? "–" : perModel ? `${d}/${perModel}` : d}</td><td class="n">${avgScore(x)}</td><td class="n">${avgTps(x)}</td><td class="n ${x.errors ? "c-red" : ""}">${x.errors || 0}</td></tr>`; }).join("") +
+    (cfg.judge ? `<tr class="${b.phase === "judge" ? "" : "off"}"><td class="c-${b.phase === "judge" ? "cyan" : "dim"}">${b.phase === "judge" ? "▶" : "·"}</td><td class="mono">${esc(cfg.judge)} <span class="c-dim">(Judge)</span></td><td class="c-${b.phase === "judge" ? "cyan" : "dim"}">${b.phase === "judge" ? "läuft" : "wartet"}</td><td class="n">${b.judge ? b.judge.rated : "–"}</td><td></td><td></td><td class="n">${b.judge && b.judge.failed ? b.judge.failed : ""}</td></tr>` : "") + `</tbody></table>`;
   $("#run-log").morphHTML = b.log.slice().reverse().map(e => `<div><span class="c-${scoreCls(e.score)}">${sym(e.score)}</span><span class="mono" style="overflow:hidden;text-overflow:ellipsis">${esc(e.model)}</span>
     <span>${esc(e.task_id)}</span><span class="c-${scoreCls(e.score)}">${isNum(e.score) ? (e.score * 100).toFixed(0) : "–"}</span><span class="c-${rateCls(e.decode_tps)}">${fx(e.decode_tps, 1)} t/s</span><span title="${esc(e.check)}">${esc(e.check)}</span></div>`).join("")
     || `<div style="display:block" class="c-dim">Warte auf erste Aufgabe …</div>`;
