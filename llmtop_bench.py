@@ -1117,8 +1117,8 @@ class SystemSampler:
         self.latest = {}
 
     def _reset(self):
-        self._cpu, self._gpu_util, self._power = [], [], []
-        self._ram_peak = self._vram_peak = self._temp_max = None
+        self._cpu, self._gpu_util, self._power, self._cpu_power = [], [], [], []
+        self._ram_peak = self._vram_peak = self._temp_max = self._cpu_temp_max = None
 
     def start(self):
         self._thread = threading.Thread(target=self._loop, name="llmtop-bench-sampler", daemon=True)
@@ -1142,6 +1142,12 @@ class SystemSampler:
             except Exception as exc:  # Sensorfehler dürfen den Lauf nie stören
                 log.debug("Bench-Sampler: %s", exc)
                 continue
+            try:  # CPU-Werte sind optional: ohne Quelle bleiben sie leer
+                cpu_watt = llmtop_sources.collect_cpu_power(gpus=gpus).get("watt")
+                cpu_temp = llmtop_sources.cpu_temperature()[0]
+            except Exception as exc:
+                log.debug("Bench-Sampler (CPU-Power/Temperatur): %s", exc)
+                cpu_watt = cpu_temp = None
             utils = [g["util"] for g in gpus if isinstance(g.get("util"), (int, float))]
             vram = [g["mem_used"] for g in gpus if isinstance(g.get("mem_used"), (int, float))]
             temps = [g["temp_c"] for g in gpus if isinstance(g.get("temp_c"), (int, float))]
@@ -1154,6 +1160,10 @@ class SystemSampler:
                     self._gpu_util.append(max(utils))
                 if power:
                     self._power.append(sum(power))
+                if isinstance(cpu_watt, (int, float)):
+                    self._cpu_power.append(cpu_watt)
+                if isinstance(cpu_temp, (int, float)):
+                    self._cpu_temp_max = max(cpu_temp, self._cpu_temp_max or 0.0)
                 if ram is not None:
                     self._ram_peak = ram if self._ram_peak is None else max(self._ram_peak, ram)
                 if vram:
@@ -1168,6 +1178,9 @@ class SystemSampler:
             mean = lambda values: round(sum(values) / len(values), 1) if values else None
             stats = {"cpu_mean_pct": mean(self._cpu), "gpu_util_mean_pct": mean(self._gpu_util),
                      "gpu_power_mean_w": mean(self._power),
+                     "cpu_power_mean_w": mean(self._cpu_power),
+                     "cpu_temp_max_c": (None if self._cpu_temp_max is None
+                                        else round(self._cpu_temp_max, 1)),
                      "ram_peak_pct": None if self._ram_peak is None else round(self._ram_peak, 1),
                      "vram_peak_mb": None if self._vram_peak is None else round(self._vram_peak),
                      "temp_max_c": None if self._temp_max is None else round(self._temp_max, 1)}
@@ -1211,6 +1224,11 @@ def _median(values):
     return round(statistics.median(values), 3) if values else None
 
 
+def _max(values):
+    values = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    return round(max(values), 1) if values else None
+
+
 def summarize_model(entries):
     """Median-Kennzahlen und Scores eines Modells aus seinen Aufgabeneinträgen."""
     metrics = [e["metrics"] for e in entries if e.get("metrics")]
@@ -1230,6 +1248,10 @@ def summarize_model(entries):
         "ttft_med_s": _median(m.get("first_token_duration_s") for m in metrics),
         "prefill_tps_med": _median(m.get("prefill_tps") for m in metrics),
         "j_per_1k_out_med": _median(m.get("j_per_1k_out") for m in metrics),
+        "gpu_power_med_w": _median(m.get("gpu_power_mean_w") for m in metrics),
+        "cpu_power_med_w": _median(m.get("cpu_power_mean_w") for m in metrics),
+        "gpu_temp_max_c": _max(m.get("temp_max_c") for m in metrics),
+        "cpu_temp_max_c": _max(m.get("cpu_temp_max_c") for m in metrics),
         "wall_s": wall,
         "tasks_run": len(entries),
         "tasks_scored": sum(1 for e in entries if e["score"] is not None),
@@ -1653,6 +1675,34 @@ def _summary(model):
     return model.get("summary") or {}
 
 
+def _power_w(summary):
+    """Mittlere Leistung: GPU, ersatzweise CPU (None ohne Quelle)."""
+    value = summary.get("gpu_power_med_w")
+    return value if value is not None else summary.get("cpu_power_med_w")
+
+
+def _temp_c(summary):
+    """Höchste Temperatur: GPU, ersatzweise CPU (None ohne Quelle)."""
+    value = summary.get("gpu_temp_max_c")
+    return value if value is not None else summary.get("cpu_temp_max_c")
+
+
+def _first(*values):
+    return next((v for v in values if v is not None), None)
+
+
+def _sensor_line(summary):
+    """Zeile mit Leistung und Höchsttemperatur von GPU und CPU (nur vorhandene Werte)."""
+    parts = []
+    for label, power, temp in (("GPU", "gpu_power_med_w", "gpu_temp_max_c"),
+                               ("CPU", "cpu_power_med_w", "cpu_temp_max_c")):
+        text = " ".join(x for x in (_num(summary.get(power), ".0f", " W", none=""),
+                                    _num(summary.get(temp), ".0f", " °C max", none="")) if x)
+        if text:
+            parts.append(f"{label} {text}")
+    return "Leistung/Temperatur: " + (" · ".join(parts) if parts else "n/a")
+
+
 RESULT_COLUMNS = (
     # (Kennung, Kopf, Breite, Ausrichtung, Zellenfunktion)
     ("modell", "Modell", 18, "<", lambda m, _d: _name(m.get("model"), 18)),
@@ -1666,6 +1716,8 @@ RESULT_COLUMNS = (
     ("vram", "VRAM", 5, ">", lambda m, _d: _vram(m.get("vram_peak_mb"))),
     ("gpu", "GPU%", 4, ">", lambda m, _d: _num(m.get("offload_gpu_pct"), ".0f")),
     ("qwh", "Q/Wh", 5, ">", lambda m, _d: _num(_summary(m).get("quality_per_wh"), ".0f")),
+    ("power", "Watt", 5, ">", lambda m, _d: _num(_power_w(_summary(m)), ".0f")),
+    ("temp", "°C", 4, ">", lambda m, _d: _num(_temp_c(_summary(m)), ".0f")),
 )
 DELTA_COLUMNS = {
     "dq": ("dq", "ΔQual", 6, ">", lambda m, d: _num((d or {}).get("quality"), "+.1f")),
@@ -2130,7 +2182,8 @@ def _sort_value(model, column):
     return {"qualitaet": summary.get("quality"), "judge": summary.get("judge"), "tps": summary.get("decode_tps_med"),
             "ttft": summary.get("ttft_med_s"), "prefill": summary.get("prefill_tps_med"),
             "load": (model.get("cold") or {}).get("load_s"), "j1k": summary.get("j_per_1k_out_med"),
-            "vram": model.get("vram_peak_mb"), "qwh": summary.get("quality_per_wh")}.get(column)
+            "vram": model.get("vram_peak_mb"), "qwh": summary.get("quality_per_wh"),
+            "power": _power_w(summary), "temp": _temp_c(summary)}.get(column)
 
 
 def sorted_models(session, column="qualitaet", descending=True):
@@ -2245,6 +2298,7 @@ def model_overlay_lines(model):
              (f"Judge {_num(summary.get('judge'), '.1f')} (getrennt von Qualität)", False),
              (f"Energie {_num(summary.get('energy_wh'), '.3f', ' Wh')} · {_num(summary.get('j_per_1k_out_med'), '.0f', ' J je 1k Ausgabe-Token')}"
               f" · Q/Wh {_num(summary.get('quality_per_wh'), '.0f')}", False),
+             (_sensor_line(summary), False),
              ("", False), ("Aufgaben", True)]
     for task in model.get("tasks", []):
         metrics = task.get("metrics") or {}
@@ -2254,7 +2308,9 @@ def model_overlay_lines(model):
             _num(metrics.get("decode_tps"), ".1f", " Tok/s", none=""),
             _num(metrics.get("first_token_duration_s"), ".2f", " s TTFT", none=""),
             _num(metrics.get("output_tokens"), ".0f", " Tok", none=""),
-            _num(metrics.get("j_per_1k_out"), ".0f", " J/1k", none="")) if x)
+            _num(metrics.get("j_per_1k_out"), ".0f", " J/1k", none=""),
+            _num(_first(metrics.get("gpu_power_mean_w"), metrics.get("cpu_power_mean_w")), ".0f", " W", none=""),
+            _num(_first(metrics.get("temp_max_c"), metrics.get("cpu_temp_max_c")), ".0f", " °C", none="")) if x)
         if detail:
             lines.append(("    " + detail, False))
         if isinstance(task.get("judge"), dict):

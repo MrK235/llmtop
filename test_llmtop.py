@@ -1358,7 +1358,8 @@ def test_bench_system_sampler_reports_window_stats():
         time.sleep(0.8)
         stats = sampler.mark()
         assert set(stats) == {'cpu_mean_pct', 'gpu_util_mean_pct', 'gpu_power_mean_w',
-                              'ram_peak_pct', 'vram_peak_mb', 'temp_max_c'}
+                              'ram_peak_pct', 'vram_peak_mb', 'temp_max_c',
+                              'cpu_power_mean_w', 'cpu_temp_max_c'}
         assert stats['cpu_mean_pct'] is not None
         assert sampler.mark()['cpu_mean_pct'] is None
     finally:
@@ -1492,6 +1493,23 @@ def test_bench_summary_energy_efficiency():
     entries[1]['metrics']['energy_j'] = None
     summary = llmtop_bench.summarize_model(entries)
     assert summary['energy_wh'] is None and summary['quality_per_wh'] is None
+
+
+def test_bench_summary_power_and_temperature_with_cpu_fallback():
+    entries = [{'category': 'a', 'score': 1.0, 'metrics': {
+                    'gpu_power_mean_w': 100.0, 'temp_max_c': 70.0, 'cpu_power_mean_w': 20.0, 'cpu_temp_max_c': 50.0}},
+               {'category': 'a', 'score': 1.0, 'metrics': {
+                    'gpu_power_mean_w': 140.0, 'temp_max_c': 74.0, 'cpu_power_mean_w': 30.0, 'cpu_temp_max_c': 55.0}}]
+    summary = llmtop_bench.summarize_model(entries)
+    assert summary['gpu_power_med_w'] == 120.0 and summary['gpu_temp_max_c'] == 74.0
+    assert summary['cpu_power_med_w'] == 25.0 and summary['cpu_temp_max_c'] == 55.0
+    assert llmtop_bench._power_w(summary) == 120.0 and llmtop_bench._temp_c(summary) == 74.0
+    assert 'GPU 120 W 74 °C max' in llmtop_bench._sensor_line(summary)
+    cpu_only = llmtop_bench.summarize_model([{'category': 'a', 'score': 1.0, 'metrics': {
+        'cpu_power_mean_w': 25.0, 'cpu_temp_max_c': 55.0}}])
+    assert llmtop_bench._power_w(cpu_only) == 25.0 and llmtop_bench._temp_c(cpu_only) == 55.0
+    none = llmtop_bench.summarize_model([{'category': 'a', 'score': 1.0, 'metrics': {}}])
+    assert llmtop_bench._power_w(none) is None and llmtop_bench._sensor_line(none).endswith('n/a')
 
 
 def test_bench_shared_rapl_reader_is_not_stopped_per_run():

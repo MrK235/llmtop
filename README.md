@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.12** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.13** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.12_all.deb
+sudo apt install ./llmtop_2.5.13_all.deb
 llmtop --version
 ```
 
@@ -336,8 +336,10 @@ Wh (`Q/Wh`) und je Sekunde.
 
 Je Aufgabe: Prompt-/Ausgabetoken, Ladezeit, TTFT, Prefill- und Decode-Rate, Energie
 (J je 1 000 Ausgabetoken, je Quelle ohne Addition überlappender Messbereiche),
-VRAM-Spitze, RAM-Spitze, mittlere CPU-/GPU-Auslastung, GPU-Leistung und maximale
-Temperatur. Je Modell: Medianwerte, Kaltstart, Anteil im VRAM (`/api/ps`),
+VRAM-Spitze, RAM-Spitze, mittlere CPU-/GPU-Auslastung, GPU- und CPU-Leistung sowie
+maximale GPU- und CPU-Temperatur. Je Modell: Medianwerte (Leistung) und Höchstwerte
+(Temperatur), angezeigt als Spalten `Watt` und `°C` (GPU, ersatzweise CPU; in der
+Weboberfläche zeigt der Tooltip beide), Kaltstart, Kaltstart, Anteil im VRAM (`/api/ps`),
 Quantisierung und Größe. Fehlende Sensoren oder Rechte bleiben `n/a`.
 
 ### Judge (optional)

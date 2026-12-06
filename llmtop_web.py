@@ -1824,11 +1824,17 @@ function settingsText(op) {
   return parts.filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => `${k} ${v}`).join(" · ");
 }
 const BCOLS = [["model", "Modell"], ["quality", "Qualität", 1], ["judge", "Judge", 1], ["tps", "Tok/s", 1], ["ttft", "TTFT", 1], ["prefill", "Prefill/s", 1],
-  ["load", "Laden", 1], ["j1k", "J/1k", 1], ["vram", "VRAM", 1], ["gpu", "GPU %", 1], ["qwh", "Q/Wh", 1]];
+  ["load", "Laden", 1], ["j1k", "J/1k", 1], ["power", "Watt", 1], ["temp", "°C", 1], ["vram", "VRAM", 1], ["gpu", "GPU %", 1], ["qwh", "Q/Wh", 1]];
+const pick = (a, b) => isNum(a) ? a : isNum(b) ? b : null;
+function sensorTip(s, kind) {
+  const f = (v, u) => isNum(v) ? v.toFixed(0) + u : "n/a";
+  return kind === "power" ? `GPU ${f(s.gpu_power_med_w, " W")} · CPU ${f(s.cpu_power_med_w, " W")} (Median der Aufgaben-Mittel)`
+    : `GPU ${f(s.gpu_temp_max_c, " °C")} · CPU ${f(s.cpu_temp_max_c, " °C")} (Höchstwert)`;
+}
 function bval(m, k) {
   const s = m.summary || {};
   return {model: m.model, quality: s.quality, judge: s.judge, tps: s.decode_tps_med, ttft: s.ttft_med_s, prefill: s.prefill_tps_med,
-    load: (m.cold || {}).load_s, j1k: s.j_per_1k_out_med, vram: m.vram_peak_mb, gpu: m.offload_gpu_pct, qwh: s.quality_per_wh}[k];
+    load: (m.cold || {}).load_s, j1k: s.j_per_1k_out_med, power: pick(s.gpu_power_med_w, s.cpu_power_med_w), temp: pick(s.gpu_temp_max_c, s.cpu_temp_max_c), vram: m.vram_peak_mb, gpu: m.offload_gpu_pct, qwh: s.quality_per_wh}[k];
 }
 function renderResult() {
   const D = S.bench.detail; if (!D) return;
@@ -1849,6 +1855,8 @@ function renderResult() {
       quality: `<span class="c-${qualCls(s.quality)}">${fx(s.quality, 1)}</span><span class="mini"><span class="bg-${qualCls(s.quality)}" style="width:${s.quality || 0}%"></span></span>${dq}`,
       judge: fx(s.judge, 1), tps: `<span class="c-${rateCls(s.decode_tps_med)}">${fx(s.decode_tps_med, 1)}</span>${dt}`, ttft: secs(s.ttft_med_s),
       prefill: isNum(s.prefill_tps_med) ? tok(s.prefill_tps_med) : "–", load: secs((m.cold || {}).load_s), j1k: fx(s.j_per_1k_out_med, 0),
+      power: `<span title="${esc(sensorTip(s, "power"))}">${fx(pick(s.gpu_power_med_w, s.cpu_power_med_w), 0)}</span>`,
+      temp: `<span class="c-${tempCls(pick(s.gpu_temp_max_c, s.cpu_temp_max_c))}" title="${esc(sensorTip(s, "temp"))}">${fx(pick(s.gpu_temp_max_c, s.cpu_temp_max_c), 0)}</span>`,
       vram: isNum(m.vram_peak_mb) ? (m.vram_peak_mb / 1024).toFixed(1) + " G" : "–", gpu: `<span class="c-${offCls(m.offload_gpu_pct)}">${fx(m.offload_gpu_pct, 0)}</span>`, qwh: fx(s.quality_per_wh, 0)};
     return cols.map(([k, , n]) => `<td class="${n ? "n" : ""}">${out[k]}</td>`).join("");
   };
@@ -1904,7 +1912,8 @@ function showTask(m, t) {
     ["Judge", t.judge ? `${fx(t.judge.score * 100, 0)} – ${t.judge.reason || ""}` : t.judge_error ? "Fehler: " + t.judge_error : null], ["Prompt-Tokens", tok(x.prompt_tokens)], ["Ausgabe-Tokens", tok(x.output_tokens)],
     ["Tok/s", fx(x.decode_tps, 1)], ["Prefill/s", fx(x.prefill_tps, 0)], ["TTFT", secs(x.first_token_duration_s)], ["Wandzeit", secs(x.wall_s)],
     ["Energie", isNum(x.energy_j) ? x.energy_j.toFixed(0) + " J" : null], ["CPU Ø", fx(x.cpu_mean_pct, 0, " %")], ["GPU Ø", fx(x.gpu_util_mean_pct, 0, " %")],
-    ["VRAM-Spitze", isNum(x.vram_peak_mb) ? x.vram_peak_mb + " MiB" : null], ["Temp max", fx(x.temp_max_c, 1, " °C")]]
+    ["VRAM-Spitze", isNum(x.vram_peak_mb) ? x.vram_peak_mb + " MiB" : null], ["GPU Power Ø", fx(x.gpu_power_mean_w, 0, " W")], ["CPU Power Ø", fx(x.cpu_power_mean_w, 0, " W")],
+    ["GPU Temp max", fx(x.temp_max_c, 1, " °C")], ["CPU Temp max", fx(x.cpu_temp_max_c, 1, " °C")]]
     .filter(([, v]) => v !== null && v !== undefined && v !== "" && v !== "–");
   openDrawer("Aufgabe " + t.task_id, `<dl class="kv">${kv.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
     <h3 class="c-cyan" style="font-size:12px;letter-spacing:.08em;text-transform:uppercase;margin:16px 0 6px">Antwort</h3>

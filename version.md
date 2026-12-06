@@ -17,6 +17,12 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.13 — 06.12.2026
+
+- Benchmark: Leistung und Temperatur werden je Modell angezeigt, soweit Sensoren vorhanden sind. Der Systemsampler erfasst zusätzlich CPU-Power und CPU-Temperatur; die Zusammenfassung enthält `gpu_power_med_w`, `cpu_power_med_w`, `gpu_temp_max_c` und `cpu_temp_max_c` (Median der Aufgaben-Mittelwerte beziehungsweise Höchstwert).
+- Weboberfläche und curses-Ansicht: neue Spalten „Watt“ und „°C“ (GPU, ersatzweise CPU; sortierbar, Tooltip zeigt beide), Aufgabendetails mit GPU-/CPU-Power und -Temperatur, Modelldetail mit eigener Zeile. In der curses-Tabelle stehen die Spalten ganz rechts und fallen bei schmalen Terminals zuerst weg.
+- Tests: Zusammenfassung mit CPU-Ersatzwerten, Sensorzeile, Sampler-Schlüssel.
+
 ### 2.5.12 — 06.12.2026
 
 - Benchmark: Denkeinstellung modellabhängig (`think_plan()` in `llmtop_bench.py`). Modelle ohne Denkfähigkeit erhalten kein `think` mehr (zuvor HTTP-400-Abbrüche), gpt-oss wird bei „aus“ auf `low` gesetzt, bei HTTP 400 folgt eine Wiederholung ohne `think`.
