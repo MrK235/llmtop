@@ -1091,12 +1091,54 @@ class _MockOllama:
                             ['completion', 'tools', 'thinking'])
                     self._send({'capabilities': caps, 'model_info': {'test.context_length': 32768}})
                 elif self.path == '/api/generate':
-                    outer.loaded.discard(model)
+                    if body.get('keep_alive') == 0:
+                        outer.loaded.discard(model)
+                    elif model in outer.behaviors:
+                        outer.loaded.add(model)
+                    else:
+                        self._send({'error': f"model '{model}' not found"}, 404)
+                        return
                     self._send({'done': True})
                 elif self.path == '/api/chat':
                     self._chat(body, behavior)
+                elif self.path == '/api/copy':
+                    if body['source'] not in outer.behaviors:
+                        self._send({'error': 'not found'}, 404)
+                        return
+                    outer.behaviors[body['destination']] = outer.behaviors[body['source']]
+                    self._send({})
+                elif self.path == '/api/create':
+                    if body.get('from') not in outer.behaviors:
+                        self._send({'error': 'base not found'}, 404)
+                        return
+                    outer.behaviors[model] = outer.behaviors[body['from']]
+                    self._send({'status': 'success'})
+                elif self.path == '/api/pull':
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/x-ndjson')
+                    self.end_headers()
+                    if model.startswith('fehlt'):
+                        lines = [{'status': 'pulling manifest'}, {'error': 'pull model manifest: file does not exist'}]
+                    else:
+                        lines = [{'status': 'pulling manifest'}] + [
+                            {'status': 'pulling abc', 'digest': 'sha256:abc', 'total': 1000, 'completed': c}
+                            for c in (0, 500, 1000)] + [{'status': 'verifying sha256 digest'}, {'status': 'success'}]
+                        outer.behaviors[model] = 'good'
+                    for line in lines:
+                        self.wfile.write(json.dumps(line).encode() + b'\n')
+                        self.wfile.flush()
                 else:
                     self._send({}, 404)
+
+            def do_DELETE(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                outer.requests.append((self.path, body))
+                if self.path == '/api/delete' and body.get('model') in outer.behaviors:
+                    del outer.behaviors[body['model']]
+                    outer.loaded.discard(body['model'])
+                    self._send({})
+                else:
+                    self._send({'error': f"model '{body.get('model')}' not found"}, 404)
 
             def _chat(self, body, behavior):
                 if body.get('stream') is False and 'format' in body:
@@ -2602,6 +2644,95 @@ def test_web_page_functions_are_defined():
     # Modellparameter liegen eingeklappt unter "Erweiterte Einstellungen"
     adv = page[page.index('<details class="adv" id="adv">'):page.index('</details>')]
     assert 'Erweiterte Einstellungen' in adv and 'id="bench-params"' in adv and ' open' not in adv.split('>')[0]
+
+
+def test_web_ollama_admin_models_load_copy_create_delete():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        call = web['call']
+        status, body = call('/api/ollama/models')
+        assert status == 200 and [m['name'] for m in body['models']] == ['gut:1b']
+        assert body['models'][0]['loaded'] is False and body['total_size'] == 1000
+        assert call('/api/ollama/load', {'model': 'gut:1b', 'keep_alive': '-1'})[0] == 200
+        assert ('/api/generate', {'model': 'gut:1b', 'keep_alive': -1, 'stream': False}) in mock.requests
+        assert call('/api/ollama/models')[1]['models'][0]['loaded'] is True
+        assert call('/api/ollama/unload', {'model': 'gut:1b'})[0] == 200 and not mock.loaded
+        assert call('/api/ollama/load', {'model': 'gut:1b', 'keep_alive': 'ewig'})[0] == 400
+        assert call('/api/ollama/copy', {'source': 'gut:1b', 'destination': 'gut:kopie'})[0] == 200
+        status, body = call('/api/ollama/create', {'model': 'gut:ctx', 'from': 'gut:1b',
+                                                   'parameters': {'num_ctx': '16384', 'temperature': '0.2', 'top_k': ''},
+                                                   'system': 'Antworte knapp.'})
+        assert status == 200 and body['parameters'] == {'num_ctx': 16384, 'temperature': 0.2}
+        create = [b for p, b in mock.requests if p == '/api/create'][-1]
+        assert create == {'model': 'gut:ctx', 'from': 'gut:1b', 'stream': False,
+                          'parameters': {'num_ctx': 16384, 'temperature': 0.2}, 'system': 'Antworte knapp.'}
+        assert call('/api/ollama/create', {'model': 'gut:x', 'from': 'gut:1b', 'parameters': {'num_ctx': 10}})[0] == 400
+        assert call('/api/ollama/create', {'model': 'gut:x', 'from': 'gut:1b', 'parameters': {'evil': 1}})[0] == 400
+        assert call('/api/ollama/create', {'model': 'gut:x', 'from': 'gut:1b'})[0] == 400
+        assert call('/api/ollama/delete', {'model': 'gut:kopie'})[0] == 200
+        assert sorted(mock.behaviors) == ['gut:1b', 'gut:ctx']
+        status, body = call('/api/ollama/delete', {'model': 'gibtsnicht:1b'})
+        assert status == 400 and '404' in body['error']
+        assert call('/api/ollama/delete', {'model': '../etc'})[0] == 400
+        assert call('/api/ollama/delete', {'model': 'gut:1b'}, token=False)[0] == 403
+        status, body = call('/api/ollama/show?model=gut:1b')
+        assert status == 200 and 'thinking' in body['capabilities'] and body['model_info'] == {'test.context_length': 32768}
+        # Während eines Benchmarks sind Löschen, Laden und Entladen gesperrt.
+        web['app'].bench.state['running'] = True
+        try:
+            assert call('/api/ollama/delete', {'model': 'gut:ctx'})[0] == 409
+            assert call('/api/ollama/models')[1]['bench_running'] is True
+        finally:
+            web['app'].bench.state['running'] = False
+
+
+def test_web_ollama_admin_pull_progress_and_error():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        call = web['call']
+        assert call('/api/ollama/pull', {'model': 'neu:1b'})[0] == 202
+        assert call('/api/ollama/pull', {'model': 'fehlt:1b'})[0] == 202
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            jobs = {j['model']: j for j in call('/api/ollama/pulls')[1]['pulls']}
+            if all(j['state'] not in ('running', 'cancelling') for j in jobs.values()):
+                break
+            time.sleep(0.05)
+        assert jobs['neu:1b']['state'] == 'done' and jobs['neu:1b']['completed'] == jobs['neu:1b']['total'] == 1000
+        assert jobs['fehlt:1b']['state'] == 'error' and 'does not exist' in jobs['fehlt:1b']['error']
+        assert 'neu:1b' in [m['name'] for m in call('/api/ollama/models')[1]['models']]
+        assert call('/api/ollama/pull', {'model': 'a b'})[0] == 400
+        assert call('/api/ollama/pull/clear', {})[0] == 200 and call('/api/ollama/pulls')[1]['pulls'] == []
+
+
+def test_ollama_server_config_sources():
+    import llmtop_sources as sources
+    with tempfile.TemporaryDirectory() as tmp:
+        unit_dir = Path(tmp, 'etc/systemd/system')
+        (unit_dir / 'ollama.service.d').mkdir(parents=True)
+        (unit_dir / 'ollama.service').write_text('[Service]\nEnvironment="OLLAMA_HOST=0.0.0.0:11434"\n')
+        env_file = Path(tmp, 'ollama.env')
+        env_file.write_text('# Kommentar\nOLLAMA_KV_CACHE_TYPE=q8_0\nOLLAMA_EXTRA=1\n')
+        (unit_dir / 'ollama.service.d/override.conf').write_text(
+            f'[Service]\nEnvironment="OLLAMA_FLASH_ATTENTION=1" "OLLAMA_KEEP_ALIVE=-1"\nEnvironmentFile=-{env_file}\n')
+        systemd = sources._systemd_ollama_config(root=tmp, home=tmp)
+        saved = (sources._docker_ollama_config, sources._process_ollama_config, sources._systemd_ollama_config)
+        try:
+            sources._docker_ollama_config = lambda: None
+            sources._process_ollama_config = lambda: None
+            sources._systemd_ollama_config = lambda: systemd
+            cfg = sources.ollama_server_config('http://127.0.0.1:11434')
+        finally:
+            sources._docker_ollama_config, sources._process_ollama_config, sources._systemd_ollama_config = saved
+        values = {s['name']: s['value'] for s in cfg['settings']}
+        assert cfg['local'] and cfg['source']['kind'] == 'systemd' and cfg['source']['scope'] == 'system'
+        assert values['OLLAMA_HOST'] == '0.0.0.0:11434' and values['OLLAMA_FLASH_ATTENTION'] == '1'
+        assert values['OLLAMA_KEEP_ALIVE'] == '-1' and values['OLLAMA_KV_CACHE_TYPE'] == 'q8_0'
+        assert values['OLLAMA_NUM_PARALLEL'] is None and cfg['other'] == ['OLLAMA_EXTRA']
+    remote = sources.ollama_server_config('http://192.0.2.10:11434')
+    assert remote['local'] is False and remote['source'] is None
+    assert sources.keep_alive_value('-1') == -1 and sources.keep_alive_value('10m') == '10m'
+    for bad in ('a b', '../x', 'x:', '', 'x//y', None):
+        assert not sources.valid_model_name(bad), bad
+    assert sources.valid_model_name('hf.co/user/repo:Q4_K_M') and sources.valid_model_name('qwen3:8b')
 
 
 def test_web_cli_options_require_web():

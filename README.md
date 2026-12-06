@@ -8,11 +8,11 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.16** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.17** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
-Text-Snapshot; `--web` stellt dieselben Daten samt Benchmark als lokale
+Text-Snapshot; `--web` stellt dieselben Daten samt Benchmark und Ollama-Verwaltung als lokale
 Weboberfläche bereit. Run-Daten bleiben datensparsam: Prompts, Antworten und Tooldaten
 werden nicht gespeichert. Einzige Ausnahme sind die gekürzten Antworten auf die
 festen Benchmark-Aufgaben in `bench.jsonl` (siehe [Benchmark](#benchmark-für-lokale-modelle)).
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.16_all.deb
+sudo apt install ./llmtop_2.5.17_all.deb
 llmtop --version
 ```
 
@@ -96,7 +96,7 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--bench-list` | gespeicherte Benchmark-Sitzungen auflisten |
 | `--bench-show ID` | Bericht einer Sitzung ausgeben (`last` oder ID-Präfix) |
 | `--bench-rejudge ID` | gespeicherte Antworten nachträglich mit `--bench-judge` bewerten |
-| `--web` | lokale Weboberfläche mit Monitor, Runs und Benchmark starten (siehe [Weboberfläche](#weboberfläche)) |
+| `--web` | lokale Weboberfläche mit Monitor, Runs, Benchmark und Ollama-Verwaltung starten (siehe [Weboberfläche](#weboberfläche)) |
 | `--web-bind ADRESSE` | Bind-Adresse der Weboberfläche; Standard `127.0.0.1` |
 | `--web-port PORT` | Port der Weboberfläche; Standard `11436` (`0` wählt einen freien Port) |
 | `--collector` | lokalen Collector als blockierenden Dienst starten |
@@ -409,6 +409,7 @@ Grün/Gelb/Rot für Temperatur und Status) in einem hellen und dunklen Modus.
 | Monitor (`1`) | nur aktuelle Daten, keine vergangenen Runs: Panel **Status** mit den aktuellen Werten als Balken (CPU, CPU-Power, Temperatur, RAM, jede GPU mit Last, VRAM, Temperatur und Power); Panel **Aktueller Run** mit Kennzahlen (Laufzeit, TTFT, Prompt, Ausgabe, Tok/s, Kontext, Energie) und Liniendiagrammen über die Laufzeit des Runs (Ausgabe-Tokens, Tok/s, GPU-Last, Leistung GPU+CPU), bei mehreren aktiven Runs umschaltbar; geladene Ollama-Modelle mit VRAM-/RAM-Aufteilung und Entladezeit; Panel **Verlauf** über die volle Breite mit Liniendiagrammen der letzten zwei Minuten (CPU-Last, RAM, GPU-Last, VRAM, CPU-/GPU-Power, CPU-/GPU-Temperatur; nur vorhandene Quellen, feste Skalen) |
 | Runs (`2`) | sortier- und filterbare Run-History (bis 500 Runs) mit Kennzahlen zu Tokens, Kontext, Tok/s, Prefill, TTFT, Dauer und Energie, gruppiert wie in der TUI; Klick auf einen Run öffnet alle Details |
 | Benchmark (`3`, `b`) | Ergebnisliste links (mit „+ Neuer Lauf“ und laufendem Benchmark; Sitzungen nach Tagen gruppiert, je Sitzung Uhrzeit, Profil, Suite-ID, Status, die besten drei Modelle mit Qualitätsbalken, Qualität und Tok/s, Aufgaben, Modellzahl, Dauer, Judge, Hinweise und angepasste Parameter), Hauptbereich mit drei Ansichten: **Neuer Lauf** (Modelltabelle mit Parametergröße, Quantisierung, Größe, maximalem Kontext, Fähigkeiten und VRAM-Hinweis; Aufgaben und Ablauf; Modellparameter eingeklappt unter **Erweiterte Einstellungen**, die Kopfzeile nennt geänderte Werte auch im geschlossenen Zustand; Laufzeitschätzung), **Laufender Benchmark** (Fortschritt, Aufgabenprotokoll, Sensoren, Abbrechen) und **Ergebnis** (sortierbare Rangliste, Vergleich zur vorherigen Sitzung gleicher Suite, verwendete Modellparameter, Kategorie-Matrix, Aufgabendetails samt gespeicherter Antwort; „Einstellungen übernehmen“ lädt Modelle, Aufgaben und Parameter in einen neuen Lauf) |
+| Ollama (`4`) | Verwaltung des Ollama-Servers: Kennzahlen (Modelle, belegter und freier Speicher, geladene Modelle), sortier- und filterbare Modelltabelle mit Fähigkeiten, Familie, Parametergröße, Quantisierung, Größe, maximalem Kontext und Ladezustand; **Herunterladen** per Name (`/api/pull`, mit Fortschritt, Rate, Restzeit und Abbrechen), **Laden** mit wählbarem `keep_alive` und **Entladen**, **Löschen** (mit Rückfrage); Klick auf ein Modell zeigt Details aus `/api/show` (Metadaten, Parameter, System-Prompt, Template, Modelfile, Lizenz), **Kopieren** unter neuem Namen und **Variante erstellen** (`/api/create` mit eigenen Parametern wie `num_ctx`, `temperature`, `num_gpu` und optionalem System-Prompt). Panel **Konfiguration**: Umgebungsvariablen des Servers (`OLLAMA_KEEP_ALIVE`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE` u. a.) samt Standardwert und Erklärung; geänderte Werte ergeben ein Snippet für Docker Compose, `docker run` oder `systemctl edit` |
 
 Sensoren werden jede Sekunde, Ollama alle zwei Sekunden in eigenen Threads
 gelesen. Wie die TUI startet `--web` bei Bedarf den lokalen Collector, damit
@@ -441,6 +442,18 @@ gleichen Einstellungen verglichen werden; die Standardwerte behalten die
 bisherige Suite-ID. Die Sitzung speichert die verwendeten Parameter; die
 Sitzungsliste markiert angepasste Läufe mit „Param.“.
 
+Ollama-Verwaltung: Alle Aktionen laufen über die Ollama-API des mit `--host`
+gewählten Servers. Laden, Entladen und Löschen sind gesperrt, solange ein
+Benchmark aus der Weboberfläche läuft. Ein abgebrochener Download lässt die
+bereits geladenen Teile bei Ollama liegen; ein erneuter Download setzt dort fort.
+Die Serverkonfiguration bietet Ollama nicht per API an. llmtop liest sie nur bei
+lokalem Ollama, in dieser Reihenfolge: laufender Docker-Container mit
+„ollama“ im Image (`docker inspect`, inklusive Compose-Datei und Modell-Volume),
+Umgebung eines lesbaren `ollama serve`-Prozesses (`/proc/<pid>/environ`),
+`Environment=`/`EnvironmentFile=` aus `ollama.service` samt Drop-ins. llmtop
+schreibt keine Konfiguration; geänderte Werte erscheinen als kopierbares
+Snippet, das nach einem Neustart des Dienstes wirkt.
+
 Die Run-History im Bereich Runs gruppiert mit
 derselben Logik wie die TUI: Open WebUI nach Chat-ID, Pi nach Session, Hermes
 nach Lineage beziehungsweise Session, Benchmark-Runs nach Sitzung; Runs ohne
@@ -451,7 +464,7 @@ Gruppensummen und die Tokens je Run als Balkendiagramm (Prompt/Ausgabe).
 
 Schutz: Standardmäßig lauscht der Server nur auf `127.0.0.1`. Anfragen mit
 fremdem `Host`-Header werden abgewiesen (Schutz vor DNS-Rebinding); das Starten
-und Abbrechen eines Benchmarks verlangt das zufällige Sitzungstoken der
+und Abbrechen eines Benchmarks sowie alle Aktionen der Ollama-Verwaltung verlangen das zufällige Sitzungstoken der
 ausgelieferten Seite. Mit `--web-bind 0.0.0.0` ist die Oberfläche bewusst im
 Netzwerk erreichbar, ohne Anmeldung – nur in vertrauenswürdigen Netzen
 verwenden.

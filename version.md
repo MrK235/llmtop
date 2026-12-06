@@ -17,6 +17,13 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.17 — 06.12.2026
+
+- Weboberfläche: neuer Reiter **Ollama** (Taste `4`) zur Verwaltung des Ollama-Servers. Modelle herunterladen (mit Fortschritt, Rate, Restzeit, Abbrechen), laden (wählbares `keep_alive`, Embedding-Modelle über `/api/embed`) und entladen, löschen (mit Rückfrage), kopieren und als Variante mit eigenen Parametern (`num_ctx`, `num_predict`, `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`, `num_gpu`, `num_thread`) und System-Prompt anlegen; Details aus `/api/show`. Laden, Entladen und Löschen sind während eines Benchmarks gesperrt.
+- Panel **Konfiguration**: liest die Umgebungsvariablen des lokalen Ollama aus Docker (`docker inspect`), `/proc/<pid>/environ` oder `ollama.service` samt Drop-ins und erklärt die wichtigsten Variablen mit Standardwert. Änderungen ergeben ein kopierbares Snippet für Docker Compose, `docker run` oder `systemctl edit`; llmtop schreibt selbst nichts.
+- Neue Endpunkte `GET /api/ollama/{models,show,pulls,config}` und `POST /api/ollama/{pull,pull/cancel,pull/clear,delete,copy,create,load,unload}` (Token-geschützt wie der Benchmark).
+- Tests: Verwaltung gegen den Mock-Ollama (Laden, Entladen, Kopieren, Variante, Löschen, Sperre während Benchmark, Download mit Fortschritt und Fehler) sowie das Auslesen der systemd-Konfiguration.
+
 ### 2.5.16 — 06.12.2026
 
 - Weboberfläche, Benchmark-Lauf: Power und Temperatur im Sensorfeld erscheinen als farbige Balken wie CPU, RAM und GPU (Power relativ zur gemeldeten Grenze, ersatzweise 65 W CPU / 115 W GPU; Temperatur nach den Schwellen 70/85 °C).

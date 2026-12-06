@@ -10,7 +10,7 @@ import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.5.16"  # Single Source of Truth; History in version.md
+VERSION = "2.5.17"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -224,7 +224,7 @@ def main(argv=None):
     request_group.add_argument("--bench-list", action="store_true", help="gespeicherte Benchmark-Sitzungen auflisten")
     request_group.add_argument("--bench-show", metavar="ID", help="Ergebnisbericht einer Sitzung ('last' oder ID-Präfix)")
     request_group.add_argument("--bench-rejudge", metavar="ID", help="gespeicherte Antworten einer Sitzung nachträglich mit --bench-judge bewerten")
-    request_group.add_argument("--web", action="store_true", help="lokale Weboberfläche mit Monitor, Runs und Benchmark starten")
+    request_group.add_argument("--web", action="store_true", help="lokale Weboberfläche mit Monitor, Runs, Benchmark und Ollama-Verwaltung starten")
     ap.add_argument("--bench-judge", metavar="MODELL", help="Judge-Modell für offene Aufgaben (getrennt von der Qualität)")
     ap.add_argument("--bench-models", metavar="A,B", help="Modelle für --bench (kommagetrennt oder 'all')")
     ap.add_argument("--bench-categories", metavar="X,Y", help="Kategorien einschränken; Standard alle")

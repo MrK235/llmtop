@@ -1,10 +1,10 @@
 # status.md — llmtop
 
-**Version 2.5.16** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.17** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
-`llmtop --web` stellt Monitor, Run-History und Benchmark als lokale
+`llmtop --web` stellt Monitor, Run-History, Benchmark und Ollama-Verwaltung als lokale
 Weboberfläche bereit (`llmtop_web.py`, Standard `127.0.0.1:11436`). Die Seite ist
 eingebettet und lädt keine externen Ressourcen. Der Server prüft den
 `Host`-Header und verlangt für Benchmark-Start und -Abbruch ein zufälliges
@@ -113,6 +113,17 @@ Modellanzahl, einer Kurzzeile je Run-Quelle und der History-Tabelle; Hilfe und
 Detail-Overlay stehen auch dort zur Verfügung.
 
 ## Weiterhin bekannte Grenzen
+
+- Ollama-Verwaltung (Weboberfläche): Die Serverkonfiguration ist nur bei lokalem
+  Ollama lesbar und nur aus Docker, einem lesbaren Prozess oder systemd-Unit-Dateien;
+  ein systemweiter `ollama serve` unter anderem Benutzer ohne Unit-Datei zeigt nur
+  Standardwerte. Die Standardwerte stammen aus der Ollama-Dokumentation und können
+  je Version abweichen. llmtop ändert die Konfiguration nicht selbst. Ein Abbruch
+  eines Downloads greift erst mit der nächsten Fortschrittszeile von Ollama. Mit
+  `--web-bind 0.0.0.0` kann jeder im Netz Modelle löschen. Geprüft gegen
+  Ollama 0.40.19 in Docker (Kopieren, Variante, Laden/Entladen eines
+  Embedding-Modells, Löschen, fehlgeschlagener Download); ein echter Download
+  wurde nicht ausgeführt.
 
 - Benchmark: Ergebnisse gelten nur für die eigene Hardware, Ollama-Version und
   `suite_id`. Der Faktenanteil ist klein; Trainingsdaten-Kontamination ist nicht

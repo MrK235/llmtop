@@ -1,4 +1,4 @@
-"""Lokale Weboberfläche für llmtop: Monitor, Run-History und Benchmark im Browser.
+"""Lokale Weboberfläche für llmtop: Monitor, Run-History, Benchmark und Ollama-Verwaltung.
 
 Der Server nutzt ausschließlich die Standardbibliothek (`http.server`). Er liest
 dieselben Quellen wie TUI und `--once` und startet Benchmarks über denselben
@@ -559,6 +559,271 @@ class WebBench:
         return state
 
 
+# --------------------------------------------------------- Ollama-Verwaltung --
+# Modelle herunterladen, löschen, kopieren, als Variante mit eigenen Parametern
+# anlegen, laden und entladen; Serverkonfiguration nur lesend (Ollama bietet
+# dafür keine API, das Snippet zum Ändern erzeugt die Seite).
+
+ADMIN_PARAMS = {  # Parameter für Modellvarianten: (Typ, Minimum, Maximum)
+    "num_ctx": (int, 256, 1048576), "num_predict": (int, -2, 1048576),
+    "temperature": (float, 0.0, 2.0), "top_p": (float, 0.0, 1.0), "top_k": (int, 1, 1000),
+    "min_p": (float, 0.0, 1.0), "repeat_penalty": (float, 0.5, 2.0), "seed": (int, -1, 2**31 - 1),
+    "num_gpu": (int, -1, 1000), "num_thread": (int, 1, 1024),
+}
+MAX_PULL_JOBS = 20
+MAX_SYSTEM_PROMPT = 4000
+_SHOW_LIMITS = {"modelfile": 12000, "template": 4000, "license": 3000, "system": 4000, "parameters": 4000}
+
+
+def _meta_value(value):
+    """Kürzt Array-Metadaten (z. B. head_count_kv je Schicht) auf eine Zusammenfassung."""
+    if not isinstance(value, list):
+        return value
+    numbers = [v for v in value if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    if not value:
+        return "[]"
+    if len(numbers) == len(value):
+        low, high = min(numbers), max(numbers)
+        return f"{low} (×{len(value)})" if low == high else f"{low}–{high} ({len(value)} Werte)"
+    return f"{len(value)} Werte"
+
+
+def _clip(text, limit):
+    text = text if isinstance(text, str) else ""
+    return text if len(text) <= limit else text[:limit] + f"\n… ({len(text) - limit} Zeichen gekürzt)"
+
+
+class OllamaAdmin:
+    """Verwaltung des Ollama-Servers für die Weboberfläche (alles über die Ollama-API)."""
+
+    def __init__(self, host, busy=None):
+        self.host = host
+        self.busy = busy or (lambda: False)   # True, solange ein Benchmark läuft
+        self.lock = threading.Lock()
+        self.pulls = {}                       # Modell -> Downloadzustand
+        self._config_cache = (0.0, None)
+
+    @staticmethod
+    def _name(value, field="model"):
+        name = str(value or "").strip()
+        if not llmtop_sources.valid_model_name(name):
+            raise ValueError(f"{field}: ungültiger Modellname")
+        return name
+
+    def _guard_bench(self, action):
+        if self.busy():
+            raise RuntimeError(f"{action} ist während eines Benchmarks gesperrt")
+
+    def models(self):
+        tags = llmtop_sources.http_json(self.host, "/api/tags", timeout=5.0).get("models") or []
+        try:
+            loaded = llmtop_sources.http_json(self.host, "/api/ps", timeout=3.0).get("models") or []
+        except Exception:
+            loaded = []
+        ps = {m.get("name"): m for m in loaded if isinstance(m, dict)}
+        result = []
+        for tag in tags:
+            if not isinstance(tag, dict) or not isinstance(tag.get("name"), str):
+                continue
+            details = tag.get("details") if isinstance(tag.get("details"), dict) else {}
+            run = ps.get(tag["name"])
+            size = run.get("size") if run else None
+            result.append({
+                "name": tag["name"], "size": tag.get("size"), "modified_at": tag.get("modified_at"),
+                "digest": str(tag.get("digest") or "")[:12] or None,
+                "family": details.get("family"), "params": details.get("parameter_size"),
+                "quant": details.get("quantization_level"), "format": details.get("format"),
+                "context_length": details.get("context_length"),
+                "parent": details.get("parent_model") or None,
+                "capabilities": tag.get("capabilities") if isinstance(tag.get("capabilities"), list) else None,
+                "loaded": bool(run), "expires_at": run.get("expires_at") if run else None,
+                "size_vram": run.get("size_vram") if run else None, "loaded_size": size,
+                "loaded_context": run.get("context_length") if run else None,
+            })
+        result.sort(key=lambda m: m["name"])
+        config = self.config(cached=True)
+        models_path = ((config.get("source") or {}).get("models_path")
+                       or next((s["value"] for s in config["settings"] if s["name"] == "OLLAMA_MODELS" and s["value"]), None))
+        disk = llmtop_sources.disk_free(models_path or "~/.ollama/models") if config.get("local") else None
+        return {"models": result, "total_size": sum(m["size"] or 0 for m in result), "disk": disk,
+                "loaded": sum(1 for m in result if m["loaded"]), "bench_running": self.busy()}
+
+    def show(self, name):
+        name = self._name(name)
+        data = llmtop_sources.ollama_request(self.host, "POST", "/api/show", {"model": name}, timeout=10.0)
+        info = data.get("model_info") if isinstance(data.get("model_info"), dict) else {}
+        keep = ("general.architecture", "general.basename", "general.size_label", "general.license",
+                "general.parameter_count", "general.quantization_version")
+        meta = {k: _meta_value(v) for k, v in info.items()
+                if k in keep or k.endswith((".context_length", ".embedding_length", ".block_count",
+                                            ".attention.head_count", ".attention.head_count_kv",
+                                            ".expert_count", ".expert_used_count"))}
+        result = {"name": name, "details": data.get("details") if isinstance(data.get("details"), dict) else {},
+                  "capabilities": data.get("capabilities") if isinstance(data.get("capabilities"), list) else [],
+                  "model_info": dict(sorted(meta.items())), "modified_at": data.get("modified_at")}
+        for key, limit in _SHOW_LIMITS.items():
+            result[key] = _clip(data.get(key), limit)
+        return result
+
+    # Downloads -----------------------------------------------------------
+    def pull(self, name):
+        name = self._name(name)
+        with self.lock:
+            job = self.pulls.get(name)
+            if job and job["state"] in ("running", "cancelling"):
+                raise RuntimeError(f"{name} wird bereits heruntergeladen")
+            done = [k for k, v in self.pulls.items() if v["state"] not in ("running", "cancelling")]
+            for key in done[:max(0, len(self.pulls) - MAX_PULL_JOBS + 1)]:
+                self.pulls.pop(key, None)
+            job = {"model": name, "state": "running", "status": "starte …", "total": 0, "completed": 0,
+                   "rate": None, "error": None, "started": time.time(), "finished": None, "_parts": {}}
+            self.pulls[name] = job
+        threading.Thread(target=self._pull_worker, args=(job,), name="llmtop-pull", daemon=True).start()
+        return self._job_view(job)
+
+    def _pull_worker(self, job):
+        last_t, last_done = time.monotonic(), 0
+        try:
+            for item in llmtop_sources.ollama_stream(self.host, "/api/pull", {"model": job["model"], "stream": True}):
+                if job["state"] == "cancelling":
+                    break
+                if item.get("error"):
+                    raise ValueError(str(item["error"]))
+                with self.lock:
+                    job["status"] = str(item.get("status") or job["status"])[:120]
+                    digest = item.get("digest")
+                    if digest and isinstance(item.get("total"), (int, float)):
+                        job["_parts"][digest] = (item["total"], item.get("completed") or 0)
+                        job["total"] = sum(t for t, _c in job["_parts"].values())
+                        job["completed"] = sum(c for _t, c in job["_parts"].values())
+                    now = time.monotonic()
+                    if now - last_t >= 1.0:
+                        rate = (job["completed"] - last_done) / (now - last_t)
+                        job["rate"] = rate if job["rate"] is None else 0.6 * job["rate"] + 0.4 * rate
+                        last_t, last_done = now, job["completed"]
+                if item.get("status") == "success":
+                    break
+            with self.lock:
+                if job["state"] == "cancelling":
+                    job["state"], job["status"] = "cancelled", "abgebrochen"
+                else:
+                    job["state"], job["status"] = "done", "fertig"
+        except Exception as exc:
+            with self.lock:
+                job["state"], job["error"] = "error", f"{exc}" if isinstance(exc, ValueError) else f"{type(exc).__name__}: {exc}"
+        finally:
+            job["finished"] = time.time()
+
+    def cancel_pull(self, name):
+        name = self._name(name)
+        with self.lock:
+            job = self.pulls.get(name)
+            if not job or job["state"] != "running":
+                return False
+            job["state"], job["status"] = "cancelling", "wird abgebrochen …"
+        return True
+
+    @staticmethod
+    def _job_view(job):
+        return {k: v for k, v in job.items() if not k.startswith("_")}
+
+    def pull_jobs(self):
+        with self.lock:
+            return [self._job_view(j) for j in sorted(self.pulls.values(), key=lambda j: -j["started"])]
+
+    def clear_pulls(self):
+        with self.lock:
+            for key in [k for k, v in self.pulls.items() if v["state"] not in ("running", "cancelling")]:
+                del self.pulls[key]
+
+    # Verwaltung ------------------------------------------------------------
+    def delete(self, name):
+        name = self._name(name)
+        self._guard_bench("Löschen")
+        llmtop_sources.ollama_request(self.host, "DELETE", "/api/delete", {"model": name}, timeout=30.0)
+        return {"deleted": name}
+
+    def copy(self, source, destination):
+        source, destination = self._name(source, "source"), self._name(destination, "destination")
+        if source == destination:
+            raise ValueError("Quelle und Ziel sind gleich")
+        llmtop_sources.ollama_request(self.host, "POST", "/api/copy",
+                                      {"source": source, "destination": destination}, timeout=30.0)
+        return {"copied": destination}
+
+    @staticmethod
+    def parameters(values):
+        params = {}
+        for key, value in (values or {}).items():
+            if value in (None, ""):
+                continue
+            if key not in ADMIN_PARAMS:
+                raise ValueError(f"unbekannter Parameter: {key}")
+            kind, low, high = ADMIN_PARAMS[key]
+            try:
+                number = kind(float(value)) if kind is int and float(value).is_integer() else kind(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"{key}: Zahl erwartet") from None
+            if not low <= number <= high:
+                raise ValueError(f"{key}: erlaubt {low} bis {high}")
+            params[key] = number
+        return params
+
+    def create(self, name, base, parameters=None, system=None):
+        name, base = self._name(name), self._name(base, "from")
+        if name == base:
+            raise ValueError("Die Variante braucht einen eigenen Namen")
+        payload = {"model": name, "from": base, "stream": False}
+        params = self.parameters(parameters)
+        if params:
+            payload["parameters"] = params
+        system = (system or "").strip()
+        if len(system) > MAX_SYSTEM_PROMPT:
+            raise ValueError(f"System-Prompt höchstens {MAX_SYSTEM_PROMPT} Zeichen")
+        if system:
+            payload["system"] = system
+        if not params and not system:
+            raise ValueError("Mindestens einen Parameter oder einen System-Prompt angeben (sonst: Kopieren)")
+        llmtop_sources.ollama_request(self.host, "POST", "/api/create", payload, timeout=300.0)
+        return {"created": name, "parameters": params}
+
+    def load(self, name, keep_alive="-1"):
+        name = self._name(name)
+        self._guard_bench("Laden")
+        keep = llmtop_sources.keep_alive_value(keep_alive if keep_alive not in (None, "") else "-1")
+        try:
+            llmtop_sources.ollama_request(self.host, "POST", "/api/generate",
+                                          {"model": name, "keep_alive": keep, "stream": False}, timeout=300.0)
+        except ValueError as exc:
+            if "does not support generate" not in str(exc):
+                raise
+            # Embedding-Modelle laden über /api/embed
+            llmtop_sources.ollama_request(self.host, "POST", "/api/embed",
+                                          {"model": name, "input": "", "keep_alive": keep}, timeout=300.0)
+        return {"loaded": name, "keep_alive": keep}
+
+    def unload(self, name):
+        name = self._name(name)
+        self._guard_bench("Entladen")
+        try:
+            llmtop_sources.ollama_request(self.host, "POST", "/api/generate",
+                                          {"model": name, "keep_alive": 0, "stream": False}, timeout=60.0)
+        except ValueError as exc:
+            if "does not support generate" not in str(exc):
+                raise
+            llmtop_sources.ollama_request(self.host, "POST", "/api/embed",
+                                          {"model": name, "input": "", "keep_alive": 0}, timeout=60.0)
+        return {"unloaded": name}
+
+    def config(self, cached=False):
+        now = time.monotonic()
+        stamp, value = self._config_cache
+        if value is None or not cached or now - stamp > 30.0:
+            value = llmtop_sources.ollama_server_config(self.host)
+            self._config_cache = (now, value)
+        return value
+
+
 # -------------------------------------------------------------------- HTTP --
 
 def allowed_host_names(bind, port):
@@ -573,7 +838,7 @@ class WebApp:
     """Bündelt Sampler, Benchmark und Zugriffsprüfung für den Handler."""
 
     def __init__(self, host, version, use_nvidia=True, bind=DEFAULT_WEB_BIND, port=DEFAULT_WEB_PORT,
-                 sampler=None, bench=None, collector_status=None):
+                 sampler=None, bench=None, collector_status=None, admin=None):
         self.host = host
         self.version = version
         self.use_nvidia = use_nvidia
@@ -584,6 +849,7 @@ class WebApp:
         self.bench = bench or WebBench(host, use_nvidia)
         self.collector_status = collector_status
         self._history_cache = (0.0, None)
+        self.admin = admin or OllamaAdmin(host, busy=lambda: self.bench.state.get("running", False))
 
     def host_allowed(self, header):
         if self.bind in ("0.0.0.0", "::"):
@@ -675,6 +941,20 @@ def make_handler(app):
                         self._json(200, {"groups": app.grouped_history(limit)})
                     else:
                         self._json(200, {"runs": app.history(limit)})
+                elif path == "/api/ollama/models":
+                    try:
+                        self._json(200, app.admin.models())
+                    except Exception as exc:
+                        self._json(502, {"error": f"Ollama nicht erreichbar: {exc}"})
+                elif path == "/api/ollama/show":
+                    try:
+                        self._json(200, app.admin.show((query.get("model") or [""])[0]))
+                    except ValueError as exc:
+                        self._json(400, {"error": str(exc)})
+                elif path == "/api/ollama/pulls":
+                    self._json(200, {"pulls": app.admin.pull_jobs()})
+                elif path == "/api/ollama/config":
+                    self._json(200, app.admin.config(cached=(query.get("refresh") or ["0"])[0] != "1"))
                 elif path == "/api/bench/options":
                     self._json(200, app.bench.options())
                 elif path == "/api/bench/state":
@@ -735,8 +1015,38 @@ def make_handler(app):
                     self._json(202, {"started": True, "config": config})
             elif path == "/api/bench/cancel":
                 self._json(200, {"cancelled": app.bench.request_cancel()})
+            elif path.startswith("/api/ollama/"):
+                self._admin(path[len("/api/ollama/"):], body)
             else:
                 self._json(404, {"error": "nicht gefunden"})
+
+        def _admin(self, action, body):
+            admin = app.admin
+            actions = {
+                "pull": lambda: (202, admin.pull(body.get("model"))),
+                "pull/cancel": lambda: (200, {"cancelled": admin.cancel_pull(body.get("model"))}),
+                "pull/clear": lambda: (200, {"cleared": admin.clear_pulls() is None}),
+                "delete": lambda: (200, admin.delete(body.get("model"))),
+                "copy": lambda: (200, admin.copy(body.get("source"), body.get("destination"))),
+                "create": lambda: (200, admin.create(body.get("model"), body.get("from"),
+                                                     body.get("parameters"), body.get("system"))),
+                "load": lambda: (200, admin.load(body.get("model"), body.get("keep_alive"))),
+                "unload": lambda: (200, admin.unload(body.get("model"))),
+            }
+            handler = actions.get(action)
+            if handler is None:
+                self._json(404, {"error": "nicht gefunden"})
+                return
+            try:
+                status, value = handler()
+            except RuntimeError as exc:
+                self._json(409, {"error": str(exc)})
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+            except OSError as exc:
+                self._json(502, {"error": f"Ollama nicht erreichbar: {exc}"})
+            else:
+                self._json(status, value)
 
     return Handler
 
@@ -760,8 +1070,8 @@ def serve(host, version, bind=None, port=None, use_nvidia=True, rapl_reader=None
     shown = "localhost" if bind in ("127.0.0.1", "::1") else bind
     print(f"llmtop Web {version} läuft auf http://{shown}:{app.port}/  (Strg-C beendet)", file=out, flush=True)
     if bind not in ("127.0.0.1", "::1", "localhost"):
-        print("Hinweis: Die Oberfläche ist im Netzwerk erreichbar; Benchmarks lassen sich "
-              "von dort starten.", file=out, flush=True)
+        print("Hinweis: Die Oberfläche ist im Netzwerk erreichbar; Benchmarks und die "
+              "Ollama-Verwaltung (auch Löschen) lassen sich von dort bedienen.", file=out, flush=True)
     if ready is not None:
         ready(app, server)
     try:
@@ -1050,7 +1360,36 @@ tr:hover .gd{opacity:1}
 .dh{color:var(--cyan);font-size:12px;letter-spacing:.08em;text-transform:uppercase;margin:16px 0 6px}
 .sym{font-family:var(--mono);width:14px;display:inline-block;text-align:center}
 footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);font-size:12px;font-family:var(--mono)}
-@media (max-width:640px){#bench-result .ph .right .hint{display:none}}
+/* Ollama-Verwaltung */
+.g-adm{grid-template-columns:minmax(0,1fr) 420px;align-items:start}
+@media (max-width:1200px){.g-adm{grid-template-columns:1fr}}
+.pullbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--line)}
+.pullbar input[type=text]{flex:1 1 220px}
+.acts{display:flex;gap:4px;justify-content:flex-end}
+#adm-models td.mono{white-space:normal;min-width:250px}
+@media (max-width:1100px){#adm-models .opt{display:none}}
+.acts .iconbtn{font-size:12px;padding:1px 7px}
+.acts .iconbtn.del:hover{color:var(--red);border-color:var(--red)}
+.job{padding:9px 14px;border-bottom:1px solid var(--line)}
+.job:last-child{border-bottom:0}
+.job .l1{display:flex;gap:8px;align-items:baseline;font-size:12.5px}
+.job .l1 b{font-family:var(--mono);font-weight:600}
+.job .l1 .st{margin-left:auto;font-family:var(--mono);font-size:11.5px;color:var(--faint)}
+.job .progress{margin:6px 0 4px}
+.job .l3{display:flex;gap:12px;font-family:var(--mono);font-size:11.5px;color:var(--faint)}
+.envt td{vertical-align:top;white-space:normal}
+.envt td.nm{font-family:var(--mono);font-size:12px;white-space:nowrap}
+.envt td.cur{font-family:var(--mono);font-size:12px}
+.envt td .h{display:block;color:var(--faint);font-size:11.5px}
+.envt input{width:100%;font-family:var(--mono);font-size:12px}
+.envt tr.chg td.nm{color:var(--cyan)}
+.snip{white-space:pre;font-family:var(--mono);font-size:12px;background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:10px;overflow:auto;margin:6px 0}
+.form .field{grid-template-columns:120px minmax(0,1fr)}
+.form input,.form textarea,.form select{width:100%}
+textarea{background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:6px 8px;font:12px/1.4 var(--mono);color:inherit;resize:vertical}
+.pgrid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
+.pgrid2 .field{grid-template-columns:100px minmax(0,1fr)}
+@media (max-width:640px){#bench-result .ph .right .hint{display:none}.pgrid2{grid-template-columns:1fr}}
 #bench-result .kpis{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}
 @media (max-width:640px){.charts{grid-template-columns:repeat(2,minmax(0,1fr))}.chart{padding:10px}.chart .xa span:nth-child(2){display:none}main{padding:12px}.bar{padding:8px 12px;gap:10px}.status{margin-left:0}.meta{padding-left:0}}
 </style>
@@ -1063,6 +1402,7 @@ footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);f
    <button role="tab" data-tab="monitor" aria-selected="true">Monitor<kbd>1</kbd></button>
    <button role="tab" data-tab="runs" aria-selected="false">Runs<kbd>2</kbd></button>
    <button role="tab" data-tab="bench" aria-selected="false">Benchmark<kbd>3</kbd></button>
+   <button role="tab" data-tab="ollama" aria-selected="false">Ollama<kbd>4</kbd></button>
   </nav>
   <div class="status">
    <span id="st-ollama"><span class="dot"></span>Ollama …</span>
@@ -1180,6 +1520,38 @@ footer{max-width:1440px;margin:0 auto;padding:6px 20px 24px;color:var(--faint);f
   </div>
  </div>
 </section>
+
+<!-- ======================= Ollama-Verwaltung ======================= -->
+<section id="tab-ollama" class="hidden">
+ <div class="grid g-adm">
+  <div class="grid" style="align-content:start">
+   <div class="panel">
+    <div class="kpis" id="adm-kpis"></div>
+    <div class="pullbar">
+     <input type="text" id="pull-name" list="pull-suggest" placeholder="Modell herunterladen, z. B. qwen3:8b oder hf.co/nutzer/repo:Q4_K_M" autocomplete="off" spellcheck="false">
+     <datalist id="pull-suggest"></datalist>
+     <button class="btn primary sm" id="pull-start">Herunterladen</button>
+     <span class="hint">Namen aus der Ollama-Bibliothek (ollama.com/library) oder von Hugging Face</span>
+    </div>
+    <div class="err" id="adm-error" style="padding:0 14px"></div>
+    <div class="toolbar">
+     <input type="search" id="adm-filter" placeholder="Modelle filtern" style="width:220px">
+     <span class="hint" id="adm-count" style="margin-left:auto"></span>
+     <button class="iconbtn" id="adm-reload" title="Liste neu einlesen">neu einlesen</button>
+    </div>
+    <div class="tbl-wrap" id="adm-models"><div class="empty">Lade Modelle …</div></div>
+   </div>
+   <div class="panel hidden" id="adm-pulls-panel">
+    <div class="ph"><h2>Downloads</h2><span class="right"><button class="iconbtn" id="pull-clear">Erledigte entfernen</button></span></div>
+    <div id="adm-pulls"></div>
+   </div>
+  </div>
+  <div class="panel">
+   <div class="ph"><h2>Konfiguration</h2><span class="sub" id="cfg-src"></span><span class="right"><button class="iconbtn" id="cfg-reload">neu lesen</button></span></div>
+   <div id="cfg-body"><div class="empty">Lade Konfiguration …</div></div>
+  </div>
+ </div>
+</section>
 </main>
 
 <aside class="drawer" id="drawer" aria-hidden="true">
@@ -1280,6 +1652,7 @@ function renderCharts(st) {
 
 /* ---------------- Zustand ---------------- */
 const S = {tab: "monitor", status: null, runKey: null, history: [], groups: [], expanded: new Set(), runSort: {col: "finished_at", desc: true}, runSource: "", runFilter: "",
+  adm: {models: null, filter: "", sort: {col: "name", desc: false}, pulls: [], config: null, edits: {}, lastLoad: 0, error: ""},
   bench: {options: null, selected: new Set(), profile: "quick", cats: null, view: null, params: null, paramsRendered: false, judge: null, sessions: [], current: null, detail: null,
           sort: {col: "quality", desc: true}, model: null, state: null, lastRunning: false}};
 
@@ -1287,17 +1660,18 @@ const S = {tab: "monitor", status: null, runKey: null, history: [], groups: [], 
 function setTab(t) {
   S.tab = t;
   $$("nav button").forEach(b => b.setAttribute("aria-selected", String(b.dataset.tab === t)));
-  ["monitor", "runs", "bench"].forEach(x => $("#tab-" + x).classList.toggle("hidden", x !== t));
+  ["monitor", "runs", "bench", "ollama"].forEach(x => $("#tab-" + x).classList.toggle("hidden", x !== t));
   try { localStorage.setItem("llmtop-tab", t); } catch (e) {}
   if (t === "runs") loadHistory();
   if (t === "bench") { if (!S.bench.options) loadBenchOptions(); loadSessions(); pollBench(); }
+  if (t === "ollama") { loadAdmin(); loadPulls(); if (!S.adm.config) loadConfig(); }
 }
 $$("nav button").forEach(b => b.onclick = () => setTab(b.dataset.tab));
 $$("[data-goto]").forEach(b => b.onclick = () => setTab(b.dataset.goto));
 document.addEventListener("keydown", e => {
   if (e.target.matches("input,select,textarea")) return;
   if (e.key === "Escape") return closeDrawer();
-  if (e.key === "1") setTab("monitor"); else if (e.key === "2") setTab("runs"); else if (e.key === "3" || e.key === "b") setTab("bench");
+  if (e.key === "1") setTab("monitor"); else if (e.key === "2") setTab("runs"); else if (e.key === "3" || e.key === "b") setTab("bench"); else if (e.key === "4") setTab("ollama");
 });
 $("#theme").onclick = () => {
   const cur = document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
@@ -1992,6 +2366,195 @@ async function pollBench() {
   updateBenchSummary();
 }
 
+/* ---------------- Ollama-Verwaltung ---------------- */
+// Modelle über die Ollama-API verwalten; Serverkonfiguration nur lesen und als Snippet ausgeben.
+const SUGGEST = ["qwen3:8b", "qwen3:14b", "qwen3:30b-a3b", "gemma3:12b", "gemma3:27b", "llama3.2:3b", "llama3.1:8b", "mistral-small3.2:24b",
+  "deepseek-r1:14b", "gpt-oss:20b", "phi4:14b", "nomic-embed-text", "bge-m3"];
+$("#pull-suggest").innerHTML = SUGGEST.map(n => `<option value="${esc(n)}">`).join("");
+const VARIANT_PARAMS = [["num_ctx", "Kontextfenster in Token", "256"], ["num_predict", "max. Ausgabetokens (-1 = unbegrenzt)", "1"],
+  ["temperature", "Zufälligkeit 0–2", "0.05"], ["top_p", "Nucleus-Sampling 0–1", "0.05"], ["top_k", "Kandidaten je Schritt", "1"],
+  ["min_p", "Mindestwahrscheinlichkeit 0–1", "0.01"], ["repeat_penalty", "Strafe für Wiederholungen", "0.05"], ["seed", "Startwert", "1"],
+  ["num_gpu", "Schichten auf der GPU (-1 = auto)", "1"], ["num_thread", "CPU-Threads", "1"]];
+function admError(msg) { S.adm.error = msg || ""; $("#adm-error").textContent = S.adm.error; $("#adm-error").style.padding = msg ? "8px 14px" : "0 14px"; }
+async function admPost(action, body, okMsg) {
+  try { const r = await api("/api/ollama/" + action, {body}); admError(""); if (okMsg) flash(okMsg); return r; }
+  catch (e) { admError(e.message); return null; }
+}
+function flash(msg) { $("#adm-count").textContent = msg; S.adm.flashUntil = Date.now() + 4000; }
+async function loadAdmin() {
+  S.adm.lastLoad = Date.now();
+  try { S.adm.models = await api("/api/ollama/models"); if (/nicht erreichbar/.test(S.adm.error)) admError(""); }
+  catch (e) { S.adm.models = null; admError(e.message); }
+  renderAdmin();
+}
+const ADM_COLS = [["name", "Modell"], ["family", "Familie", "opt"], ["params", "Param."], ["quant", "Quant.", "opt"], ["size", "Größe", "n"],
+  ["context_length", "Kontext", "n opt"], ["modified_at", "Geändert", "opt"], ["loaded", "Status"]];
+function renderAdmin() {
+  const d = S.adm.models;
+  if (!d) { $("#adm-models").innerHTML = `<div class="empty c-red">Modellliste nicht verfügbar.</div>`; $("#adm-kpis").innerHTML = ""; return; }
+  const disk = d.disk;
+  $("#adm-kpis").innerHTML = [["Modelle", d.models.length], ["Belegt", bytes(d.total_size)], ["Geladen", d.loaded],
+    ["Frei", disk ? bytes(disk.free) + `<small>von ${bytes(disk.total)}</small>` : "–"]].map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
+  $$("#adm-kpis .kpi")[3].title = disk ? "Dateisystem unter " + disk.path : "Speicherort unbekannt oder Ollama nicht lokal";
+  const f = S.adm.filter.toLowerCase(), sort = S.adm.sort;
+  const ms = d.models.filter(m => !f || m.name.toLowerCase().includes(f) || String(m.family || "").toLowerCase().includes(f));
+  ms.sort((a, b) => { const x = a[sort.col] ?? "", y = b[sort.col] ?? ""; const c = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), "de", {numeric: true}); return sort.desc ? -c : c; });
+  if (!S.adm.flashUntil || Date.now() > S.adm.flashUntil) $("#adm-count").textContent = ms.length === d.models.length ? "" : `${ms.length} von ${d.models.length}`;
+  if (!ms.length) { $("#adm-models").innerHTML = `<div class="empty">${d.models.length ? "Kein Modell passt zum Filter." : "Keine Modelle installiert – oben einen Namen eingeben und herunterladen."}</div>`; return; }
+  const lock = d.bench_running ? ` disabled title="während eines Benchmarks gesperrt"` : "";
+  const head = ADM_COLS.map(([k, l, c]) => `<th class="sort${c ? " " + c : ""}${sort.col === k ? " active" : ""}" data-k="${k}">${l}${sort.col === k ? (sort.desc ? " ↓" : " ↑") : ""}</th>`).join("") + `<th></th>`;
+  $("#adm-models").innerHTML = `<table><thead><tr>${head}</tr></thead><tbody>` + ms.map(m => {
+    const gp = m.loaded && m.loaded_size ? 100 * (m.size_vram || 0) / m.loaded_size : null;
+    const st = m.loaded ? `<span class="c-${offCls(gp)}" title="geladen · ${fx(gp, 0)} % im VRAM · ${esc(unloadText(m.expires_at))}">● ${fx(gp, 0)} % GPU</span>` : `<span class="c-dim">–</span>`;
+    return `<tr class="click" data-n="${esc(m.name)}"><td class="mono">${esc(m.name)}${(m.capabilities || []).filter(c => c !== "completion").map(c => ` <span class="cap">${esc(c)}</span>`).join("")}</td>
+      <td class="opt">${esc(m.family || "–")}</td><td>${esc(m.params || "–")}</td><td class="opt">${esc(m.quant || "–")}</td><td class="n">${bytes(m.size)}</td>
+      <td class="n opt">${isNum(m.context_length) ? tok(m.context_length) : "–"}</td><td class="opt">${when(m.modified_at)}</td><td>${st}</td>
+      <td><div class="acts">${m.loaded ? `<button class="iconbtn" data-a="unload"${lock}>Entladen</button>` : `<button class="iconbtn" data-a="load"${lock}>Laden</button>`}
+        <button class="iconbtn del" data-a="delete"${lock}>Löschen</button></div></td></tr>`;
+  }).join("") + `</tbody></table>`;
+  $$("#adm-models th.sort").forEach(th => th.onclick = () => { const k = th.dataset.k; S.adm.sort = {col: k, desc: sort.col === k ? !sort.desc : ["size", "modified_at", "loaded", "context_length"].includes(k)}; renderAdmin(); });
+  $$("#adm-models tr.click").forEach(tr => tr.onclick = e => {
+    const name = tr.dataset.n, a = e.target.closest("button")?.dataset.a;
+    if (a) { e.stopPropagation(); modelAction(a, name, e.target); } else showModel(name);
+  });
+}
+async function modelAction(a, name, btn) {
+  if (a === "delete" && !confirm(`Modell „${name}“ wirklich löschen?\n\nDie Dateien werden entfernt; gemeinsam genutzte Schichten bleiben für andere Modelle erhalten. Erneut verfügbar nur durch einen neuen Download.`)) return;
+  if (btn) { btn.disabled = true; btn.textContent = {load: "lädt …", unload: "entlädt …", delete: "löscht …"}[a] || "…"; }
+  const r = await admPost(a, a === "load" ? {model: name, keep_alive: $("#mdl-keep")?.value || "-1"} : {model: name},
+    {load: `${name} geladen`, unload: `${name} entladen`, delete: `${name} gelöscht`}[a]);
+  if (r && a === "delete") closeDrawer();
+  await loadAdmin();
+  if (r && a !== "delete" && $("#drawer").classList.contains("open") && S.adm.detail === name) showModel(name);
+}
+async function showModel(name) {
+  S.adm.detail = name;
+  openDrawer(name, `<div class="empty">Lade Details …</div>`);
+  let m; try { m = await api("/api/ollama/show?model=" + encodeURIComponent(name)); } catch (e) { $("#drawer-body").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  if (S.adm.detail !== name) return;
+  const row = (S.adm.models?.models || []).find(x => x.name === name) || {};
+  const det = m.details || {}, lock = S.adm.models?.bench_running ? " disabled" : "";
+  const kv = [["Familie", det.family], ["Parameter", det.parameter_size], ["Quantisierung", det.quantization_level], ["Format", det.format],
+    ["Größe", bytes(row.size)], ["Digest", row.digest], ["Basis", det.parent_model], ["Geändert", whenLong(m.modified_at)], ["Fähigkeiten", (m.capabilities || []).join(", ")]]
+    .concat(Object.entries(m.model_info || {}).map(([k, v]) => [k, typeof v === "number" && v >= 1e9 ? (v / 1e9).toFixed(1) + "B" : typeof v === "number" && v >= 1e6 ? tok(v) : v]))
+    .filter(([, v]) => v !== undefined && v !== null && v !== "" && v !== "–");
+  const pre = (t, s) => s ? `<h3 class="dh">${t}</h3><div class="answer">${esc(s)}</div>` : "";
+  $("#drawer-body").innerHTML = `
+    <div class="acts" style="justify-content:flex-start;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+      ${row.loaded ? `<button class="btn sm" id="mdl-unload"${lock}>Entladen</button>` : `<button class="btn sm" id="mdl-load"${lock}>Laden</button>
+      <select id="mdl-keep" title="keep_alive beim Laden"><option value="-1">dauerhaft</option><option value="5m">5 min</option><option value="30m">30 min</option><option value="1h">1 h</option><option value="4h">4 h</option></select>`}
+      <button class="btn sm danger" id="mdl-delete" style="margin-left:auto"${lock}>Löschen</button></div>
+    ${row.loaded ? `<div class="hint" style="margin-bottom:8px">Geladen · ${bytes(row.size_vram)} VRAM von ${bytes(row.loaded_size)} · ctx ${row.loaded_context ?? "–"} · ${esc(unloadText(row.expires_at))}</div>` : ""}
+    <dl class="kv">${kv.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+    <h3 class="dh">Kopieren</h3>
+    <div class="form"><div class="field"><span>Neuer Name</span><input type="text" id="cp-name" value="${esc(name.split(":")[0] + ":kopie")}" spellcheck="false"></div></div>
+    <button class="btn sm" id="cp-go">Kopie anlegen</button>
+    <h3 class="dh">Variante mit eigenen Parametern</h3>
+    <div class="hint" style="margin-bottom:6px">Legt ein neues Modell auf derselben Basis an (keine zusätzlichen Gewichte). Leere Felder übernehmen den Wert des Modells.</div>
+    <div class="form"><div class="field"><span>Name</span><input type="text" id="var-name" value="${esc(name.split(":")[0] + ":custom")}" spellcheck="false"></div></div>
+    <div class="pgrid2 form">${VARIANT_PARAMS.map(([k, h, st]) => `<div class="field" title="${esc(h)}"><span>${k}</span><input type="number" step="${st}" data-p="${k}" placeholder="${esc(paramFromModelfile(m.parameters, k))}"></div>`).join("")}</div>
+    <div class="form"><div class="field" style="align-items:start"><span>System-Prompt</span><textarea id="var-system" rows="3" maxlength="4000" placeholder="${esc((m.system || "").slice(0, 120) || "optional")}"></textarea></div></div>
+    <button class="btn sm primary" id="var-go">Variante erstellen</button> <span class="err" id="var-err"></span>
+    ${pre("Parameter", m.parameters)}${pre("System", m.system)}${pre("Template", m.template)}${pre("Modelfile", m.modelfile)}${pre("Lizenz", m.license)}`;
+  const b = id => $("#" + id);
+  if (b("mdl-load")) b("mdl-load").onclick = e => modelAction("load", name, e.target);
+  if (b("mdl-unload")) b("mdl-unload").onclick = e => modelAction("unload", name, e.target);
+  b("mdl-delete").onclick = e => modelAction("delete", name, e.target);
+  b("cp-go").onclick = async () => { const dst = b("cp-name").value.trim(); if (await admPost("copy", {source: name, destination: dst}, `${name} → ${dst} kopiert`)) { await loadAdmin(); showModel(dst); } };
+  b("var-go").onclick = async e => {
+    const parameters = {}; $$("#drawer-body [data-p]").forEach(i => { if (i.value.trim() !== "") parameters[i.dataset.p] = i.value.trim(); });
+    const dst = b("var-name").value.trim(); e.target.disabled = true; e.target.textContent = "erstelle …";
+    try { await api("/api/ollama/create", {body: {model: dst, from: name, parameters, system: b("var-system").value}}); flash(`${dst} erstellt`); await loadAdmin(); showModel(dst); }
+    catch (err) { b("var-err").textContent = err.message; e.target.disabled = false; e.target.textContent = "Variante erstellen"; }
+  };
+}
+function paramFromModelfile(text, key) {
+  const m = String(text || "").match(new RegExp("^" + key + "\\s+(\\S+)", "m"));
+  return m ? m[1] : "";
+}
+async function loadPulls() {
+  try { S.adm.pulls = (await api("/api/ollama/pulls")).pulls || []; } catch (e) { return; }
+  const wasRunning = S.adm.pullsRunning, running = S.adm.pulls.some(j => /running|cancelling/.test(j.state));
+  S.adm.pullsRunning = running;
+  if (wasRunning && !running) loadAdmin();
+  renderPulls();
+}
+const PULL_STATE = {running: ["läuft", "cyan"], cancelling: ["bricht ab", "amber"], cancelled: ["abgebrochen", "amber"], done: ["fertig", "green"], error: ["Fehler", "red"]};
+function renderPulls() {
+  const jobs = S.adm.pulls;
+  $("#adm-pulls-panel").classList.toggle("hidden", !jobs.length);
+  $("#adm-pulls").innerHTML = jobs.map(j => {
+    const pct = j.total ? 100 * j.completed / j.total : (j.state === "done" ? 100 : 0);
+    const [lbl, cls] = PULL_STATE[j.state] || [j.state, "dim"];
+    const eta = j.state === "running" && j.rate > 0 && j.total ? secs((j.total - j.completed) / j.rate) : null;
+    return `<div class="job"><div class="l1"><b>${esc(j.model)}</b><span class="c-${cls}">${lbl}</span><span class="st">${esc(j.error || j.status)}</span>
+      ${j.state === "running" ? `<button class="iconbtn" data-cancel="${esc(j.model)}">Abbrechen</button>` : ""}</div>
+      <div class="progress"><span style="width:${pct.toFixed(1)}%" class="${j.state === "error" ? "bg-red" : ""}"></span></div>
+      <div class="l3"><span>${j.total ? bytes(j.completed) + " / " + bytes(j.total) : ""}</span><span>${j.total ? pct.toFixed(1) + " %" : ""}</span>
+      <span>${j.state === "running" && isNum(j.rate) ? bytes(j.rate) + "/s" : ""}</span><span>${eta ? "noch " + eta : ""}</span></div></div>`;
+  }).join("");
+  $$("#adm-pulls [data-cancel]").forEach(b => b.onclick = async () => { await admPost("pull/cancel", {model: b.dataset.cancel}); loadPulls(); });
+}
+async function startPull() {
+  const name = $("#pull-name").value.trim();
+  if (!name) return;
+  if (await admPost("pull", {model: name})) { $("#pull-name").value = ""; loadPulls(); }
+}
+$("#pull-start").onclick = startPull;
+$("#pull-name").addEventListener("keydown", e => { if (e.key === "Enter") startPull(); });
+$("#pull-clear").onclick = async () => { await admPost("pull/clear", {}); loadPulls(); };
+$("#adm-filter").oninput = e => { S.adm.filter = e.target.value; renderAdmin(); };
+$("#adm-reload").onclick = loadAdmin;
+$("#cfg-reload").onclick = () => loadConfig(true);
+
+async function loadConfig(refresh) {
+  try { S.adm.config = await api("/api/ollama/config" + (refresh ? "?refresh=1" : "")); } catch (e) { $("#cfg-body").innerHTML = `<div class="err pb">${esc(e.message)}</div>`; return; }
+  renderConfig();
+}
+const envQuote = v => /^[A-Za-z0-9._:\/,@+=-]*$/.test(v) ? v : `"${v}"`;
+function configSnippet(c, env) {
+  const src = c.source || {}, entries = Object.entries(env).filter(([, v]) => v !== "");
+  if (!entries.length) return "";
+  if (src.kind === "docker") {
+    const svc = src.compose_service || src.container || "ollama";
+    const lines = src.compose_file
+      ? [`# ${src.compose_file}, Service „${svc}“:`, `    environment:`, ...entries.map(([k, v]) => `      - ${k}=${v}`), "", "# anwenden:", `docker compose -f ${src.compose_file} up -d ${svc}`]
+      : ["# Container mit diesen Variablen neu erstellen:", `docker run ... ${entries.map(([k, v]) => `-e ${k}=${envQuote(v)}`).join(" ")} ${src.image || "ollama/ollama"}`];
+    return lines.join("\n");
+  }
+  const user = src.kind === "systemd" && src.scope === "user";
+  return [`# ${user ? "systemctl --user edit ollama" : "sudo systemctl edit ollama"}`, "[Service]",
+    ...entries.map(([k, v]) => `Environment="${k}=${v}"`), "", "# anwenden:", user ? "systemctl --user restart ollama" : "sudo systemctl restart ollama"].join("\n");
+}
+function renderConfig() {
+  const c = S.adm.config; if (!c) return;
+  const src = c.source;
+  $("#cfg-src").textContent = src ? src.detail : "";
+  const note = !c.local ? `<div class="note">Ollama läuft nicht auf diesem Rechner (${esc(S.status?.host || "")}); die Konfiguration ist von hier nicht lesbar.</div>`
+    : !src ? `<div class="note">Kein Ollama-Dienst gefunden (Docker, systemd oder lesbarer Prozess). Werte unten sind Standardwerte.</div>`
+    : !src.env_readable ? `<div class="note">Die Umgebung des Prozesses ist nicht lesbar (anderer Benutzer). Angezeigt werden Standardwerte.</div>` : "";
+  const env = {}; c.settings.forEach(x => { const e = S.adm.edits[x.name]; const v = e !== undefined ? e : (x.value ?? ""); if (v !== "") env[x.name] = v; });
+  const changed = c.settings.some(x => S.adm.edits[x.name] !== undefined && S.adm.edits[x.name] !== (x.value ?? ""));
+  $("#cfg-body").innerHTML = `<div class="pb">${note}<div class="hint">Ollama liest diese Umgebungsvariablen beim Start. Ändern geht nur über den Dienst bzw. Container; llmtop erzeugt dafür das Snippet und schreibt selbst nichts.${src && src.files ? "<br>Gelesen aus: " + src.files.map(esc).join(", ") : ""}${src && src.models_path ? "<br>Modelle: " + esc(src.models_path) : ""}</div></div>
+    <div class="tbl-wrap"><table class="envt"><thead><tr><th>Variable</th><th>Wert</th></tr></thead><tbody>${c.settings.map(x => {
+      const e = S.adm.edits[x.name], chg = e !== undefined && e !== (x.value ?? "");
+      return `<tr class="${chg ? "chg" : ""}"><td class="nm" title="${esc(x.help)}">${esc(x.name.replace(/^OLLAMA_/, ""))}<span class="h">${x.value != null ? `<span class="c-cyan">gesetzt</span>` : "Standard: " + esc(x.default)}</span></td>
+        <td class="cur"><input type="text" data-env="${esc(x.name)}" value="${esc(e !== undefined ? e : (x.value ?? ""))}" placeholder="${esc(x.default)}" spellcheck="false"><span class="h">${esc(x.help)}</span></td></tr>`;
+    }).join("")}</tbody></table></div>
+    ${c.other && c.other.length ? `<div class="pb hint">Weitere gesetzte Variablen: ${c.other.map(esc).join(", ")}</div>` : ""}
+    <div class="pb"><div class="ph" style="padding:0 0 4px;border:0"><h2>${changed ? "Geänderte Konfiguration" : "Aktuelle Konfiguration"}</h2>
+      <span class="right"><button class="iconbtn" id="cfg-reset"${changed ? "" : " disabled"}>zurücksetzen</button><button class="iconbtn" id="cfg-copy">kopieren</button></span></div>
+      ${Object.keys(env).length ? `<div class="snip" id="cfg-snip">${esc(configSnippet(c, env))}</div>` : `<div class="hint">Keine Variablen gesetzt – alles Standard.</div>`}
+      <div class="hint">Nach dem Neustart des Dienstes sind geladene Modelle entladen; laufende Anfragen brechen ab.</div></div>`;
+  $$("#cfg-body [data-env]").forEach(i => i.onchange = () => {
+    const x = c.settings.find(s => s.name === i.dataset.env), v = i.value.trim();
+    if (v === (x.value ?? "")) delete S.adm.edits[x.name]; else S.adm.edits[x.name] = v;
+    renderConfig();
+  });
+  if ($("#cfg-reset")) $("#cfg-reset").onclick = () => { S.adm.edits = {}; renderConfig(); };
+  $("#cfg-copy").onclick = async () => { const t = $("#cfg-snip")?.textContent || ""; try { await navigator.clipboard.writeText(t); $("#cfg-copy").textContent = "kopiert ✓"; } catch (e) { $("#cfg-copy").textContent = "nicht möglich"; } setTimeout(() => { if ($("#cfg-copy")) $("#cfg-copy").textContent = "kopieren"; }, 1500); };
+}
+
 /* ---------------- Schleifen ---------------- */
 async function tick() {
   try { S.status = await api("/api/status"); } catch (e) { $("#st-ollama").innerHTML = `<span class="dot err"></span>llmtop-Server nicht erreichbar`; return; }
@@ -1999,11 +2562,12 @@ async function tick() {
   renderHeader(st);
   if (S.tab === "monitor") { renderSystem(st); renderCurrentRun(st); renderModels(st); renderCharts(st); }
   if (S.tab === "bench" || st.bench_running || S.bench.lastRunning) pollBench();
+  if (S.tab === "ollama") { if (Date.now() - S.adm.lastLoad > 5000) loadAdmin(); if (S.adm.pulls.some(j => /running|cancelling/.test(j.state))) loadPulls(); }
 }
 setInterval(tick, 1000);
 setInterval(loadHistory, 5000);
 let startTab = "monitor"; try { startTab = localStorage.getItem("llmtop-tab") || "monitor"; } catch (e) {}
-tick(); loadHistory(); setTab(["monitor", "runs", "bench"].includes(startTab) ? startTab : "monitor");
+tick(); loadHistory(); setTab(["monitor", "runs", "bench", "ollama"].includes(startTab) ? startTab : "monitor");
 </script>
 </body>
 </html>

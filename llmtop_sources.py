@@ -19,6 +19,7 @@ import threading
 import time
 from datetime import datetime, timezone
 import urllib.error
+import urllib.parse
 import urllib.request
 
 log = logging.getLogger(__name__)
@@ -1358,3 +1359,285 @@ def bar(pct, width):
         return "[" + " " * width + "]"
     n = max(0, min(width, int(round(pct * width / 100.0))))
     return "[" + "#" * n + " " * (width - n) + "]"
+
+
+# ------------------------------------------------------ Ollama-Verwaltung --
+# Schreibende Ollama-Aufrufe für die Verwaltung in der Weboberfläche sowie das
+# Auslesen der Serverkonfiguration (Umgebungsvariablen) aus Docker, systemd oder
+# dem laufenden Prozess. Alles optional: Fehler werden als Text gemeldet.
+
+OLLAMA_SETTINGS = (
+    # Name, Standard, Wirkung
+    ("OLLAMA_HOST", "127.0.0.1:11434", "Adresse und Port des Servers"),
+    ("OLLAMA_MODELS", "~/.ollama/models", "Speicherort der Modelle"),
+    ("OLLAMA_KEEP_ALIVE", "5m", "wie lange ein Modell nach der letzten Anfrage geladen bleibt (-1 = dauerhaft)"),
+    ("OLLAMA_CONTEXT_LENGTH", "4096 (neuere Versionen: nach VRAM)", "Standard-Kontextfenster, wenn der Client kein num_ctx setzt"),
+    ("OLLAMA_NUM_PARALLEL", "1", "parallele Anfragen je Modell; jede belegt eigenen KV-Cache"),
+    ("OLLAMA_MAX_LOADED_MODELS", "3 × GPU-Anzahl", "gleichzeitig geladene Modelle"),
+    ("OLLAMA_MAX_QUEUE", "512", "wartende Anfragen, bevor Ollama ablehnt"),
+    ("OLLAMA_FLASH_ATTENTION", "0 (neuere Versionen: auto)", "Flash Attention; spart Speicher bei langem Kontext"),
+    ("OLLAMA_KV_CACHE_TYPE", "f16", "KV-Cache-Typ: f16, q8_0 (halber Speicher) oder q4_0; braucht Flash Attention"),
+    ("OLLAMA_GPU_OVERHEAD", "0", "reservierter VRAM je GPU in Bytes"),
+    ("OLLAMA_SCHED_SPREAD", "0", "Modell auf alle GPUs verteilen statt auf möglichst wenige"),
+    ("OLLAMA_LOAD_TIMEOUT", "5m", "Abbruch, wenn das Laden eines Modells hängt"),
+    ("OLLAMA_ORIGINS", "localhost-Ursprünge", "zusätzlich erlaubte Browser-Ursprünge (CORS)"),
+    ("OLLAMA_NOPRUNE", "0", "unbenutzte Blobs beim Start nicht löschen"),
+    ("OLLAMA_DEBUG", "0", "ausführliche Serverprotokolle"),
+    ("CUDA_VISIBLE_DEVICES", "alle", "sichtbare NVIDIA-GPUs (Index oder UUID)"),
+    ("HIP_VISIBLE_DEVICES", "alle", "sichtbare AMD-GPUs"),
+)
+OLLAMA_SETTING_NAMES = frozenset(name for name, _default, _help in OLLAMA_SETTINGS)
+_OLLAMA_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-/:@]{0,254}$")
+
+
+def valid_model_name(name):
+    """Prüft einen Ollama-Modellnamen (z. B. qwen3:8b, hf.co/user/repo:Q4_K_M)."""
+    return (isinstance(name, str) and bool(_OLLAMA_MODEL_RE.match(name))
+            and ".." not in name and "//" not in name and not name.endswith(("/", ":")))
+
+
+def ollama_request(host, method, path, payload=None, timeout=10.0):
+    """JSON-Anfrage an Ollama; HTTP-Fehler werden zu ValueError mit Ollamas Meldung."""
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(host.rstrip("/") + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        raise ValueError(_ollama_error(exc)) from None
+    if not raw.strip():
+        return {}
+    try:
+        result = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        # Gestreamte Antworten (NDJSON): letzte Zeile zählt.
+        lines = [line for line in raw.decode("utf-8", "replace").splitlines() if line.strip()]
+        result = json.loads(lines[-1]) if lines else {}
+    if isinstance(result, dict) and result.get("error"):
+        raise ValueError(str(result["error"]))
+    return result if isinstance(result, dict) else {}
+
+
+def _ollama_error(exc):
+    try:
+        detail = json.loads(exc.read().decode("utf-8", "replace") or "{}").get("error")
+    except (ValueError, AttributeError, OSError):
+        detail = None
+    return f"Ollama HTTP {exc.code}" + (f": {detail}" if detail else "")
+
+
+def ollama_stream(host, path, payload, timeout=600.0):
+    """Liefert die NDJSON-Zeilen einer gestreamten Ollama-Antwort als Dicts."""
+    request = urllib.request.Request(host.rstrip("/") + path, data=json.dumps(payload).encode("utf-8"),
+                                     method="POST", headers={"Content-Type": "application/json"})
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        raise ValueError(_ollama_error(exc)) from None
+    with response:
+        for line in response:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line.decode("utf-8"))
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                yield item
+
+
+def keep_alive_value(text):
+    """Wandelt -1/0/Sekunden in Zahlen; Dauern wie 10m bleiben Text (Ollama-Format)."""
+    text = str(text).strip()
+    if re.match(r"^-?\d+$", text):
+        return int(text)
+    if not re.match(r"^\d{1,5}(s|m|h)$", text):
+        raise ValueError("keep_alive muss z. B. 10m, 1h, 300s, 0 oder -1 sein")
+    return text
+
+
+def is_local_host(host):
+    """True, wenn die Ollama-Adresse auf diesen Rechner zeigt."""
+    try:
+        name = urllib.parse.urlsplit(normalize_host(host)).hostname or ""
+    except ValueError:
+        return False
+    if name in ("localhost", "") or name.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(name)
+    except ValueError:
+        return name == socket.gethostname()
+    return address.is_loopback or str(address) in _local_ipv4_addresses()
+
+
+def _parse_environment_line(value):
+    env = {}
+    try:
+        parts = shlex.split(value)
+    except ValueError:
+        return env
+    for part in parts:
+        key, sep, val = part.partition("=")
+        if sep and key:
+            env[key] = val
+    return env
+
+
+def _read_env_file(path):
+    env = {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    env.update(_parse_environment_line(line.removeprefix("export ")))
+    except OSError:
+        pass
+    return env
+
+
+def _systemd_ollama_config(root="", home=None):
+    """Liest Environment= aus Unit-Dateien und Drop-ins eines ollama.service.
+
+    `root` und `home` dienen nur Tests (nachgebautes Dateisystem).
+    """
+    home = home or os.path.expanduser("~")
+    bases = [("system", root + d) for d in ("/etc/systemd/system", "/run/systemd/system",
+                                              "/usr/local/lib/systemd/system", "/usr/lib/systemd/system",
+                                              "/lib/systemd/system")]
+    bases.append(("user", os.path.join(home, ".config/systemd/user")))
+    for scope, base in bases:
+        unit = os.path.join(base, "ollama.service")
+        if not os.path.isfile(unit):
+            continue
+        files = [unit]
+        for drop_base, _ in ((b, s) for s, b in bases if s == scope):
+            files.extend(sorted(glob.glob(os.path.join(drop_base, "ollama.service.d", "*.conf"))))
+        env, readable = {}, []
+        for path in dict.fromkeys(files):
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    lines = handle.read().splitlines()
+            except OSError:
+                continue
+            readable.append(path)
+            for line in lines:
+                line = line.strip()
+                if line.startswith("Environment="):
+                    env.update(_parse_environment_line(line[len("Environment="):]))
+                elif line.startswith("EnvironmentFile="):
+                    env.update(_read_env_file(line[len("EnvironmentFile="):].lstrip("-")))
+        return {"kind": "systemd", "scope": scope, "files": readable, "env": env,
+                "detail": f"systemd-Dienst ollama.service ({'Benutzer' if scope == 'user' else 'System'})"}
+    return None
+
+
+def _docker_ollama_config(timeout=3.0):
+    """Liest die Umgebung eines laufenden Ollama-Containers per docker inspect."""
+    if not shutil.which("docker"):
+        return None
+    try:
+        listed = subprocess.run(["docker", "ps", "--format", "{{.Names}}\t{{.Image}}"],
+                                capture_output=True, text=True, timeout=timeout, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    names = [line.split("\t")[0] for line in listed.splitlines()
+             if "\t" in line and "ollama" in line.split("\t")[1].lower()]
+    if not names:
+        return None
+    try:
+        raw = subprocess.run(["docker", "inspect", names[0], "--format", "{{json .}}"],
+                             capture_output=True, text=True, timeout=timeout, check=True).stdout
+        data = json.loads(raw)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    config = data.get("Config") or {}
+    env = {}
+    for item in config.get("Env") or []:
+        key, sep, val = str(item).partition("=")
+        if sep:
+            env[key] = val
+    labels = config.get("Labels") or {}
+    mounts = [m.get("Source") for m in data.get("Mounts") or []
+              if isinstance(m, dict) and m.get("Destination") == "/root/.ollama"]
+    return {"kind": "docker", "container": names[0], "image": config.get("Image"), "env": env,
+            "compose_file": labels.get("com.docker.compose.project.config_files"),
+            "compose_service": labels.get("com.docker.compose.service"),
+            "models_path": mounts[0] if mounts else None,
+            "detail": f"Docker-Container {names[0]}"}
+
+
+def _process_ollama_config():
+    """Liest /proc/<pid>/environ eines lokalen `ollama serve`, sofern lesbar."""
+    for proc in glob.glob("/proc/[0-9]*"):
+        try:
+            with open(os.path.join(proc, "cmdline"), "rb") as handle:
+                cmd = handle.read().split(b"\0")
+        except OSError:
+            continue
+        if not cmd or not os.path.basename(cmd[0]).startswith(b"ollama") or b"serve" not in cmd[1:]:
+            continue
+        pid = os.path.basename(proc)
+        try:
+            with open(os.path.join(proc, "environ"), "rb") as handle:
+                raw = handle.read()
+        except OSError:
+            return {"kind": "process", "pid": int(pid), "env": None,
+                    "detail": f"Prozess ollama serve (PID {pid}), Umgebung nicht lesbar"}
+        env = {}
+        for item in raw.split(b"\0"):
+            key, sep, val = item.decode("utf-8", "replace").partition("=")
+            if sep:
+                env[key] = val
+        return {"kind": "process", "pid": int(pid), "env": env,
+                "detail": f"Prozess ollama serve (PID {pid})"}
+    return None
+
+
+def ollama_server_config(host):
+    """Ermittelt Quelle und Umgebungsvariablen des Ollama-Servers (nur lokal möglich).
+
+    Reihenfolge: Docker-Container, lesbarer Prozess, systemd-Unit-Dateien. Ollama
+    selbst bietet keine API für seine Serverkonfiguration.
+    """
+    result = {"local": is_local_host(host), "source": None, "settings": []}
+    found = None
+    if result["local"]:
+        process = _process_ollama_config()
+        for probe in (_docker_ollama_config, lambda: process if process and process["env"] is not None else None,
+                      _systemd_ollama_config):
+            try:
+                found = probe()
+            except Exception as exc:  # pragma: no cover - Schutz, Quellen sind optional
+                log.debug("Ollama-Konfigurationsquelle fehlgeschlagen: %s", exc)
+                found = None
+            if found:
+                break
+        if found is None and process:
+            found = process
+    env = (found or {}).get("env") or {}
+    if found:
+        result["source"] = {k: v for k, v in found.items() if k != "env"}
+        result["source"]["env_readable"] = found.get("env") is not None
+    result["settings"] = [{"name": name, "default": default, "help": text,
+                           "value": env.get(name)} for name, default, text in OLLAMA_SETTINGS]
+    result["other"] = sorted(k for k in env if k.startswith("OLLAMA_") and k not in OLLAMA_SETTING_NAMES)
+    return result
+
+
+def disk_free(path):
+    """Freier und gesamter Platz des Dateisystems unter `path`; None, wenn nicht lesbar."""
+    probe = os.path.expanduser(path) if path else None
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    try:
+        usage = shutil.disk_usage(probe or "/")
+    except OSError:
+        return None
+    return {"path": probe, "free": usage.free, "total": usage.total}
