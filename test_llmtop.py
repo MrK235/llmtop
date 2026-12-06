@@ -2839,6 +2839,7 @@ def test_web_page_accessibility_markers():
     for t in ('monitor', 'runs', 'bench', 'ollama'):
         assert f'aria-controls="tab-{t}"' in page and f'aria-labelledby="tabbtn-{t}"' in page
     assert 'role="dialog"' in page and 'inert' in page
+    assert 'MODEL_COLS' in page and 'msort' in page
     assert 'tabindex="-1" ${S.bench.selected' not in page
     assert '<tr class="click' not in page and '<tr tabindex="0" class="click' in page
     assert 'setInterval(' not in page  # Schleifen planen sich selbst (Backoff)

@@ -17,6 +17,10 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.23 — 06.12.2026
+
+- Weboberfläche, Benchmark „Neuer Lauf“: Modelltabelle per Klick auf den Spaltenkopf sortierbar (Modell, Parameter numerisch, Quantisierung, Größe, Kontext, Fähigkeiten, VRAM); Standard ist Name aufsteigend statt der zufälligen Ollama-Reihenfolge. Fehlende Werte stehen immer am Ende.
+
 ### 2.5.22 — 06.12.2026
 
 - Weboberfläche, Reiter Ollama: Button „Alle aktualisieren“ (`POST /api/ollama/update-all`) lädt alle installierten Modelle nacheinander neu und zeigt je Modell „aktualisiert“ oder „bereits aktuell“ (Digest-Vergleich). Lokal erstellte Varianten ohne Registry-Eintrag erscheinen als Fehler. Test ergänzt.

@@ -1870,7 +1870,7 @@ function renderCharts(st) {
 const S = {tab: "monitor", status: null, runKey: null, history: [], groups: [], expanded: new Set(), runSort: {col: "finished_at", desc: true}, runSource: "", runFilter: "",
   adm: {models: null, filter: "", sort: {col: "name", desc: false}, pulls: [], config: null, edits: {}, lastLoad: 0, error: ""},
   bench: {options: null, selected: new Set(), profile: "quick", cats: null, view: null, params: null, paramsRendered: false, judge: null, sessions: [], current: null, detail: null,
-          sort: {col: "quality", desc: true}, model: null, state: null, lastRunning: false}};
+          sort: {col: "quality", desc: true}, msort: {col: "model", desc: false}, model: null, state: null, lastRunning: false}};
 
 /* ---------------- Tabs ---------------- */
 function setTab(t) {
@@ -2297,15 +2297,32 @@ function updateParamState() {
 $("#adv").addEventListener("toggle", () => { try { localStorage.setItem("llmtop-adv", $("#adv").open ? "1" : "0"); } catch (e) {} });
 try { if (localStorage.getItem("llmtop-adv") === "1") $("#adv").open = true; } catch (e) {}
 $("#param-reset").onclick = () => { S.bench.params = paramDefaults(); renderParams(); };
+const MODEL_COLS = [["model", "Modell"], ["params", "Parameter"], ["quant", "Quant."], ["size_bytes", "Größe", "n"],
+  ["context_length", "Kontext max.", "n"], ["caps", "Fähigkeiten"], ["vram", "VRAM"]];
+function paramCount(p) { const m = /([\d.]+)\s*([KMBT]?)/i.exec(p || ""); return m ? parseFloat(m[1]) * ({K: 1e3, M: 1e6, B: 1e9, T: 1e12}[m[2].toUpperCase()] || 1) : null; }
+function modelSortKey(m, col) {
+  if (col === "params") return paramCount(m.params);
+  if (col === "caps") return (m.capabilities || []).filter(c => c !== "completion").join(",");
+  if (col === "vram") return m.hint ? (/passt/.test(m.hint) ? 0 : 1) : 2;
+  return m[col];
+}
 function renderModelTable() {
-  const ms = (S.bench.options || {}).models || [];
+  const all = (S.bench.options || {}).models || [], sort = S.bench.msort;
+  const ms = all.slice().sort((a, b) => {
+    const x = modelSortKey(a, sort.col), y = modelSortKey(b, sort.col);
+    if (x == null || x === "") return y == null || y === "" ? 0 : 1;   // leere Werte immer ans Ende
+    if (y == null || y === "") return -1;
+    const c = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), "de", {numeric: true});
+    return (sort.desc ? -c : c) || String(a.model).localeCompare(String(b.model), "de", {numeric: true});
+  });
   if (!ms.length) { $("#bench-models").morphHTML = `<div class="empty">Keine Modelle gefunden. Läuft Ollama?</div>`; return; }
   const caps = m => (m.capabilities || []).filter(c => c !== "completion").map(c => `<span class="cap">${esc(c)}</span>`).join("") || `<span class="c-dim">–</span>`;
-  $("#bench-models").morphHTML = `<table><thead><tr><th style="width:30px"></th><th>Modell</th><th>Parameter</th><th>Quant.</th><th class="n">Größe</th><th class="n">Kontext max.</th><th>Fähigkeiten</th><th>VRAM</th></tr></thead><tbody>` +
+  $("#bench-models").morphHTML = `<table><thead><tr><th style="width:30px"></th>${MODEL_COLS.map(([k, l, c]) => `<th tabindex="0" class="sort${c ? " " + c : ""}${sort.col === k ? " active" : ""}" data-k="${k}" aria-sort="${sort.col === k ? (sort.desc ? "descending" : "ascending") : "none"}">${l}${sort.col === k ? (sort.desc ? " ↓" : " ↑") : ""}</th>`).join("")}</tr></thead><tbody>` +
     ms.map((m, i) => `<tr tabindex="0" class="click${S.bench.selected.has(m.model) ? " sel" : " off"}" data-i="${i}"${m.embedding_only ? ' aria-disabled="true" title="reines Embedding-Modell – nicht testbar"' : ""}><td><input type="checkbox" aria-label="${esc(m.model)} auswählen" ${S.bench.selected.has(m.model) ? "checked" : ""}${m.embedding_only ? " disabled" : ""}></td>
       <td class="mono">${esc(m.model)}</td><td class="mono">${esc(m.params || "–")}</td><td class="mono">${esc(m.quant || "–")}</td>
       <td class="n">${bytes(m.size_bytes)}</td><td class="n">${isNum(m.context_length) ? tok(m.context_length) : "–"}</td><td class="wrap">${caps(m)}</td>
       <td class="wrap ${/passt/.test(m.hint || "") ? "c-green" : m.hint ? "c-amber" : "c-dim"}">${esc(m.hint || "–")}</td></tr>`).join("") + `</tbody></table>`;
+  $$("#bench-models th.sort").forEach(th => th.onclick = () => { const k = th.dataset.k; S.bench.msort = {col: k, desc: sort.col === k ? !sort.desc : ["size_bytes", "context_length"].includes(k)}; renderModelTable(); });
   $$("#bench-models tbody tr").forEach(tr => tr.onclick = () => {
     if (ms[+tr.dataset.i].embedding_only) { $("#bench-error").textContent = ms[+tr.dataset.i].model + " ist ein reines Embedding-Modell und nicht testbar."; return; }
     const m = ms[+tr.dataset.i].model;
