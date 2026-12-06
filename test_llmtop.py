@@ -2714,6 +2714,23 @@ def test_web_ollama_admin_pull_progress_and_error():
         assert call('/api/ollama/pull/clear', {})[0] == 200 and call('/api/ollama/pulls')[1]['pulls'] == []
 
 
+def test_web_update_all_pulls_every_model_sequentially():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good', 'zwei:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        call = web['call']
+        status, value = call('/api/ollama/update-all', {})
+        assert status == 202 and value['count'] == 2
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            data = call('/api/ollama/pulls')[1]
+            if not data['updating'] and len(data['pulls']) == 2:
+                break
+            time.sleep(0.05)
+        assert not data['updating']
+        assert {j['model'] for j in data['pulls']} == {'gut:1b', 'zwei:1b'}
+        assert all(j['state'] == 'done' and j['status'] == 'bereits aktuell' for j in data['pulls'])
+        assert call('/api/ollama/update-all', {})[0] == 202   # nach Ende wieder startbar
+
+
 def test_ollama_server_config_sources():
     import llmtop_sources as sources
     with tempfile.TemporaryDirectory() as tmp:

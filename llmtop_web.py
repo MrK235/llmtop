@@ -634,6 +634,7 @@ class OllamaAdmin:
         self.busy = busy or (lambda: False)   # True, solange ein Benchmark läuft
         self.lock = threading.Lock()
         self.pulls = {}                       # Modell -> Downloadzustand
+        self.updating = False                 # „Alle aktualisieren“ läuft
         self._config_cache = (0.0, None)
 
     @staticmethod
@@ -702,7 +703,11 @@ class OllamaAdmin:
 
     # Downloads -----------------------------------------------------------
     def pull(self, name):
-        name = self._name(name)
+        job = self._new_job(self._name(name))
+        threading.Thread(target=self._pull_worker, args=(job,), name="llmtop-pull", daemon=True).start()
+        return self._job_view(job)
+
+    def _new_job(self, name):
         with self.lock:
             job = self.pulls.get(name)
             if job and job["state"] in ("running", "cancelling"):
@@ -713,8 +718,48 @@ class OllamaAdmin:
             job = {"model": name, "state": "running", "status": "starte …", "total": 0, "completed": 0,
                    "rate": None, "error": None, "started": time.time(), "finished": None, "_parts": {}}
             self.pulls[name] = job
-        threading.Thread(target=self._pull_worker, args=(job,), name="llmtop-pull", daemon=True).start()
-        return self._job_view(job)
+        return job
+
+    def update_all(self):
+        """Lädt alle installierten Modelle nacheinander neu; Ollama überträgt nur geänderte Schichten."""
+        with self.lock:
+            if self.updating:
+                raise RuntimeError("Aktualisierung läuft bereits")
+            self.updating = True
+        try:
+            names = [m["name"] for m in (llmtop_sources.http_json(self.host, "/api/tags", timeout=5.0).get("models") or [])
+                     if isinstance(m, dict) and isinstance(m.get("name"), str)]
+        except Exception:
+            with self.lock:
+                self.updating = False
+            raise
+        names = [n for n in sorted(names) if llmtop_sources.valid_model_name(n)]
+        threading.Thread(target=self._update_worker, args=(names,), name="llmtop-update", daemon=True).start()
+        return {"started": True, "count": len(names)}
+
+    def _digests(self):
+        try:
+            tags = llmtop_sources.http_json(self.host, "/api/tags", timeout=5.0).get("models") or []
+        except Exception:
+            return {}
+        return {m.get("name"): m.get("digest") for m in tags if isinstance(m, dict)}
+
+    def _update_worker(self, names):
+        try:
+            for name in names:
+                before = self._digests().get(name)
+                try:
+                    job = self._new_job(name)
+                except RuntimeError:
+                    continue                       # läuft schon als eigener Download
+                self._pull_worker(job)
+                with self.lock:
+                    if job["state"] == "done":
+                        after = self._digests().get(name)
+                        job["status"] = "aktualisiert" if before and after and before != after else "bereits aktuell"
+        finally:
+            with self.lock:
+                self.updating = False
 
     def _pull_worker(self, job):
         last_t, last_done, success = time.monotonic(), 0, False
@@ -1055,7 +1100,7 @@ def make_handler(app):
                     except ValueError as exc:
                         self._json(400, {"error": str(exc)})
                 elif path == "/api/ollama/pulls":
-                    self._json(200, {"pulls": app.admin.pull_jobs()})
+                    self._json(200, {"pulls": app.admin.pull_jobs(), "updating": app.admin.updating})
                 elif path == "/api/ollama/config":
                     self._json(200, app.admin.config(cached=(query.get("refresh") or ["0"])[0] != "1"))
                 elif path == "/api/bench/options":
@@ -1131,6 +1176,7 @@ def make_handler(app):
             actions = {
                 "pull": lambda: (202, admin.pull(body.get("model"))),
                 "pull/cancel": lambda: (200, {"cancelled": admin.cancel_pull(body.get("model"))}),
+                "update-all": lambda: (202, admin.update_all()),
                 "pull/clear": lambda: (200, {"cleared": admin.clear_pulls() is None}),
                 "delete": lambda: (200, admin.delete(body.get("model"))),
                 "copy": lambda: (200, admin.copy(body.get("source"), body.get("destination"))),
@@ -1667,6 +1713,7 @@ tr.click:focus-visible td,.srow:focus-visible,th.sort:focus-visible{outline:2px 
      <input type="text" id="pull-name" aria-label="Name des herunterzuladenden Modells" list="pull-suggest" placeholder="Modell herunterladen, z. B. qwen3:8b oder hf.co/nutzer/repo:Q4_K_M" autocomplete="off" spellcheck="false">
      <datalist id="pull-suggest"></datalist>
      <button class="btn primary sm" id="pull-start">Herunterladen</button>
+     <button class="btn sm" id="update-all" title="Lädt jedes installierte Modell neu; übertragen wird nur, was sich auf dem Server geändert hat">Alle aktualisieren</button>
      <span class="hint">Namen aus der Ollama-Bibliothek (ollama.com/library) oder von Hugging Face</span>
     </div>
     <div class="err" id="adm-error" style="padding:0 14px"></div>
@@ -2685,8 +2732,9 @@ function paramFromModelfile(text, key) {
   return m ? m[1] : "";
 }
 async function loadPulls() {
-  try { S.adm.pulls = (await api("/api/ollama/pulls")).pulls || []; } catch (e) { return; }
-  const wasRunning = S.adm.pullsRunning, running = S.adm.pulls.some(j => /running|cancelling/.test(j.state));
+  try { const r = await api("/api/ollama/pulls"); S.adm.pulls = r.pulls || []; S.adm.updating = !!r.updating; } catch (e) { return; }
+  $("#update-all").disabled = S.adm.updating;
+  const wasRunning = S.adm.pullsRunning, running = S.adm.updating || S.adm.pulls.some(j => /running|cancelling/.test(j.state));
   S.adm.pullsRunning = running;
   if (wasRunning && !running) loadAdmin();
   renderPulls();
@@ -2713,6 +2761,10 @@ async function startPull() {
   if (await admPost("pull", {model: name})) { $("#pull-name").value = ""; loadPulls(); }
 }
 $("#pull-start").onclick = startPull;
+$("#update-all").onclick = async () => {
+  const r = await admPost("update-all", {});
+  if (r) { flash(`${r.count} Modelle werden geprüft …`); loadPulls(); }
+};
 $("#pull-name").addEventListener("keydown", e => { if (e.key === "Enter") startPull(); });
 $("#pull-clear").onclick = async () => { await admPost("pull/clear", {}); loadPulls(); };
 $("#adm-filter").oninput = e => { S.adm.filter = e.target.value; renderAdmin(); };
@@ -2797,7 +2849,7 @@ async function tick() {
   if (S.tab === "monitor") { renderSystem(st); renderCurrentRun(st); renderModels(st); renderCharts(st); }
   if (S.tab === "bench" || st.bench_running || S.bench.lastRunning) pollBench();
   if (S.tab === "runs" && Date.now() - (S.histAt || 0) > 5000) loadHistory();
-  if (S.tab === "ollama") { if (Date.now() - S.adm.lastLoad > 5000) loadAdmin(); if (S.adm.pulls.some(j => /running|cancelling/.test(j.state))) loadPulls(); }
+  if (S.tab === "ollama") { if (Date.now() - S.adm.lastLoad > 5000) loadAdmin(); if (S.adm.updating || S.adm.pulls.some(j => /running|cancelling/.test(j.state))) loadPulls(); }
 }
 labelFields(); setHdr();
 let startTab = "monitor"; try { startTab = localStorage.getItem("llmtop-tab") || "monitor"; } catch (e) {}

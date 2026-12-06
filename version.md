@@ -17,6 +17,10 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.22 — 06.12.2026
+
+- Weboberfläche, Reiter Ollama: Button „Alle aktualisieren“ (`POST /api/ollama/update-all`) lädt alle installierten Modelle nacheinander neu und zeigt je Modell „aktualisiert“ oder „bereits aktuell“ (Digest-Vergleich). Lokal erstellte Varianten ohne Registry-Eintrag erscheinen als Fehler. Test ergänzt.
+
 ### 2.5.21 — 06.12.2026
 
 - Benchmark: neues Profil `hard` (CLI `--bench-profile hard`, TUI-Taste `p`, Weboberfläche, Preset `schwer`) mit 29 schweren Aufgaben in allen 10 Kategorien und Teilpunkten je Teilergebnis. Eigene Suite-ID; `quick` und `full` sind unverändert (gleiche Suite-IDs).
