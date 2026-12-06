@@ -17,6 +17,10 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.16 — 06.12.2026
+
+- Weboberfläche, Benchmark-Lauf: Power und Temperatur im Sensorfeld erscheinen als farbige Balken wie CPU, RAM und GPU (Power relativ zur gemeldeten Grenze, ersatzweise 65 W CPU / 115 W GPU; Temperatur nach den Schwellen 70/85 °C).
+
 ### 2.5.15 — 06.12.2026
 
 - Weboberfläche, Benchmark-Lauf: Das Sensorfeld zeigt jetzt CPU-Power und -Temperatur sowie alle GPUs (Last, VRAM, Power, Temperatur), nicht mehr nur die erste GPU. Die Aufgabenübersicht eines Modells nennt Leistung und Höchsttemperatur.

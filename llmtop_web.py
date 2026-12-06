@@ -1959,19 +1959,21 @@ function renderRun(b, st) {
     || `<div style="display:block" class="c-dim">Warte auf erste Aufgabe …</div>`;
   const s = st && st.sensors;
   if (s) {
-    const row = (label, text, cls) => `<div class="meter"><span class="lbl">${label}</span><span></span><span class="val c-${cls || "dim"}">${text}</span></div>`;
+    const pwr = (w, lim, dflt) => { const p = lim > 0 ? 100 * w / lim : 100 * w / dflt; return meter("Power", p, w.toFixed(0) + " W", utilCls(p), lim > 0 ? "Grenze " + lim.toFixed(0) + " W" : "keine Grenze"); };
+    const tmp = t => meter("Temp", t, t.toFixed(0) + " °C", tempCls(t));
+    const note = (label, text) => `<div class="meter"><span class="lbl">${label}</span><span></span><span class="val c-dim">${text}</span></div>`;
     const c = s.cpu, gpus = s.gpus || [];
     let h = meter("CPU", c.pct, fx(c.pct, 0, "%"), utilCls(c.pct)) +
-      (isNum(c.power_w) ? row("Power", c.power_w.toFixed(0) + " W", "text") : "") +
-      (isNum(c.temp_c) ? row("Temp", c.temp_c.toFixed(0) + " °C", tempCls(c.temp_c)) : "") +
+      (isNum(c.power_w) ? pwr(c.power_w, c.power_limit_w, 65) : "") +
+      (isNum(c.temp_c) ? tmp(c.temp_c) : "") +
       meter("RAM", s.ram.pct, fx(s.ram.pct, 0, "%"), utilCls(s.ram.pct));
     gpus.forEach((g, i) => {
       const tag = gpus.length > 1 ? `GPU${i}` : "GPU";
       h += meter(tag, g.util, isNum(g.util) ? g.util + "%" : "n/a", utilCls(g.util), g.name);
       if (isNum(g.mem_total)) h += meter("VRAM", g.vram_pct, fx(g.vram_pct, 0, "%"), utilCls(g.vram_pct));
-      if (g.power_scope === "cpu") h += row("Power", "in CPU-Power", "dim");
-      else if (isNum(g.power_watt)) h += row("Power", g.power_watt.toFixed(0) + " W", "text");
-      if (isNum(g.temp_c)) h += row("Temp", g.temp_c.toFixed(0) + " °C", tempCls(g.temp_c));
+      if (g.power_scope === "cpu") h += note("Power", "in CPU");
+      else if (isNum(g.power_watt)) h += pwr(g.power_watt, g.power_limit, 115);
+      if (isNum(g.temp_c)) h += tmp(g.temp_c);
     });
     $("#run-sensors").innerHTML = h;
   }
