@@ -716,7 +716,8 @@ def cloud_model_text(entry):
 
 
 RUN_IDENTITY_FIELDS = ("session_id", "chat_id", "message_id")
-RUN_IDENTITY_LABELS = {"session_id": "Session", "chat_id": "Chat", "message_id": "Nachricht"}
+RUN_IDENTITY_LABELS = {"session_id": "Session", "chat_id": "Chat", "message_id": "Nachricht",
+                       "source_run_id": "Quelle"}
 
 
 def run_identity(run):

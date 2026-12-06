@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.18** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.19** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.18_all.deb
+sudo apt install ./llmtop_2.5.19_all.deb
 llmtop --version
 ```
 
@@ -148,7 +148,7 @@ aus einer Datei oder mit `-` von stdin.
 | `b` / `B` | Benchmark-Ansicht öffnen; `q` führt von dort zurück in die TUI |
 | `-` | Aktualisierungsintervall halbieren, mindestens `0.2 s` |
 | `+` / `=` | Aktualisierungsintervall verdoppeln, höchstens `60 s` |
-| `a` / `A` | Fokus zwischen aktuellen Runs und History wechseln |
+| `a` / `A` | Fokus zwischen aktuellen Runs und History wechseln; der fokussierte Bereich ist im Abschnittstitel hervorgehoben |
 | `Tab` / `Shift-Tab` | History-Sortierspalte wechseln |
 | `s` / `S` | Sortierrichtung wechseln |
 | `Enter` | Metadaten des History-Eintrags als Overlay anzeigen; `Enter`, `Esc` oder `Leertaste` schließen es |
@@ -158,11 +158,24 @@ aus einer Datei oder mit `-` von stdin.
 | `Bild↑` / `Bild↓` | seitenweise bewegen |
 | `Pos1` / `Ende` | ersten oder letzten History-Eintrag wählen |
 | `c` / `C` | Run-History nach Bestätigung leeren |
+| Maus | Rad scrollt History, aktuelle Runs oder Detailfenster; Klick wählt eine History-Zeile, erneuter Klick klappt eine Gruppe auf bzw. öffnet die Details, Doppelklick öffnet sie direkt. Text markieren im Terminal weiterhin mit gedrückter Umschalttaste |
 
-Die Mindestgröße beträgt `40×18`. Kleine Terminals verwenden eine kompakte
-Ansicht, damit Bereiche nicht überzeichnet werden. Hilfe (`h`) und Detail-Overlay
-(Enter) sind auch dort verfügbar; passt die Hilfe nicht, entfallen zuerst die
-Sensorquellen.
+Die Mindestgröße beträgt `40×18`. Kleine Terminals (unter 26 Zeilen) verwenden
+eine kompakte Ansicht mit der wichtigsten GPU (eigene Grafikkarte vor iGPU) samt
+VRAM. In der vollen Ansicht verteilt die TUI die Höhe nach Inhalt: leere Bereiche
+belegen eine Zeile, geladene Modelle bleiben immer sichtbar (bei wenig Platz als
+Kurzzeile) und die History erhält den Rest. Tabellenspalten werden nach Priorität
+verteilt: Quelle und Kontextbalken werden zuerst gekürzt, das Modell erst danach,
+Zahlen nie (dann entfällt lieber eine Spalte); Kürzungen zeigen `…`. Zeiten
+erscheinen in Ortszeit, in schmalen Terminals heute als `HH:MM`, sonst als
+`TT.MM`. Die Fußzeile zeigt je nach Breite die wichtigsten Tasten, `q` und `h`
+immer. Hilfe (`h`) und Detail-Overlay (Enter) sind überall verfügbar; das Overlay
+zeigt je Lauf zuerst beschriftete Kernwerte und darunter die Rohdaten.
+
+Die TUI zeichnet nur bei neuen Messwerten, Tastendruck oder einmal je Sekunde
+neu, liest die Run-History nur bei geänderter Datei neu ein und verwendet den
+Hintergrund des Terminals (auch helle oder transparente Themes). `Esc` reagiert
+ohne Verzögerung.
 
 ## Angezeigte Werte
 
@@ -370,9 +383,9 @@ als „nicht versucht“.
 
 | Ansicht | Tasten |
 |---|---|
-| Auswahl | `↑`/`↓` Cursor, Leertaste wählen, `Tab` Modelle/Kategorien, `a` alle Modelle, `p` Profil, `+`/`-` Wiederholungen, `e` Code ausführen, `j` Judge, `r` Modelle neu suchen, `l` letzte Sitzung laden, `Enter` Start, `q` Ende |
-| Lauf | `q` bricht ab; der Teilstand wird als `abgebrochen` gespeichert. Anzeige: Fortschritt, aktuelle Aufgabe, Sensorbalken, Häkchen-Raster (✓ voll, ◐ teilweise, ✗ falsch, – n/a) |
-| Ergebnis | `↑`/`↓` Cursor, `Pos1`/`Ende` erstes/letztes Modell, `Tab`/`Shift-Tab` Sortierspalte, `s` Richtung, `Enter` Detail-Overlay mit allen Aufgaben (`Esc`/Leertaste schließt), `v` Vergleich mit der letzten Sitzung gleicher Suite (Δ Qualität, Δ Tok/s), `n` neuer Lauf, `q` Ende |
+| Auswahl | `↑`/`↓` Cursor, Leertaste wählen, `Tab` Modelle/Kategorien, `a` alle Modelle, `p` Profil, `+`/`-` Wiederholungen, `e` Code ausführen, `j` Judge, `r` Modelle neu suchen, `l` Liste gespeicherter Sitzungen (neueste vorausgewählt, `Enter` öffnet), `h` Hilfe, `Enter` Start, `q` Ende. Reine Embedding-Modelle sind markiert und nicht wählbar |
+| Lauf | `q` fragt nach, `q` oder `j` bestätigt den Abbruch (jede andere Taste setzt fort); der Teilstand wird als `abgebrochen` gespeichert. Anzeige: Fortschritt, Restzeit, aktuelle Aufgabe, CPU (Last, Leistung, Temperatur), RAM, jede GPU mit VRAM, Häkchen-Raster (✓ voll, ◐ teilweise, ✗ falsch, – n/a) |
+| Ergebnis | `↑`/`↓` Cursor, `Pos1`/`Ende` erstes/letztes Modell, `Tab`/`Shift-Tab` Sortierspalte, `s` Richtung, `Enter` Detail-Overlay mit allen Aufgaben (`Esc`/Leertaste schließt), `v` Vergleich mit der letzten Sitzung gleicher Suite (Δ Qualität, Δ Tok/s), `l` Sitzungsliste, `h` Hilfe, `n` neuer Lauf, `q` Ende. Zeiten in Ortszeit; Watt und °C älterer Sitzungen werden aus den Aufgabenwerten abgeleitet |
 
 Die Ansicht funktioniert ab `40×18`; schmale Terminals blenden Spalten aus.
 

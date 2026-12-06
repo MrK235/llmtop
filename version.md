@@ -17,6 +17,21 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.19 — 06.12.2026
+
+Umsetzung des TUI-Reviews (Haupt-TUI und Benchmark-Ansicht):
+
+- Leistung: Neuzeichnen nur bei neuen Messwerten, Tastendruck oder einmal je Sekunde; Gruppierung und Spaltenbreiten der History werden zwischengespeichert, die Run-History nur bei geänderter Datei neu gelesen. Leerlauf-CPU bei 0,5 s Intervall von 12 % auf 2 % (gemessen), Zeichnen von 13–24 ms auf 0,3–5 ms.
+- Layout: Höhen werden nach Inhalt verteilt; geladene Modelle verschwinden nicht mehr (Kurzzeile bei wenig Platz, korrekte „weitere“-Angabe), die History bekommt den restlichen Platz (100×30 zeigt 8 statt 1 Eintrag). Keine Trennzeile zwischen GPUs, kein leerer Kopfbereich.
+- Spalten: Quelle und Kontextbalken werden zuerst gekürzt, das Modell danach (Gruppenanzahl ×N bleibt sichtbar), Zahlen nie – stattdessen entfallen Spalten; Kürzungen mit `…`. Der Kontext-Prozentwert bleibt immer sichtbar. Quellkennung `source_run_id` erscheint als „Quelle“.
+- Modellkarten überlappen nicht mehr mit der Entladezeit (Runner/Kontext entfallen zuerst).
+- `Esc` ohne 1-s-Verzögerung; Farben nutzen den Terminalhintergrund statt Schwarz.
+- Fokus (`a`) ist im Abschnittstitel hervorgehoben; Fußzeile nach Priorität mit `q`/`h` immer sichtbar, neu „a fokus“.
+- Verbrauch auch für Benchmark- und direkte Client-Runs; Zeiten in Ortszeit, schmal mit Datum für ältere Runs; Kompaktansicht zeigt die wichtigste GPU mit VRAM; fester iGPU-Speicher neutral; Detailfenster mit beschrifteten Kernwerten vor den Rohdaten; Mausbedienung (Rad, Klick, Doppelklick).
+- Benchmark-Ansicht: Abbruch mit Rückfrage; Kategorien-Raster mit Abstand; Ortszeit statt UTC (auch in `--bench-show`/`--bench-list`); Watt/°C älterer Sitzungen aus Aufgabenwerten; reine Embedding-Modelle markiert und nicht wählbar (auch Weboberfläche und API); Laufansicht mit Restzeit, CPU-Leistung/-Temperatur und allen GPUs, ohne die Sitzung des Runner-Threads zu lesen; `l` öffnet eine Sitzungsliste; Hilfe mit `h`; Fußzeilen nach Priorität.
+- Code: doppelte Leistungs-, Status- und Energielogik zusammengeführt; `is_uma_gpu`/`primary_gpu` in `llmtop_sources.py`.
+- Tests: Fußzeile, Spaltenverteilung, Ortszeit, Energiequellen, Layout bei 26–32 Zeilen, Cache, Fokus, Abbruch-Rückfrage, Embedding-Modelle, abgeleitete Leistung, Kategorien-Raster und Sitzungsliste.
+
 ### 2.5.18 — 06.12.2026
 
 Umsetzung des UI/UX- und Code-Reviews der Weboberfläche:

@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -213,7 +213,9 @@ def test_history_groups_keep_all_runs_and_sources_separate():
     assert "M=Modellwechsel" not in overlay_text
     assert "Run     " in overlay_text
     assert "Zeit    " in overlay_text
-    assert overlay_text.rindex("Zeit    ") > overlay_text.rindex("Modell  ")
+    chart = overlay_text.index("Run     ")
+    assert overlay_text.index("Zeit    ", chart) > overlay_text.index("Modell  ", chart)
+    assert "Rohdaten" in overlay_text
     assert "alt" not in overlay_text and "neu" not in overlay_text
     chart = "\n".join(text for text, _heading in llmtop_tui._history_token_chart(
         [10, 20], [0, 1], ["model-a", "model-b"]))
@@ -777,8 +779,8 @@ def test_tui_draws_loaded_model():
     assert not any(text == "LLM Terminal Monitor" for text in screen.text)
     interval_text = "-/+ intervall 2.0s"
     assert (interval_text, 120 - len(interval_text) - 1) in screen.positions
-    assert any(text.startswith(llmtop_tui.FOOTER_TEXT[:60])
-               for text in screen.text)
+    footer = llmtop_tui.fit_footer(llmtop_tui.FOOTER_ITEMS, 120 - len(interval_text) - 2)
+    assert footer.startswith("q quit   h help") and any(text == footer for text in screen.text)
     assert ("▴", colors["structure"]) in screen.calls
     assert ("▾", colors["structure"]) in screen.calls
     assert ("↑", colors["structure"]) in screen.calls
@@ -813,8 +815,8 @@ def test_tui_draws_loaded_model():
     assert ("20/100", colors["structure"]) in screen.calls
     assert ("[            ] n/a", 20) in screen.calls
     assert ("n/a               ", 21) in screen.calls
-    assert any(text.startswith("01.01 00:00") and attr == 21
-               for text, attr in screen.calls)
+    local = datetime(2030, 1, 1, tzinfo=timezone.utc).astimezone().strftime("%d.%m %H:%M")
+    assert any(text.startswith(local) and attr == 21 for text, attr in screen.calls)
 
 
 BENCH_REFERENCES = {
@@ -1521,7 +1523,8 @@ def test_bench_format_results_handles_missing_values():
                            'summary': {}, 'scores': None, 'tasks': []}]}
     lines = llmtop_bench.format_results(session, detail=True)
     text = '\n'.join(lines)
-    assert '29.11.2026 20:14 UTC' in text and 'Warnung: Testwarnung' in text
+    local = datetime(2026, 11, 29, 20, 14, tzinfo=timezone.utc).astimezone().strftime('%d.%m.%Y %H:%M')
+    assert local in text and 'UTC' not in text and 'Warnung: Testwarnung' in text
     assert 'sehr-langer-model…' in text and 'fehlgeschlagen' in text
     assert llmtop_bench.format_results({'models': []})[-1] == 'Keine Modelle bewertet.'
     assert llmtop_bench.format_session_list([]) == ['Keine Benchmark-Sitzungen gespeichert.']
@@ -1637,7 +1640,10 @@ class BenchScreen:
             time.sleep(0.03)
             if self.cancel_on_progress and self.state['progress'].get('number'):
                 self.cancel_on_progress = False
+                self.keys.insert(0, ord('j'))  # Abbruch mit q fragt nach; j bestätigt
                 return ord('q')
+            if self.keys and self.keys[0] == ord('j'):
+                return self.keys.pop(0)
             return -1
         return self.keys.pop(0) if self.keys else ord('q')
 
@@ -1841,11 +1847,12 @@ def test_bench_ui_loop_full_flow_with_mock_ollama():
             screen = BenchScreen(30, 110, [10, ord('v'), ord('n'), ord('q')], state)
             assert llmtop_bench.ui_loop(screen, state, BENCH_COLORS) == 0
             assert 'ΔQual' in screen.all_text() and len(llmtop_bench.load_sessions()) == 2
-            # letzte Sitzung laden und neu suchen
+            # Sitzungsliste öffnen (neueste oben), mit Enter laden, danach neu suchen
             state = llmtop_bench.new_state(mock.url, False, None, installed)
-            screen = BenchScreen(30, 110, [ord('l'), ord('q')], state)
+            screen = BenchScreen(30, 110, [ord('l'), curses.KEY_DOWN, curses.KEY_UP, 10, ord('q')], state)
             assert llmtop_bench.ui_loop(screen, state, BENCH_COLORS, rescan=lambda: installed[:1]) == 0
-            assert 'Ergebnis' in screen.all_text()
+            assert 'Sitzungen (2)' in screen.all_text() and 'Ergebnis' in screen.all_text()
+            assert state['session']['bench_id'] == llmtop_bench.load_sessions()[-1]['bench_id']
             state = llmtop_bench.new_state(mock.url, False, {'models': 'all'}, installed)
             screen = BenchScreen(30, 110, [ord('r'), ord('q')], state)
             llmtop_bench.ui_loop(screen, state, BENCH_COLORS, rescan=lambda: installed[:1])
@@ -2818,6 +2825,214 @@ def test_web_page_accessibility_markers():
     assert 'tabindex="-1" ${S.bench.selected' not in page
     assert '<tr class="click' not in page and '<tr tabindex="0" class="click' in page
     assert 'setInterval(' not in page  # Schleifen planen sich selbst (Backoff)
+
+
+# ------------------------------------------------------------ TUI-Review 2.5.19 --
+
+def test_tui_footer_keeps_quit_and_help_by_priority():
+    full = llmtop_tui.fit_footer(llmtop_tui.FOOTER_ITEMS, 1000)
+    assert full == llmtop_tui.FOOTER_TEXT and 'a fokus' in full
+    narrow = llmtop_tui.fit_footer(llmtop_tui.FOOTER_ITEMS, 40)
+    assert narrow.startswith('q quit   h help') and len(narrow) <= 40
+    assert '↵ details' in llmtop_tui.fit_footer(llmtop_tui.FOOTER_ITEMS, 60)
+    assert 'o setup' not in llmtop_tui.fit_footer(llmtop_tui.FOOTER_ITEMS, 80)
+
+
+def test_tui_columns_protect_model_and_numbers():
+    widths = {'zeit': 5, 'quelle': 45, 'modell': 25, 'status': 11, 'tokens': 10, 'komp': 5, 'kontext': 19}
+    names = ('zeit', 'quelle', 'modell', 'status', 'tokens', 'komp', 'kontext')
+    columns = dict(llmtop_tui.fit_columns(widths, names, 78, lambda n: 5))
+    assert columns['tokens'] == 10 and columns['status'] == 11  # Zahlen/Status nie gekürzt
+    assert columns['modell'] >= 18 and columns['quelle'] <= 18
+    assert sum(columns.values()) + len(columns) - 1 <= 78
+    tiny = dict(llmtop_tui.fit_columns({'zeit': 5, 'quelle': 30, 'modell': 25, 'status': 8},
+                                       ('zeit', 'quelle', 'modell', 'status'), 38, lambda n: 4))
+    assert set(tiny) == {'zeit', 'quelle', 'modell', 'status'} and sum(tiny.values()) + 3 <= 38
+    assert llmtop_tui._fit('270/8.2k', 6) == '270/8…' and llmtop_tui._fit('abc', 5) == 'abc'
+    assert llmtop_tui._context_text(3, 19).endswith('] 3%') and llmtop_tui._context_text(55, 5) == '55%'
+
+
+def test_tui_time_column_uses_local_time_and_date_for_older_runs():
+    now = datetime.now(timezone.utc)
+    assert llmtop_tui._time_text(now.isoformat(), False) == now.astimezone().strftime('%H:%M')
+    old = datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)
+    assert llmtop_tui._time_text(old.isoformat(), False) == old.astimezone().strftime('%d.%m')
+    assert llmtop_tui._time_text(old.isoformat(), True) == old.astimezone().strftime('%d.%m %H:%M')
+
+
+def test_tui_energy_for_bench_and_direct_runs():
+    bench = {'source': 'bench', 'energy': {'energy_j': 7200}}
+    assert llmtop_tui._webui_energy_wh(bench) == 2.0
+    assert llmtop_tui._webui_energy_wh({'source': 'ollama-cli', 'energy': {'energy_j': 3600}}) == 1.0
+    assert llmtop_tui._webui_energy_wh({'source': 'hermes', 'execution_scope': 'remote',
+                                        'energy': {'energy_j': 3600}}) is None
+
+
+def test_tui_layout_keeps_models_and_history_visible():
+    gpus = [{'name': 'NVIDIA GeForce RTX 5070 Laptop GPU', 'util': 1, 'mem_used': 2, 'mem_total': 8151,
+             'vram_pct': 0.1, 'temp_c': 40.0, 'power_watt': 10.0, 'power_limit': 115.0, 'source': 'nvidia-smi'},
+            {'name': 'AMD Strix', 'util': 5, 'mem_used': 465, 'mem_total': 512, 'vram_pct': 90.8,
+             'temp_c': 41.0, 'power_watt': 12.0, 'power_limit': None, 'source': 'sysfs', 'power_scope': 'cpu'}]
+    history = [{'schema': 2, 'run_id': f'r{i}', 'source': 'ollama-cli', 'model': 'qwen3.6:35b-a3b-coding',
+                'status': 'completed', 'finished_at': f'2030-01-01T00:{i:02d}:00Z',
+                'prompt_tokens': 200, 'output_tokens': 70} for i in range(12)]
+    loaded = {'name': 'qwen3.6:35b-a3b-coding', 'size': 24 * 1024 ** 3, 'size_vram': 7 * 1024 ** 3,
+              'context_length': 65536, 'runner': 'llamacpp', 'details': {'parameter_size': '35.5B',
+              'quantization_level': 'Q4_K_M'},
+              'expires_at': (datetime.now(timezone.utc) + timedelta(minutes=29)).isoformat()}
+    for height, width in ((26, 80), (30, 100), (32, 80)):
+        state = _layout_state(gpus=gpus, cpu_power_watt=20.0, run_history=list(history),
+                              ollama={'ok': True, 'version': 't', 'error': None, 'models': [loaded]})
+        state['colors'] = dict(state['colors'], status_amber=0, status_orange=0)
+        screen = _GridScreen(height, width)
+        llmtop_tui._draw(screen, state, 'http://localhost:11434', 0.5)
+        text = screen.dump()
+        assert 'qwen3.6:35b-a3b-coding' in text.split('Aktuelle Runs')[0], (height, width)
+        assert 'llamacpunload' not in text and 'unload in' in text, (height, width)
+        history_rows = [line for line in text.splitlines() if 'erledigt' in line]
+        assert len(history_rows) >= 3, (height, width, text)
+        assert 'iGPU fest' in text
+        assert ('history' in {kind for kind, _key in state['_row_map'].values()})
+        assert screen.oob == [], (height, width, screen.oob[:3])
+    compact = _layout_state(gpus=list(reversed(gpus)))
+    compact['colors'] = dict(compact['colors'], status_amber=0, status_orange=0)
+    screen = _GridScreen(24, 80)
+    llmtop_tui._draw(screen, compact, 'http://localhost:11434', 0.5)
+    assert 'GPU1' in screen.dump() and 'VRAM 0 %' in screen.dump()  # eigene Karte statt iGPU
+
+
+def test_tui_hidden_models_wording():
+    models = [{'name': f'm{i}', 'size': 100, 'size_vram': 100, 'details': {}} for i in range(9)]
+    state = _layout_state(ollama={'ok': True, 'version': 't', 'error': None, 'models': models})
+    screen = _GridScreen(26, 100)
+    llmtop_tui._draw(screen, state, 'http://localhost:11434', 0.5)
+    text = screen.dump()
+    assert '1 weitere Modelle' not in text
+    assert 'weitere' in text or 'Modelle geladen:' in text or all(f'm{i}' in text for i in range(9))
+
+
+def test_tui_grouped_history_is_cached_per_list():
+    runs = [{'run_id': 'a', 'source': 'pi', 'session_id': 's', 'model': 'm', 'status': 'completed',
+             'finished_at': '2030-01-01T00:00:00Z'}]
+    first = llmtop_tui.grouped_history(runs, 'zeit', True)
+    assert llmtop_tui.grouped_history(runs, 'zeit', True) is first
+    assert llmtop_tui.grouped_history(list(runs), 'zeit', True) is not first
+
+
+def test_tui_focus_marks_section_title():
+    state = _layout_state(run_focus=True)
+    state['colors'] = dict(state['colors'], cursor='cursor')
+    screen = _GridScreen(40, 120)
+    llmtop_tui._draw(screen, state, 'http://localhost:11434', 0.5)
+    assert ('Aktuelle Runs', 'cursor') in screen.marked
+    state = _layout_state(run_focus=False)
+    state['colors'] = dict(state['colors'], cursor='cursor')
+    screen = _GridScreen(40, 120)
+    llmtop_tui._draw(screen, state, 'http://localhost:11434', 0.5)
+    assert any(text.startswith('History (') for text, kind in screen.marked if kind == 'cursor')
+
+
+def test_primary_gpu_prefers_dedicated_card():
+    igpu = {'source': 'sysfs', 'mem_total': 512}
+    dgpu = {'source': 'nvidia-smi', 'mem_total': 8151}
+    assert llmtop_sources.primary_gpu([igpu, dgpu]) == (1, dgpu)
+    assert llmtop_sources.primary_gpu([igpu]) == (0, igpu) and llmtop_sources.primary_gpu([]) == (None, None)
+    assert llmtop_sources.is_uma_gpu(igpu) and not llmtop_sources.is_uma_gpu(dgpu)
+
+
+def test_bench_cancel_needs_confirmation():
+    class Runner:
+        cancel = threading.Event()
+    state = _bench_state()
+    state.update(phase='run', runner=Runner())
+    handle = llmtop_bench.handle_run_key
+    assert handle(state, ord('q')) == 'confirm' and not Runner.cancel.is_set()
+    assert handle(state, ord('x')) is None and not Runner.cancel.is_set() and 'weiter' in state['message']
+    assert handle(state, ord('q')) == 'confirm'
+    assert handle(state, ord('j')) == 'cancel' and Runner.cancel.is_set() and state['cancelling']
+
+
+def test_bench_embedding_models_are_not_selectable():
+    installed = [{'model': 'chat:1b', 'params': '1B', 'quant': 'Q4', 'size_bytes': 1, 'hint': 'passt in VRAM'},
+                 {'model': 'emb:1b', 'params': '1B', 'quant': 'F16', 'size_bytes': 1, 'hint': 'nur Embedding',
+                  'embedding_only': True}]
+    state = llmtop_bench.new_state('http://x', False, {'models': 'all'}, installed)
+    assert state['selected'] == {'chat:1b'}
+    state['cursor'] = 1
+    llmtop_bench.handle_select_key(state, ord(' '))
+    assert state['selected'] == {'chat:1b'} and 'Embedding' in state['message']
+    llmtop_bench.handle_select_key(state, ord('a'))
+    llmtop_bench.handle_select_key(state, ord('a'))
+    assert state['selected'] == {'chat:1b'}
+
+
+def test_bench_summary_derives_power_for_old_sessions_and_local_time():
+    model = {'summary': {'quality': 90.0}, 'tasks': [
+        {'metrics': {'gpu_power_mean_w': 30.0, 'temp_max_c': 70.0}},
+        {'metrics': {'gpu_power_mean_w': 40.0, 'temp_max_c': 75.0, 'cpu_temp_max_c': 60.0}}]}
+    summary = llmtop_bench._summary(model)
+    assert summary['gpu_power_med_w'] == 35.0 and summary['gpu_temp_max_c'] == 75.0
+    assert summary['cpu_temp_max_c'] == 60.0 and summary['quality'] == 90.0
+    assert llmtop_bench._summary({'summary': {'gpu_power_med_w': 1.0}, 'tasks': []})['gpu_power_med_w'] == 1.0
+    assert 'UTC' not in llmtop_bench._when('2026-11-29T20:14:00Z')
+
+
+def test_bench_result_category_grid_has_gap_and_sessions_view():
+    session = _bench_session()
+    for model in session['models']:
+        model['scores'] = {'categories': {c: 1.0 for c in llmtop_bench.CATEGORIES}}
+    state = _bench_state()
+    state.update(phase='result', session=session)
+    screen = BenchScreen(24, 80)
+    llmtop_bench.draw_result(screen, state, BENCH_COLORS)
+    assert '100Logik' not in screen.text().replace(' ', '') or '100 ' in screen.text()
+    rows = [(y, x, t) for y, x, t, _a in screen.frames[-1] if t.strip() == '100']
+    lefts = sorted({x for _y, x, _t in rows})
+    assert len(lefts) == 2 and all(x + 3 < 38 or x > 38 for x in lefts)
+    state.update(sessions=[dict(session, bench_id='a' * 8), dict(session, bench_id='b' * 8)],
+                 sessions_cursor=0, sessions_offset=0, phase='sessions')
+    screen = BenchScreen(24, 80)
+    llmtop_bench.draw_sessions(screen, state, BENCH_COLORS)
+    assert 'Sitzungen (2)' in screen.text() and screen.oob == []
+    assert llmtop_bench.handle_sessions_key(state, curses.KEY_DOWN) is None and state['sessions_cursor'] == 1
+    assert llmtop_bench.handle_sessions_key(state, 10) == 'open'
+    assert llmtop_bench.handle_sessions_key(state, 27) == 'back'
+    help_state = _bench_state()
+    llmtop_bench.handle_select_key(help_state, ord('h'))
+    screen = BenchScreen(24, 80)
+    llmtop_bench.draw_select(screen, help_state, BENCH_COLORS)
+    assert 'Hilfe' in screen.text() and 'q Ende' in screen.text()
+    assert llmtop_bench.handle_select_key(help_state, ord('x')) is None and not help_state['help']
+
+
+class _GridScreen:
+    """Testdouble mit Zeichenraster, Bereichsprüfung und Merker für Cursor-Hervorhebungen."""
+
+    def __init__(self, height, width):
+        self.h, self.w = height, width
+        self.grid = [[' '] * width for _ in range(height)]
+        self.oob, self.marked = [], []
+
+    def getmaxyx(self):
+        return self.h, self.w
+
+    def erase(self):
+        self.grid = [[' '] * self.w for _ in range(self.h)]
+
+    def refresh(self):
+        pass
+
+    def addstr(self, y, x, text, attr=0):
+        if not (0 <= y < self.h and 0 <= x and x + len(text) <= self.w):
+            self.oob.append((y, x, text))
+        if attr == 'cursor':
+            self.marked.append((text, 'cursor'))
+        for i, char in enumerate(text):
+            if 0 <= y < self.h and 0 <= x + i < self.w:
+                self.grid[y][x + i] = char
+
+    def dump(self):
+        return '\n'.join(''.join(row).rstrip() for row in self.grid)
 
 
 def test_web_cli_options_require_web():

@@ -13,13 +13,32 @@ from datetime import datetime, timezone
 VERSION = "?"
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")
 HISTORY_WRITE_INTERVAL = 5.0
-# h help steht vorn, damit die Hilfe auch in schmalen Terminals erreichbar bleibt.
-FOOTER_TEXT = ("q quit   h help   b bench   r reload   o setup   x sudo   c clear   "
-               "↵ details   ↑↓ cursor   s ▴▾ sort")
+# Fußzeile: (Taste, Bezeichnung, Priorität). Bei wenig Platz entfallen zuerst die
+# Einträge mit der höchsten Prioritätszahl; q und h bleiben immer sichtbar.
+FOOTER_ITEMS = (("q", "quit", 0), ("h", "help", 0), ("b", "bench", 3), ("r", "reload", 4),
+                ("o", "setup", 5), ("x", "sudo", 5), ("c", "clear", 4), ("↵", "details", 1),
+                ("↑↓", "cursor", 1), ("a", "fokus", 2), ("s ▴▾", "sort", 2))
+FOOTER_SEPARATOR = "   "
+
+
+def fit_footer(items, width, separator=FOOTER_SEPARATOR):
+    """Wählt Fußzeilen-Einträge nach Priorität, behält aber ihre Reihenfolge bei."""
+    chosen = list(items)
+    text = lambda entries: separator.join(f"{key} {label}" for key, label, _prio in entries)
+    while chosen and len(text(chosen)) > width:
+        worst = max(prio for _key, _label, prio in chosen)
+        if worst == 0:
+            break
+        index = max(i for i, item in enumerate(chosen) if item[2] == worst)
+        del chosen[index]
+    return text(chosen)
+
+
+FOOTER_TEXT = fit_footer(FOOTER_ITEMS, 10 ** 6)
 
 from llmtop_metrics import (
     DEFAULT_RUN_HISTORY_LIMIT, HISTORY_COLUMNS, CollectorService, _parse_time, _token_value,
-    backfill_context_limits, clear_run_history, compact_tokens, context_values,
+    backfill_context_limits, clear_run_history, compact_tokens, context_values, run_history_path,
     format_duration, history_header_label, pi_cloud_models, load_run_events, load_run_history, model_for_run,
     prefill_cell, run_group_key, run_identity_label, run_timing_detail, snapshot_record,
     sort_run_history, run_source_label, source_label, token_rate, total_tokens, ttft_cell,
@@ -30,7 +49,7 @@ log = logging.getLogger(__name__)
 from llmtop_adapters import hermes_adapter_status
 from llmtop_sources import (
     CPU_POWER_DISPLAY_SCALE_W, GPU_POWER_DISPLAY_SCALE_W, PrivilegedRaplReader,
-    bar, collect_cpu_power,
+    bar, collect_cpu_power, is_uma_gpu, primary_gpu,
     collect_gpus, collect_ollama, cpu_count, cpu_name, cpu_percent,
     cpu_temperature, get_ram_pct, read_cpu_totals,
 )
@@ -48,6 +67,60 @@ def _add(scr, y, x, text, attr=0, indent=True):
         scr.addstr(y, x, s, attr)
     except curses.error:
         pass
+
+
+def _fit(text, width):
+    """Kürzt sichtbar mit „…“, statt Werte stillschweigend abzuschneiden."""
+    text = str(text)
+    if width <= 0:
+        return ""
+    return text if len(text) <= width else (text[:width - 1] + "…" if width > 1 else text[:width])
+
+
+def _context_text(pct, width):
+    """Kontextzelle passend zur Spaltenbreite; der Prozentwert bleibt immer sichtbar."""
+    pct_text = f"{pct:.0f}%" if pct is not None else "n/a"
+    bar_w = min(12, width - len(pct_text) - 3)
+    return f"{bar(pct, bar_w)} {pct_text}" if bar_w >= 3 else pct_text
+
+
+def _local_time(value):
+    parsed = _parse_time(value)
+    return parsed.astimezone() if parsed else None
+
+
+def _time_text(value, wide):
+    """Zeitspalte in Ortszeit: breit mit Datum, schmal heute HH:MM, sonst Tag.Monat."""
+    stamp = _local_time(value)
+    if not stamp:
+        return "n/a"
+    if wide:
+        return stamp.strftime("%d.%m %H:%M")
+    return stamp.strftime("%H:%M") if stamp.date() == datetime.now().astimezone().date() else stamp.strftime("%d.%m")
+
+
+_GROUP_CACHE = {"key": None, "runs": None, "value": None}
+_WIDTH_CACHE = {}
+
+
+def grouped_history(runs, column="zeit", descending=True):
+    """Sortierte Runs und Gruppen; zwischengespeichert, solange sich die Liste nicht ändert."""
+    key = (id(runs), len(runs), column, descending)
+    if _GROUP_CACHE["key"] == key and _GROUP_CACHE["runs"] is runs:
+        return _GROUP_CACHE["value"]
+    sorted_runs = sort_run_history(runs, column, descending)
+    value = (sorted_runs, build_history_groups(sorted_runs, column, descending))
+    _GROUP_CACHE.update(key=key, runs=runs, value=value)
+    return value
+
+
+def _cached_widths(key, compute):
+    """Spaltenbreiten der History nur bei geänderten Daten, Größe oder Sortierung neu berechnen."""
+    if key not in _WIDTH_CACHE:
+        if len(_WIDTH_CACHE) > 16:
+            _WIDTH_CACHE.clear()
+        _WIDTH_CACHE[key] = compute()
+    return _WIDTH_CACHE[key]
 
 
 def _temp_color(colors, temp_c):
@@ -162,15 +235,19 @@ def _latest_history_run(runs):
                                       str(run.get("run_id", ""))))
 
 
-def _webui_energy_wh(run):
-    """Liefert gemessene Energie für WebUI- und lokale Pi-Ollama-Runs in Wh."""
+def energy_supported(run):
+    """Quellen mit lokal gemessener Energie (Cloud-Runs haben keinen sinnvollen Wert)."""
     if not isinstance(run, dict):
-        return None
-    supported = (run.get("source") == "open-webui" or
-                 (run.get("source") == "hermes" and run.get("execution_scope") == "local") or
-                 (run.get("source") == "pi" and
-                  str(run.get("provider", "")).casefold() == "ollama"))
-    if not supported:
+        return False
+    source = run.get("source")
+    return (source in ("open-webui", "bench", "ollama-cli") or
+            (source == "hermes" and run.get("execution_scope") == "local") or
+            (source == "pi" and str(run.get("provider", "")).casefold() == "ollama"))
+
+
+def _webui_energy_wh(run):
+    """Liefert gemessene Energie lokaler Runs (WebUI, Benchmark, Client, Pi/Hermes lokal) in Wh."""
+    if not energy_supported(run):
         return None
     energy = run.get("energy")
     value = energy.get("energy_j") if isinstance(energy, dict) else None
@@ -357,6 +434,8 @@ def history_overlay_lines(overlay, chart_width=None):
             f"{first_label} → {last_label}", chart_width))
     for index, run in enumerate(runs, 1):
         lines.append((f"Lauf {index} · {run.get('run_id', 'n/a')}", True))
+        lines.extend((f"  {text}", False) for text in _run_summary_lines(run))
+        lines.append(("  Rohdaten", False))
         keys = [key for key in sorted(run) if not key.startswith("_") and key != "age_seconds"]
         key_width = max([18] + [len(key) for key in keys])
         for key in keys:
@@ -371,6 +450,37 @@ def history_overlay_lines(overlay, chart_width=None):
                 value = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             lines.append((f"{key:<{key_width}} {value}", False))
     return lines
+
+
+def _run_summary_lines(run):
+    """Beschriftete Kernwerte eines Runs (Ortszeit, gerundet) für das Detailfenster."""
+    def stamp(key):
+        value = _local_time(run.get(key))
+        return value.strftime("%d.%m.%Y %H:%M:%S") if value else None
+
+    def seconds(key):
+        value = _token_value(run, key)
+        return f"{value:.2f} s" if value is not None else None
+
+    def tokens(key):
+        value = _token_value(run, key)
+        return compact_tokens(value) if value is not None else None
+    used, limit, pct = context_values(run, None)
+    rate = token_rate(run)
+    energy = _webui_energy_wh(run)
+    rows = (("Quelle", run_source_label(run)), ("Modell", run.get("model")),
+            ("Status", RUN_STATUS_LABELS.get(run.get("status"), run.get("status"))),
+            ("Start", stamp("started_at")), ("Ende", stamp("finished_at")),
+            ("Prompt", tokens("prompt_tokens")), ("Ausgabe", tokens("output_tokens")),
+            ("Kontext", f"{compact_tokens(used)} / {compact_tokens(limit)} ({pct:.0f} %)"
+             if used is not None and limit and pct is not None else tokens("context_tokens")),
+            ("Tok/s", f"{rate:.1f}" if rate is not None else None),
+            ("TTFT", seconds("first_token_duration_s")), ("Laden", seconds("load_duration_s")),
+            ("Prefill", seconds("prompt_eval_duration_s")), ("Decode", seconds("eval_duration_s")),
+            ("Dauer", format_duration(_history_duration(run)) if _history_duration(run) is not None else None),
+            ("Energie", f"{energy:.3f} Wh" if energy is not None else None),
+            ("Kompaktierungen", _token_value(run, "compactions") or None), ("Fehler", run.get("error")))
+    return [f"{label:<16} {value}" for label, value in rows if value not in (None, "")]
 
 
 def draw_history_overlay(scr, overlay, colors, offset=0):
@@ -436,10 +546,10 @@ def build_history_groups(sorted_runs, column="zeit", descending=True):
 
 def history_display_items(runs, column="zeit", descending=True, expanded=()):
     """Liefert den sichtbaren History-Strom aus Gruppen- und Run-Zeilen."""
-    sorted_runs = sort_run_history(runs, column, descending)
+    sorted_runs, groups = grouped_history(runs, column, descending)
     expanded = set(expanded or ())
     items = []
-    for group in build_history_groups(sorted_runs, column, descending):
+    for group in groups:
         group_key = group["key"]
         if group["grouped"]:
             items.append({"kind": "group", "key": ("group", group_key), "group": group})
@@ -456,8 +566,8 @@ def normalize_history_state(state):
     sorted_runs, items = history_display_items(
         state.get("run_history", []), state.get("history_sort", "zeit"),
         state.get("history_desc", True), state.get("history_expanded", ()))
-    group_keys = {group["key"] for group in build_history_groups(
-        sorted_runs, state.get("history_sort", "zeit"), state.get("history_desc", True))
+    group_keys = {group["key"] for group in grouped_history(
+        state.get("run_history", []), state.get("history_sort", "zeit"), state.get("history_desc", True))[1]
         if group["grouped"]}
     state["history_expanded"] = set(state.get("history_expanded", ())) & group_keys
     item_keys = [item["key"] for item in items]
@@ -478,12 +588,19 @@ def _init_colors():
          "error": curses.A_BOLD, "offload_good": curses.A_BOLD,
          "offload_mixed": curses.A_BOLD, "offload_cpu": curses.A_BOLD}
     if curses.COLORS >= 8:
-        curses.init_pair(1, curses.COLOR_GREEN, curses.COLOR_BLACK)
-        curses.init_pair(2, curses.COLOR_YELLOW, curses.COLOR_BLACK)
-        curses.init_pair(3, curses.COLOR_RED, curses.COLOR_BLACK)
-        curses.init_pair(4, curses.COLOR_CYAN, curses.COLOR_BLACK)
-        curses.init_pair(5, curses.COLOR_MAGENTA, curses.COLOR_BLACK)
-        curses.init_pair(6, curses.COLOR_WHITE, curses.COLOR_BLACK)
+        # Standardhintergrund des Terminals behalten (-1): kein schwarzer Block in
+        # hellen oder transparenten Terminals. Ohne Unterstützung bleibt Schwarz.
+        try:
+            curses.use_default_colors()
+            bg, fg = -1, -1
+        except curses.error:
+            bg, fg = curses.COLOR_BLACK, curses.COLOR_WHITE
+        curses.init_pair(1, curses.COLOR_GREEN, bg)
+        curses.init_pair(2, curses.COLOR_YELLOW, bg)
+        curses.init_pair(3, curses.COLOR_RED, bg)
+        curses.init_pair(4, curses.COLOR_CYAN, bg)
+        curses.init_pair(5, curses.COLOR_MAGENTA, bg)
+        curses.init_pair(6, fg, bg)
         curses.init_pair(7, curses.COLOR_BLACK, curses.COLOR_CYAN)
         c["status_green"] = curses.color_pair(1) | curses.A_BOLD
         c["bar_bracket"] = curses.color_pair(4)
@@ -494,8 +611,8 @@ def _init_colors():
         c["status_amber"] = curses.color_pair(2) | curses.A_BOLD
         c["status_orange"] = curses.color_pair(2)
         if curses.COLORS >= 256:
-            curses.init_pair(8, 214, curses.COLOR_BLACK)
-            curses.init_pair(9, 208, curses.COLOR_BLACK)
+            curses.init_pair(8, 214, bg)
+            curses.init_pair(9, 208, bg)
             c["status_amber"] = curses.color_pair(8) | curses.A_BOLD
             c["status_orange"] = curses.color_pair(9) | curses.A_BOLD
         c["rate_green"] = curses.color_pair(1)
@@ -513,6 +630,43 @@ def _init_colors():
     return c
 
 
+NARROW_COLUMNS = ("zeit", "quelle", "modell", "status")
+MID_COLUMNS = NARROW_COLUMNS + ("tokens", "komp", "kontext")
+WIDE_COLUMNS = MID_COLUMNS + ("rate", "dauer", "prefill", "ttft", "wh")
+# Bei Platzmangel entfallen Spalten in dieser Reihenfolge; Zahlen werden nie gekürzt.
+DROP_ORDER = ("wh", "ttft", "prefill", "dauer", "rate", "komp", "kontext", "tokens")
+NUMERIC_COLUMNS = frozenset(("tokens", "komp", "rate", "dauer", "prefill", "ttft", "wh"))
+
+
+def fit_columns(widths, names, available, header_width):
+    """Verteilt die Breite: Quelle und Kontext zuerst kürzen, Modell erst danach,
+    dann ganze Zahlenspalten weglassen; Zahlen selbst werden nie abgeschnitten."""
+    names = list(names)
+    widths = dict(widths)
+
+    def total():
+        return sum(widths[n] for n in names) + len(names) - 1
+
+    def shrink(name, target):
+        if name in names and total() > available:
+            floor = max(target, header_width(name))
+            widths[name] = max(floor, min(widths[name], widths[name] - (total() - available)))
+
+    shrink("quelle", 18)
+    shrink("kontext", 11)   # kürzerer Balken, Prozentwert bleibt
+    shrink("modell", 18)
+    for name in DROP_ORDER:
+        if total() <= available:
+            break
+        if name in names:
+            names.remove(name)
+    shrink("quelle", 6)
+    shrink("modell", 8)
+    shrink("kontext", 5)
+    shrink("status", 8)
+    return tuple((name, widths[name]) for name in names)
+
+
 def _draw(scr, st, host, interval):
     scr.erase()
     h, w = scr.getmaxyx()
@@ -526,18 +680,22 @@ def _draw(scr, st, host, interval):
     cursor_attr = colors["cursor"]
     label_w = 9
     bar_w = max(8, min(24, w - 50))
+    oll = st["ollama"]
+    wide_time = w >= 118
+    run_focus = bool(st.get("run_focus"))
+    row_map = st["_row_map"] = {}
 
-    def section(row, title):
-        x = 0
-        prefix = f"── {title} "
-        _add(scr, row, x, prefix + "─" * max(0, w - len(prefix) - 1),
+    def section(row, title, focused=False):
+        prefix = "── "
+        _add(scr, row, 0, f"{prefix}{title} " + "─" * max(0, w - len(prefix) - len(title) - 2),
              colors["structure"], indent=False)
+        if focused:
+            _add(scr, row, len(prefix), title, cursor_attr, indent=False)
         return row + 1
 
     def run_status(run):
-        return {"running": "aktiv", "completed": "erledigt",
-                "cancelled": "abgebrochen", "error": "Fehler"}.get(
-                    str(run.get("status", "unknown")), str(run.get("status", "unknown")))
+        status = str(run.get("status", "unknown"))
+        return RUN_STATUS_LABELS.get(status, status)
 
     def draw_meter(row, x, pct, width, fill_attr, bracket_attr=None):
         """Zeichnet den Inhalt farbig und erlaubt eine gedimmte Sonderzeile."""
@@ -567,47 +725,64 @@ def _draw(scr, st, host, interval):
             _add(scr, row, x + len(detail), accent, accent_attr or colors["secondary"])
         return row + 1
 
+    def cpu_power_sensor(row, with_detail=True):
+        """CPU-Leistung relativ zur Grenze bzw. zur Darstellungsskala (beide Layouts)."""
+        power_watt = st.get("cpu_power_watt")
+        power_limit = st.get("cpu_power_limit")
+        power_pct = (min(100.0, 100.0 * power_watt / power_limit)
+                     if power_watt is not None and power_limit and power_limit > 0 else None)
+        meter_pct = (power_pct if power_pct is not None else
+                     min(100.0, 100.0 * power_watt / CPU_POWER_DISPLAY_SCALE_W)
+                     if power_watt is not None else None)
+        value = (f"{power_pct:.1f} %" if power_pct is not None else
+                 f"{power_watt:.1f} W" if power_watt is not None else "n/a")
+        detail = st.get("cpu_power_source") or "keine CPU-Powerquelle"
+        if with_detail and power_watt is not None and power_limit and power_limit > 0:
+            detail = f"{power_watt:.1f} W / {power_limit:.1f} W  ·  {detail}"
+        rapl_status = st.get("rapl_status")
+        if power_watt is None and rapl_status == "nicht aktiviert":
+            detail += "  ·  x: sudo aktivieren"
+        elif power_watt is None and rapl_status:
+            detail += f"  ·  {rapl_status}"
+        attr = (_util_color(colors, power_pct) if power_pct is not None else
+                colors["status_green"] if power_watt is not None else colors["secondary"])
+        return sensor(row, "Power", meter_pct, value, detail, value_attr=attr, meter_attr=attr)
+
+    def vram_sensor(row, g):
+        vram_pct = g["vram_pct"]
+        value = f"{vram_pct:.1f} %" if vram_pct is not None else "n/a"
+        detail = f"{g['mem_used']:.0f} / {g['mem_total']:.0f} MiB"
+        if is_uma_gpu(g):
+            # Fester iGPU-Bereich: hohe Belegung ist normal, daher neutral statt rot.
+            uma = colors["context_label"]
+            return sensor(row, "VRAM", vram_pct, value, detail + " · iGPU fest",
+                          value_attr=uma, meter_attr=uma)
+        return sensor(row, "VRAM", vram_pct, value, detail)
+
     def draw_header(ollama):
         """Zeichnet Identitaet und Dienste als nebeneinanderliegende Statuspunkte."""
         version = ollama["version"] if ollama["ok"] else "?"
         collector_active = st.get("collector_status", "nicht aktiv").startswith("aktiv")
-        pi_active = bool(st.get("pi_adapter_active"))
-        hermes_active = hermes_adapter_status()
-        services = (
-            ("Ollama", ollama["ok"]),
-            ("Collector", collector_active),
-            ("Pi", pi_active),
-            ("Hermes", hermes_active),
-        )
+        services = (("Ollama", ollama["ok"]), ("Collector", collector_active),
+                    ("Pi", bool(st.get("pi_adapter_active"))), ("Hermes", hermes_adapter_status()))
         icon = tuple(PIXEL_ICON) if isinstance(PIXEL_ICON, (tuple, list)) else (PIXEL_ICON,) * 4
         icon = (icon + (icon[-1],) * 4)[:4]
         for row, pixel in enumerate(icon):
             _add(scr, row, 1, pixel, colors["structure"], indent=False)
-
-        # Die Punkte bleiben auch bei weiteren Diensten in einer gemeinsamen Zeile.
         x = 11
         _add(scr, 0, x, f"llmtop {VERSION}", colors["structure"], indent=False)
-        if w >= 72:
-            _add(scr, 1, x, f"Ollama v{version}", colors["secondary"], indent=False)
-            cursor = x
-            for index, (label, active) in enumerate(services):
-                if index:
-                    cursor += 2
-                _add(scr, 2, cursor, "●", colors["status_green"] if active else colors["error"], indent=False)
-                _add(scr, 2, cursor + 2, label, colors["secondary"], indent=False)
-                cursor += 2 + len(label)
-        else:
-            # Abkuerzungen halten die Statuszeile auch im Mindestterminal sichtbar.
-            _add(scr, 1, x, f"Ollama v{version}", colors["secondary"], indent=False)
-            cursor = x
-            for index, (label, active) in enumerate(services):
-                if index:
-                    cursor += 1
-                _add(scr, 2, cursor, "●", colors["status_green"] if active else colors["error"], indent=False)
-                _add(scr, 2, cursor + 2, label[0], colors["secondary"], indent=False)
-                cursor += 3
+        _add(scr, 1, x, f"Ollama v{version}", colors["secondary"], indent=False)
+        cursor = x
+        for index, (label, active) in enumerate(services):
+            if index:
+                cursor += 2 if w >= 72 else 1
+            _add(scr, 2, cursor, "●", colors["status_green"] if active else colors["error"], indent=False)
+            # Abkürzungen halten die Statuszeile auch im Mindestterminal sichtbar.
+            text = label if w >= 72 else label[0]
+            _add(scr, 2, cursor + 2, text, colors["secondary"], indent=False)
+            cursor += 2 + len(text)
 
-    def draw_footer(text):
+    def draw_footer():
         """Zeichnet Navigation grau; Tasten und Steuersymbole bleiben Cyan."""
         interval_text = f"-/+ intervall {interval:.1f}s"
         interval_x = max(0, w - len(interval_text) - 1)
@@ -615,71 +790,25 @@ def _draw(scr, st, host, interval):
         def footer_part(value, x):
             _add(scr, h - 1, x, value, colors["secondary"], indent=False)
             for offset, char in enumerate(value):
-                is_key = (char in "qrxochsb" and
+                is_key = (char in "qrxochsba" and
                           (offset == 0 or value[offset - 1].isspace()) and
                           (offset + 1 == len(value) or value[offset + 1].isspace()))
                 if char in "▴▾↑↓↵-/+" or is_key:
                     _add(scr, h - 1, x + offset, char, colors["structure"], indent=False)
 
-        footer_part(text[:max(0, interval_x - 1)], 0)
+        footer_part(fit_footer(FOOTER_ITEMS, max(0, interval_x - 1)), 0)
         footer_part(interval_text, interval_x)
 
-    def table_columns(runs, cell):
-        """Ermittelt Breiten aus allen Zeilen der jeweiligen Tabelle."""
-        # Quelle/Provider bleibt auch in schmalen Ansichten sichtbar; weitere
-        # Spalten folgen, sobald der verfügbare Platz dies zulässt.
-        if w >= 118:
-            names = ("zeit", "quelle", "modell", "status", "tokens", "komp", "kontext", "rate", "dauer", "prefill", "ttft", "wh")
-        elif w >= 80:
-            names = ("zeit", "quelle", "modell", "status", "tokens", "komp", "kontext")
-        else:
-            names = ("zeit", "quelle", "modell", "status")
-
-        widths = []
-        for name in names:
-            header = history_header_label(name, st["history_sort"], st["history_desc"])
-            values = [cell(run, name) for run in runs]
-            widths.append(max(len(header), *(len(value) for value in values), 1))
-
-        # Inhalt wird nur dann gekürzt, wenn er nicht ins Terminal passt.
-        # Die Mindestbreite schützt Überschriften und die Kontextkennung. Die
-        # Quellenkennung wird zuletzt gekürzt, damit ihr verfügbarer Platz
-        # möglichst vollständig erhalten bleibt.
-        minimums = [max(len(history_header_label(name, st["history_sort"], st["history_desc"])),
-                        9 if name == "kontext" else 1)
-                    for name in names]
-        overflow = sum(widths) + len(widths) - 1 - max(1, w - 2)
-        while overflow > 0:
-            candidates = [index for index, width in enumerate(widths)
-                          if width > minimums[index] and names[index] != "quelle"]
-            if not candidates:
-                candidates = [index for index, width in enumerate(widths)
-                              if width > minimums[index]]
-            if not candidates:
-                break
-            index = max(candidates, key=lambda item: widths[item] - minimums[item])
-            widths[index] -= 1
-            overflow -= 1
-        return tuple(zip(names, widths))
-
     def context_table_cell(run, model=None):
-        used, limit, pct = context_values(run, model)
+        used, _limit, pct = context_values(run, model)
         if used is None:
             return "n/a"
-        pct_text = f"{pct:.0f}%" if pct is not None else "n/a"
-        meter = bar(pct, 12)
-        # Der Prozentwert folgt direkt mit einem Leerzeichen auf den Balken;
-        # das Kontextlimit steht in der Tokenspalte.
-        return f"{meter} {pct_text}"
+        return _context_text(pct, 19)  # volle Breite: 12er-Balken plus Prozentwert
 
     def history_cell(run, column):
         model = model_for_run(run, oll.get("models", [])) if oll else None
         if column == "zeit":
-            finished = _parse_time(run.get("finished_at"))
-            if not finished:
-                value = "n/a"
-            else:
-                value = finished.strftime("%d.%m %H:%M") if w >= 118 else finished.strftime("%H:%M")
+            value = _time_text(run.get("finished_at"), wide_time)
             return "  " + value if run.get("_history_child") else value
         if column == "quelle":
             return run.get("_source_label") or run_source_label(run)
@@ -715,50 +844,72 @@ def _draw(scr, st, host, interval):
             return ttft_cell(run)
         if column == "wh":
             value = _webui_energy_wh(run)
-            supported = (run.get("source") == "open-webui" or
-                         (run.get("source") == "hermes" and run.get("execution_scope") == "local") or
-                         (run.get("source") == "pi" and
-                          str(run.get("provider", "")).casefold() == "ollama"))
-            return f"{value:.3f} Wh" if value is not None else "n/a" if supported else ""
+            return f"{value:.3f} Wh" if value is not None else "n/a" if energy_supported(run) else ""
         return ""
 
     def current_run_cell(run, column):
         if column == "zeit":
-            stamp = _parse_time(run.get("finished_at") or run.get("started_at"))
-            value = stamp.strftime("%d.%m %H:%M") if stamp else "n/a"
+            value = _time_text(run.get("finished_at") or run.get("started_at"), wide_time)
             return "  " + value if run.get("_history_child") else value
         return history_cell(run, column)
 
-    def draw_history_context_cell(row, x, width, run, row_attr):
-        """Hält den History-Kontext statusgrau und übernimmt die Cursorhervorhebung."""
-        text = history_cell(run, "kontext")
-        _add(scr, row, x, text[:width].ljust(width), row_attr)
+    def header_width(name):
+        return len(history_header_label(name, st["history_sort"], st["history_desc"]))
 
-    def draw_live_context_cell(row, x, width, run):
-        used, limit, pct = context_values(run, model_for_run(run, oll.get("models", [])))
-        if used is None:
-            _add(scr, row, x, "n/a".ljust(width), colors["secondary"])
-            return
-        pct_text = f"{pct:.0f}%" if pct is not None else "n/a"
-        meter = draw_meter(row, x, pct, 12, _util_color(colors, pct))
-        percentage = f" {pct_text}"
-        _add(scr, row, x + len(meter), percentage[:max(0, width - len(meter))],
-             _util_color(colors, pct))
+    def table_columns(extra_rows=()):
+        """Spaltenbreiten aus History (zwischengespeichert) und aktuellen Runs."""
+        names = WIDE_COLUMNS if w >= 118 else MID_COLUMNS if w >= 80 else NARROW_COLUMNS
+        models_sig = tuple(sorted((str(m.get("name")), m.get("context_length"))
+                                  for m in oll.get("models") or []))
+        key = (id(history_runs), len(history_runs), st["history_sort"], st["history_desc"],
+               wide_time, models_sig, datetime.now().astimezone().date(), names)
 
-    def draw_history_table(row, max_rows, columns=None):
-        sorted_runs = history_runs
+        def compute():
+            _sorted, groups = grouped_history(st.get("run_history", []), st["history_sort"],
+                                              st["history_desc"])
+            rows = list(history_runs)
+            rows += [dict(g["aggregate"], _source_label="▸ " + g["aggregate"]["_source_label"])
+                     for g in groups if g["grouped"]]
+            rows += [indented_history_run(run) for g in groups if g["grouped"] for run in g["runs"]]
+            return {name: max((len(history_cell(run, name)) for run in rows), default=0)
+                    for name in names}
+        base = _cached_widths(key, compute)
+        widths = {name: max(header_width(name), base[name],
+                            max((len(current_run_cell(run, name)) for run in extra_rows), default=0), 1)
+                  for name in names}
+        return fit_columns(widths, names, max(1, w - 2), header_width)
+
+    def draw_cells(row, run, columns, attr, live=False):
+        x = 0
+        for name, width in columns:
+            if name == "kontext":
+                used, _limit, pct = context_values(run, model_for_run(run, oll.get("models", [])))
+                if live and used is not None:
+                    text = _context_text(pct, width)
+                    meter_len = text.find("]") + 1
+                    if meter_len:
+                        draw_meter(row, x, pct, meter_len - 2, _util_color(colors, pct))
+                        _add(scr, row, x + meter_len, text[meter_len:], _util_color(colors, pct))
+                    else:
+                        _add(scr, row, x, text.ljust(width), _util_color(colors, pct))
+                else:
+                    text = "n/a" if used is None else _context_text(pct, width)
+                    _add(scr, row, x, text[:width].ljust(width),
+                         attr if not live else colors["secondary"])
+            else:
+                text = (current_run_cell if live else history_cell)(run, name)
+                cell_attr = (_rate_color(colors, token_rate(run)) if live and name == "rate" else attr)
+                if name == "modell" and len(text) > width and " ×" in text:
+                    # Gruppenanzahl (×N) bleibt sichtbar; gekürzt wird der Modellname.
+                    base, count = text.rsplit(" ×", 1)
+                    text = _fit(base, max(1, width - len(count) - 2)) + " ×" + count
+                _add(scr, row, x, _fit(text, width).ljust(width), cell_attr)
+            x += width + 1
+
+    def draw_history_table(row, max_rows, columns, focused=True):
         items = history_items
-        groups = build_history_groups(sorted_runs, st["history_sort"], st["history_desc"])
-        # Der Aufklappmarker wird erst beim Rendern ergänzt; für die
-        # Spaltenberechnung muss er dennoch berücksichtigt werden.
-        aggregate_runs = [dict(group["aggregate"], _source_label="▸ " +
-                               group["aggregate"]["_source_label"])
-                          for group in groups if group["grouped"]]
-        child_runs = [indented_history_run(run) for group in groups if group["grouped"]
-                      for run in group["runs"]]
-        columns = columns or table_columns(sorted_runs + aggregate_runs + child_runs, history_cell)
-        total = len(sorted_runs)
-        group_count = len(groups)
+        groups = grouped_history(st.get("run_history", []), st["history_sort"], st["history_desc"])[1]
+        total = len(history_runs)
         data_rows = max(1, max_rows - 2)
         show_position = len(items) > data_rows and data_rows >= 2
         visible = data_rows - 1 if show_position else data_rows
@@ -772,7 +923,8 @@ def _draw(scr, st, host, interval):
             elif cursor_index >= offset + visible:
                 offset = cursor_index - visible + 1
         st["history_offset"] = offset
-        row = section(row, f"History ({total}/{DEFAULT_RUN_HISTORY_LIMIT} Runs · {group_count} Gruppen)")
+        row = section(row, f"History ({total}/{DEFAULT_RUN_HISTORY_LIMIT} Runs · {len(groups)} Gruppen)",
+                      focused)
         x = 0
         for name, width in columns:
             label = history_header_label(name, st["history_sort"], st["history_desc"])
@@ -780,6 +932,7 @@ def _draw(scr, st, host, interval):
             _add(scr, row, x, label[:width], attr)
             x += width + 1
         row += 1
+        line_width = sum(width for _name, width in columns) + len(columns) - 1
         for item in items[offset:offset + visible]:
             active = item["key"] == st.get("history_cursor")
             if item["kind"] == "group":
@@ -788,35 +941,22 @@ def _draw(scr, st, host, interval):
                 run = dict(group["aggregate"])
                 run["_source_label"] = f"{marker} {run['_source_label']}"
             else:
-                run = (indented_history_run(item["run"])
-                       if item.get("grouped") else item["run"])
-            cells = []
-            for name, width in columns:
-                text = history_cell(run, name)
-                cells.append(text[:width].ljust(width))
+                run = (indented_history_run(item["run"]) if item.get("grouped") else item["run"])
             attr = cursor_attr if active else (colors["group"] if item["kind"] == "group"
                                                 else colors["secondary"])
-            # Die Zwischenräume zwischen Spalten brauchen ebenfalls den
-            # Cursorhintergrund, sonst wirkt die aktive Zeile unterbrochen.
+            # Die Zwischenräume brauchen ebenfalls den Cursorhintergrund.
             if active:
-                _add(scr, row, 0, " " * len(" ".join(cells)), attr)
-            # History-Kontext bleibt statusgrau; die aktive Cursorzeile bleibt
-            # für eine durchgehende Hervorhebung vollständig markiert.
-            x = 0
-            for index, (name, width) in enumerate(columns):
-                if name == "kontext":
-                    draw_history_context_cell(row, x, width, run, attr)
-                else:
-                    _add(scr, row, x, cells[index], attr)
-                x += width + 1
+                _add(scr, row, 0, " " * line_width, attr)
+            draw_cells(row, run, columns, attr)
+            row_map[row] = ("history", item["key"])
             row += 1
-        if not sorted_runs:
+        if not history_runs:
             _add(scr, row, 0, "Keine abgeschlossenen instrumentierten Runs", colors["secondary"])
             row += 1
         elif show_position:
             _add(scr, row, 0,
                  f"Einträge {offset + 1}-{min(len(items), offset + visible)} von {len(items)} · "
-                 f"{total} Runs · {group_count} Gruppen", colors["secondary"])
+                 f"{total} Runs · {len(groups)} Gruppen", colors["secondary"])
             row += 1
         return row
 
@@ -866,6 +1006,7 @@ def _draw(scr, st, host, interval):
                 ("←/→", "Gruppe zu/auf"),
                 ("Tab/Shift-Tab", "Sortierspalte"),
                 ("s/S", "Sortierrichtung"),
+                ("Maus", "Rad scrollt, Klick wählt/öffnet"),
             )
             collector_source = short_source(st.get("collector_status", "nicht aktiv"), source_limit)
             pi_source = "installiert" if st.get("pi_adapter_active") else "nicht installiert"
@@ -907,59 +1048,37 @@ def _draw(scr, st, host, interval):
                     _add(scr, y0 + j, x0 + bw - 1, "│", colors["structure"], indent=False)
                 _add(scr, y0 + bh - 1, x0, bottom[:bw], colors["structure"], indent=False)
 
+    cpu = st["cpu"]
+    cpu_value = f"{cpu:.1f} %" if cpu is not None else "n/a"
+    ram_pct, ram_total, ram_avail = st["ram"]
+    ram_value = f"{ram_pct:.1f} %" if ram_pct is not None else "n/a"
+
     if h < 26:
-        oll = st["ollama"]
         draw_header(oll)
-        row = 5
-        row = section(row, "System")
-        cpu = st["cpu"]
-        cpu_value = f"{cpu:.1f} %" if cpu is not None else "n/a"
+        row = section(4, "System")
         row = sensor(row, "CPU", cpu, cpu_value)
-        power_watt = st.get("cpu_power_watt")
-        power_limit = st.get("cpu_power_limit")
-        power_pct = (min(100.0, 100.0 * power_watt / power_limit)
-                     if power_watt is not None and power_limit and power_limit > 0 else None)
-        power_meter_pct = (power_pct if power_pct is not None else
-                           min(100.0, 100.0 * power_watt / CPU_POWER_DISPLAY_SCALE_W)
-                           if power_watt is not None else None)
-        power_value = (f"{power_pct:.1f} %" if power_pct is not None else
-                       f"{power_watt:.1f} W" if power_watt is not None else "n/a")
-        power_detail = st.get("cpu_power_source") or "keine CPU-Powerquelle"
-        if power_watt is not None and power_limit and power_limit > 0:
-            power_detail = f"{power_watt:.1f} W / {power_limit:.1f} W  ·  {power_detail}"
-        rapl_status = st.get("rapl_status")
-        if power_watt is None and rapl_status == "nicht aktiviert":
-            power_detail += "  ·  x: sudo aktivieren"
-        elif power_watt is None and rapl_status:
-            power_detail += f"  ·  {rapl_status}"
-        power_attr = (_util_color(colors, power_pct) if power_pct is not None else
-                      colors["status_green"] if power_watt is not None else colors["secondary"])
-        row = sensor(row, "Power", power_meter_pct, power_value, power_detail,
-                     value_attr=power_attr, meter_attr=power_attr)
-        ram_pct, ram_total, ram_avail = st["ram"]
-        ram_value = f"{ram_pct:.1f} %" if ram_pct is not None else "n/a"
+        row = cpu_power_sensor(row, with_detail=False)
         row = sensor(row, "RAM", ram_pct, ram_value)
-        row += 1
         row = section(row, "GPU")
-        if st["gpus"]:
-            g = st["gpus"][0]
+        index, g = primary_gpu(st["gpus"])
+        if g is not None:
+            # Wichtigste GPU (eigene Karte, sonst iGPU) samt VRAM in einer Zeile.
             util = g["util"]
-            row = sensor(row, "GPU0", util, f"{util:d} %" if util is not None else "n/a")
-            # In der kompakten Ansicht bleibt nach dem vierzeiligen Kopf nur
-            # die GPU-Auslastung sichtbar; VRAM und Leistung folgen im großen Layout.
+            vram = g.get("vram_pct")
+            vram_attr = (colors["context_label"] if is_uma_gpu(g) else _util_color(colors, vram))
+            row = sensor(row, f"GPU{index}", util, f"{util:d} %" if util is not None else "n/a",
+                         "VRAM " if vram is not None else "",
+                         accent=f"{vram:.0f} %" if vram is not None else "", accent_attr=vram_attr)
         else:
             _add(scr, row, 0, st["gpu_err"] or "Keine GPU-Daten", colors["secondary"])
             row += 1
-        # Modellanzahl und Run-Status teilen sich ohne Leerzeile davor eine
-        # Zeile, damit im Mindestterminal History-Zeilen sichtbar bleiben.
         model_count = len(oll.get("models", []))
         model_text = f"Geladene Modelle: {model_count}"
         cloud_count = len(pi_cloud_models(displayed_runs, oll.get("models", [])))
         if cloud_count:
             model_text += f" + {cloud_count} Pi-Cloud"
-        active_runs = displayed_runs
         source_order = ("pi", "open-webui", "hermes", "ollama-cli", "bench")
-        compact_groups = [(source, [item for item in active_runs if item.get("source") == source])
+        compact_groups = [(source, [item for item in displayed_runs if item.get("source") == source])
                           for source in source_order]
         compact_groups = [(source, items) for source, items in compact_groups if items]
         if not compact_groups:
@@ -968,157 +1087,124 @@ def _draw(scr, st, host, interval):
         else:
             _add(scr, row, 0, model_text, colors["secondary"])
             row += 1
-            # In der Kompaktansicht erhält jede vorhandene Quelle exakt eine
-            # Kurzzeile; keine Quelle kann die andere aus dieser Ansicht drängen.
+            # Jede vorhandene Quelle erhält exakt eine Kurzzeile.
             for source, items in compact_groups[:max(1, h - row - 2)]:
                 active = [item for item in items if item.get("status") not in ("completed", "error", "cancelled")]
                 finished = len(items) - len(active)
                 text = f"{source_label(source)}  aktiv {len(active)} · Ergebnis {finished}"
                 if len(items) == 1:
-                    item = items[0]
-                    text += f"  {item.get('model', '?')} · {run_status(item)}"
+                    text += f"  {items[0].get('model', '?')} · {run_status(items[0])}"
                 _add(scr, row, 0, text, colors["secondary"])
                 row += 1
         if row < h - 2:
-            draw_history_table(row, h - row - 2)
-        draw_footer(FOOTER_TEXT)
+            draw_history_table(row, h - row - 1, table_columns())
+        draw_footer()
         draw_overlays()
         scr.refresh()
         return
 
-    def model_card(row, model, meta_x):
+    def model_card(row, model, meta_x, one_line=False):
         details = model.get("details") or {}
         size = max(0, model.get("size") or 0)
         vram = max(0, min(size, model.get("size_vram") or 0)) if size else 0
         cpu_mem = max(0, size - vram)
         gpu_pct = 100.0 * vram / size if size else None
         name = str(model.get("name", "?"))
-        meta_fields = (
-            (0, str(details.get("parameter_size", "-"))),
-            (8, str(details.get("quantization_level", "-"))),
-            (20, f"ctx {model.get('context_length', '-')}"),
-            (32, str(model.get("runner", "-"))),
-        )
-        _add(scr, row, 0, name, colors["model_name"])
-        for offset, value in meta_fields:
-            _add(scr, row, meta_x + offset, value, colors["secondary"])
+        unload = unload_attr = None
         exp = model.get("expires_at")
         if exp:
             try:
                 dt = datetime.fromisoformat(exp.replace("Z", "+00:00"))
                 secs = int((dt - datetime.now(dt.tzinfo)).total_seconds())
                 unload = unload_text(secs)
-                attr = colors["error"] if secs < 0 else colors["status_yellow"] if secs < 300 else colors["secondary"]
-                _add(scr, row, max(2, w - len(unload) - 2), unload, attr)
+                unload_attr = (colors["error"] if secs < 0 else colors["status_yellow"] if secs < 300
+                               else colors["secondary"])
             except (AttributeError, TypeError, ValueError):
-                pass
+                unload = None
+        meta_fields = [(0, str(details.get("parameter_size", "-"))),
+                       (8, str(details.get("quantization_level", "-")))]
+        if one_line:
+            meta_fields.append((20, f"GPU {gpu_pct:.0f} %" if gpu_pct is not None else "GPU n/a"))
+        else:
+            meta_fields += [(20, f"ctx {model.get('context_length', '-')}"),
+                            (32, str(model.get("runner", "-")))]
+        unload_x = w - len(unload) - 2 if unload else w
+        # Runner bzw. Kontext entfallen, bevor sie sich mit der Entladezeit überschneiden.
+        while unload and len(meta_fields) > 2 and meta_x + meta_fields[-1][0] + len(meta_fields[-1][1]) + 2 > unload_x:
+            meta_fields.pop()
+        unload_inline = unload and meta_x + meta_fields[-1][0] + len(meta_fields[-1][1]) + 2 <= unload_x
+        _add(scr, row, 0, name, colors["model_name"])
+        for offset, value in meta_fields:
+            attr = (_offload_color(colors, gpu_pct) if one_line and value.startswith("GPU")
+                    else colors["secondary"])
+            _add(scr, row, meta_x + offset, value, attr)
+        if unload_inline:
+            _add(scr, row, max(2, unload_x), unload, unload_attr)
+        if one_line:
+            return row + 1
         row += 1
         x = 0
         _add(scr, row, x, "VRAM/RAM ".ljust(label_w), colors["structure"])
         x += label_w
+        bracket_attr = colors.get("bar_bracket", colors["structure"])
         if gpu_pct is None:
-            bracket_attr = colors.get("bar_bracket", colors["structure"])
             _add(scr, row, x, "[", bracket_attr)
             _add(scr, row, x + 1, " " * bar_w, colors["secondary"])
             _add(scr, row, x + bar_w + 1, "]", bracket_attr)
         else:
             gpu_width = max(0, min(bar_w, int(round(gpu_pct * bar_w / 100.0))))
-            cpu_width = bar_w - gpu_width
             gpu_attr = _offload_color(colors, gpu_pct)
-            bracket_attr = colors.get("bar_bracket", colors["structure"])
             _add(scr, row, x, "[", bracket_attr)
             _add(scr, row, x + 1, "#" * gpu_width, gpu_attr)
-            _add(scr, row, x + 1 + gpu_width, "#" * cpu_width, colors["secondary"])
+            _add(scr, row, x + 1 + gpu_width, "#" * (bar_w - gpu_width), colors["secondary"])
             _add(scr, row, x + bar_w + 1, "]", bracket_attr)
         x += len(bar(None, bar_w)) + 1
         if gpu_pct is None:
+            sizes = "VRAM/RAM n/a"
             _add(scr, row, x, "n/a".rjust(7), colors["secondary"])
-            _add(scr, row, x + 8, "VRAM/RAM n/a", colors["secondary"])
         else:
-            # Prozentwert exakt auf der Sensor-Flucht; der CPU/RAM-Anteil
-            # bleibt ausschließlich als grauer Balkenanteil und Größenangabe.
-            _add(scr, row, x, f"{gpu_pct:.0f} %".rjust(7), gpu_attr)
             sizes = (f"{vram / (1024 ** 2):.0f} MiB VRAM · "
                      f"{cpu_mem / (1024 ** 2):.0f} MiB RAM")
-            _add(scr, row, x + 8, sizes, colors["secondary"])
+            _add(scr, row, x, f"{gpu_pct:.0f} %".rjust(7), _offload_color(colors, gpu_pct))
+        _add(scr, row, x + 8, sizes, colors["secondary"])
+        if unload and not unload_inline and x + 8 + len(sizes) + 2 <= unload_x:
+            _add(scr, row, unload_x, unload, unload_attr)
         return row + 1
 
-    oll = st["ollama"]
-    active_runs = displayed_runs
-    runs = st.get("run_history", [])
     draw_header(oll)
-
-    row = 5
-    row = section(row, "System")
-    cpu = st["cpu"]
-    cpu_value = f"{cpu:.1f} %" if cpu is not None else "n/a"
+    gap = 1 if h >= 44 else 0
+    row = section(4, "System")
     cpu_temp = st["cpu_temp"]
-    cpu_source = st["cpu_temp_source"] or "keine Quelle"
     cpu_detail = f"{cpu_name()}  •  {cpu_count()} Kerne  ·  Temp "
     cpu_accent = f"{cpu_temp:.1f} °C" if cpu_temp is not None else "n/a"
     row = sensor(row, "CPU", cpu, cpu_value, cpu_detail, accent=cpu_accent,
                  accent_attr=_temp_color(colors, cpu_temp))
-    power_watt = st.get("cpu_power_watt")
-    power_limit = st.get("cpu_power_limit")
-    power_pct = (min(100.0, 100.0 * power_watt / power_limit)
-                 if power_watt is not None and power_limit and power_limit > 0 else None)
-    power_meter_pct = (power_pct if power_pct is not None else
-                       min(100.0, 100.0 * power_watt / CPU_POWER_DISPLAY_SCALE_W)
-                       if power_watt is not None else None)
-    power_value = (f"{power_pct:.1f} %" if power_pct is not None else
-                   f"{power_watt:.1f} W" if power_watt is not None else "n/a")
-    power_detail = st.get("cpu_power_source") or "keine CPU-Powerquelle"
-    if power_watt is not None and power_limit and power_limit > 0:
-        power_detail = f"{power_watt:.1f} W / {power_limit:.1f} W  ·  {power_detail}"
-    rapl_status = st.get("rapl_status")
-    if power_watt is None and rapl_status == "nicht aktiviert":
-        power_detail += "  ·  x: sudo aktivieren"
-    elif power_watt is None and rapl_status:
-        power_detail += f"  ·  {rapl_status}"
-    power_attr = (_util_color(colors, power_pct) if power_pct is not None else
-                  colors["status_green"] if power_watt is not None else colors["secondary"])
-    row = sensor(row, "Power", power_meter_pct, power_value, power_detail,
-                 value_attr=power_attr, meter_attr=power_attr)
-    ram_pct, ram_total, ram_avail = st["ram"]
-    ram_value = f"{ram_pct:.1f} %" if ram_pct is not None else "n/a"
+    row = cpu_power_sensor(row)
     ram_detail = (f"{ram_avail:.1f} / {ram_total:.1f} GiB frei"
                   if ram_total is not None and ram_avail is not None else "")
     row = sensor(row, "RAM", ram_pct, ram_value, ram_detail)
-
-    row += 1
+    row += gap
     row = section(row, "GPU")
     if st["gpu_err"]:
         _add(scr, row, 0, st["gpu_err"], colors["status_yellow"])
         row += 1
     for i, g in enumerate(st["gpus"]):
-        if i:
-            _add(scr, row, 0, "  ··· weitere GPU ···", colors["secondary"])
-            row += 1
         util = g["util"]
         util_value = f"{util:d} %" if util is not None else "n/a"
         temp_c = g.get("temp_c")
         gpu_name = g["name"].replace("NVIDIA GeForce ", "NVIDIA ").replace(" Laptop GPU", "")
-        gpu_detail = f"{gpu_name}  ·  Temp "
-        gpu_accent = f"{temp_c:.1f} °C" if temp_c is not None else "n/a"
-        row = sensor(row, f"GPU{i}", util, util_value, gpu_detail, accent=gpu_accent,
+        row = sensor(row, f"GPU{i}", util, util_value, f"{gpu_name}  ·  Temp ",
+                     accent=f"{temp_c:.1f} °C" if temp_c is not None else "n/a",
                      accent_attr=_temp_color(colors, temp_c))
         if g["mem_total"] is not None and g["mem_used"] is not None:
-            vram_pct = g["vram_pct"]
-            vram_value = f"{vram_pct:.1f} %" if vram_pct is not None else "n/a"
-            row = sensor(row, "VRAM", vram_pct, vram_value,
-                         f"{g['mem_used']:.0f} / {g['mem_total']:.0f} MiB")
-        # Die interne GPU1/AMD-APU liefert denselben CPU-Powerwert; bei
-        # vorhandener CPU-Power wird die doppelte GPU1-Zeile unterdrückt.
-        if (g.get("power_scope") == "cpu"
-                and st.get("cpu_power_watt") is not None):
+            row = vram_sensor(row, g)
+        # Die AMD-APU liefert denselben Wert wie die CPU-Power; dann keine Doppelzeile.
+        if g.get("power_scope") == "cpu" and st.get("cpu_power_watt") is not None:
             continue
         if g["power_watt"] is not None or g.get("power_scope") == "cpu":
-            power_attr = (colors["secondary"]
-                          if g.get("power_scope") == "cpu" else None)
+            power_attr = colors["secondary"] if g.get("power_scope") == "cpu" else None
             if g["power_watt"] is None:
-                power_pct = None
-                power_value = "n/a"
-                power_detail = "keine GPU-Powerquelle"
+                power_pct, power_value, power_detail = None, "n/a", "keine GPU-Powerquelle"
             else:
                 limit = g.get("power_limit")
                 if limit and limit > 0:
@@ -1132,148 +1218,160 @@ def _draw(scr, st, host, interval):
             row = sensor(row, "Power", power_pct, power_value, power_detail,
                          value_attr=power_attr, meter_attr=power_attr,
                          label_attr=power_attr, bracket_attr=power_attr)
+    row += gap
 
-    row += 1
-    # Geladene Modelle stehen direkt unter GPU. Für Runs und History wird
-    # bewusst Platz reserviert, damit die Bereiche nicht überzeichnen.
-    row = section(row, "Geladene Modelle")
-    history_rows = 5
-    run_reserved_rows = 6
-    model_end = h - 1 - history_rows - 2 - run_reserved_rows
-    # Cloud-Modelle aus Pi (z. B. Claude, ChatGPT) erscheinen als einzeilige
-    # Karten unter den lokal geladenen Ollama-Modellen.
+    # ---- Inhalte der unteren Bereiche vorbereiten, dann Höhen verteilen ----
+    local_models = list(oll.get("models") or []) if oll["ok"] and not oll["error"] else []
     cloud_models = pi_cloud_models(displayed_runs, oll.get("models", []))
-    model_name_lengths = ([len(str(model.get("name", "?"))) for model in oll["models"]]
-                          if oll["ok"] and not oll["error"] else [])
-    model_name_lengths += [len(entry["model"]) for entry in cloud_models]
-    model_meta_x = max(16, ((max(model_name_lengths or [0]) + 9) // 8) * 8)
-    if not oll["ok"] or oll["error"]:
-        _add(scr, row, 0, oll["error"] or "Ollama nicht erreichbar", colors["error"])
-        row += 1
-    elif not oll["models"]:
-        if not cloud_models:
-            _add(scr, row, 0, "Kein Modell geladen (/api/ps ist leer)", colors["secondary"])
-            row += 1
-    else:
-        # Alle Modellkarten teilen sich dieselbe Startspalte und feste
-        # Metadaten-Spalten; dadurch bleiben Name, Quantisierung, Kontext und
-        # Runner unabhängig von Namens- und Kontextlängen untereinander.
-        shown_models = 0
-        while shown_models < len(oll["models"]) and row + 2 <= model_end:
-            row = model_card(row, oll["models"][shown_models], model_meta_x)
-            shown_models += 1
-        remaining_models = len(oll["models"]) - shown_models
-        if remaining_models and row < model_end:
-            _add(scr, row, 0, f"… {remaining_models} weitere Modelle ausgeblendet", colors["secondary"])
-            row += 1
-    shown_cloud = 0
-    while shown_cloud < len(cloud_models) and row + 1 <= model_end:
-        entry = cloud_models[shown_cloud]
-        _add(scr, row, 0, entry["model"], colors["model_name"])
-        limit = entry.get("context_limit")
-        state = "aktiv" if entry["active"] else "bereit"
-        for offset, value, attr in (
-                (0, entry["family"] or "Cloud", colors["structure"]),
-                (8, entry["provider"][:11], colors["secondary"]),
-                (20, f"ctx {limit if limit else '-'}", colors["secondary"]),
-                (32, f"Pi · {state}",
-                 colors["status_green"] if entry["active"] else colors["secondary"])):
-            _add(scr, row, model_meta_x + offset, value, attr)
-        row += 1
-        shown_cloud += 1
-    if shown_cloud < len(cloud_models) and row < model_end:
-        _add(scr, row, 0, f"… {len(cloud_models) - shown_cloud} weitere Pi-Cloud-Modelle ausgeblendet",
-             colors["secondary"])
-        row += 1
-    row += 1
     final_statuses = ("completed", "error", "cancelled")
 
     def current_run_sort_key(run):
         """Sortiert aktuelle Runs unveränderlich nach ihrer Startzeit."""
         stamp = _parse_time(run.get("started_at") or run.get("finished_at"))
-        return (stamp or datetime.min.replace(tzinfo=datetime.now().astimezone().tzinfo),
+        return (stamp or datetime.min.replace(tzinfo=timezone.utc),
                 str(run.get("source", "")), str(run.get("run_id", "")))
 
     sources = ["pi", "open-webui", "hermes"]
-    sources.extend(sorted({run.get("source", "legacy") for run in active_runs
+    sources.extend(sorted({run.get("source", "legacy") for run in displayed_runs
                            if run.get("source") not in sources}))
     groups = []
     for source in sources:
-        source_runs = sorted((run for run in active_runs if run.get("source") == source),
+        source_runs = sorted((run for run in displayed_runs if run.get("source") == source),
                              key=current_run_sort_key)
-        if not source_runs:
-            continue
         identity_groups = {}
         for run in source_runs:
             identity_groups.setdefault(run_group_key(run), []).append(run)
         for identity_runs in identity_groups.values():
-            running = sorted((run for run in identity_runs
-                              if run.get("status") not in final_statuses), key=current_run_sort_key)
-            finished = sorted((run for run in identity_runs
-                              if run.get("status") in final_statuses), key=current_run_sort_key)
+            running = [run for run in identity_runs if run.get("status") not in final_statuses]
+            finished = [run for run in identity_runs if run.get("status") in final_statuses]
             groups.append((source, identity_runs[0], running, finished))
-    row = section(row, "Aktuelle Runs")
-    # Die aktuelle Ansicht verwendet ausschließlich die unveränderliche
-    # Startzeit. Running und abgeschlossene Runs bleiben dabei gemeinsam in
-    # dieser Reihenfolge, damit ein Abschluss keine Zeile verschiebt.
-    grouped_runs = [run for _source, _identity, running, finished in groups
+    # Laufende und abgeschlossene Runs bleiben in Startreihenfolge, damit ein
+    # Abschluss keine Zeile verschiebt.
+    grouped_runs = [(index, run) for index, (_s, _i, running, finished) in enumerate(groups)
                     for run in sorted(running + finished, key=current_run_sort_key)]
-    # Beide Tabellen teilen eine Breitenberechnung, damit aktuelle Runs und
-    # History unabhängig vom sichtbaren Ausschnitt exakt untereinander stehen.
-    sorted_history = sort_run_history(runs, st["history_sort"], st["history_desc"])
-    history_groups = build_history_groups(sorted_history, st["history_sort"], st["history_desc"])
-    history_aggregates = [dict(group["aggregate"], _source_label="▸ " +
-                               group["aggregate"]["_source_label"])
-                          for group in history_groups if group["grouped"]]
-    history_children = [indented_history_run(run) for group in history_groups if group["grouped"]
-                        for run in group["runs"]]
-    columns = table_columns(runs + history_aggregates + history_children + grouped_runs,
-                            current_run_cell)
-    total_run_rows = max(3, min(12, h - row - history_rows - 2))
-    visible_runs = max(1, total_run_rows - 1 - len(groups))
-    max_run_offset = max(0, len(grouped_runs) - visible_runs)
-    st["run_offset"] = min(max(0, st.get("run_offset", 0)), max_run_offset)
-    visible = grouped_runs[st["run_offset"]:st["run_offset"] + visible_runs]
-    if visible:
-        for index, (name, width) in enumerate(columns):
-            offset = sum(item[1] + 1 for item in columns[:index])
-            # Aktuelle Runs sind unabhängig von der History-Sortierung.
-            _add(scr, row, offset, history_header_label(name, None, False),
-                 colors["structure"])
+
+    avail = h - 1 - row - 2 * gap
+    models_need = 1 + (1 if not local_models and not cloud_models else 0) + 2 * len(local_models) + len(cloud_models)
+    if not oll["ok"] or oll["error"]:
+        models_need = 2 + len(cloud_models)
+    runs_need = 1 + (1 + len(groups) + len(grouped_runs) if grouped_runs else 1)
+    hist_min = 2 + min(3, max(1, len(history_items))) + (1 if len(history_items) > 3 else 0)
+    models_rows = max(2, min(models_need, avail - hist_min - min(runs_need, 3)))
+    runs_rows = max(2, min(runs_need, 13, avail - hist_min - models_rows))
+    hist_rows = max(3, avail - models_rows - runs_rows)
+
+    # ---- Geladene Modelle ----
+    end = row + models_rows
+    row = section(row, "Geladene Modelle")
+    names = [len(str(m.get("name", "?"))) for m in local_models] + [len(e["model"]) for e in cloud_models]
+    model_meta_x = max(16, ((max(names or [0]) + 9) // 8) * 8)
+    if not oll["ok"] or oll["error"]:
+        _add(scr, row, 0, oll["error"] or "Ollama nicht erreichbar", colors["error"])
         row += 1
-        visible_groups = [(source, identity, running, finished) for source, identity, running, finished in groups
-                          if any(run in visible for run in running + finished)]
-        for source, identity, running, finished in visible_groups:
-            source_visible = [run for run in visible if run in running + finished]
-            group_label = f"{source_label(source)} · {run_identity_label(identity)}"
-            _add(scr, row, 0, f"{group_label} (aktiv {len(running)} · Ergebnis {len(finished)})",
-                 colors["group"] | curses.A_UNDERLINE)
+    elif not local_models and not cloud_models:
+        _add(scr, row, 0, "Kein Modell geladen (/api/ps ist leer)", colors["secondary"])
+        row += 1
+    lines_left = end - row
+    one_line = 2 * len(local_models) + len(cloud_models) > lines_left
+    shown = 0
+    for model in local_models:
+        needed = 1 if one_line else 2
+        hidden_after = len(local_models) - shown - 1 + len(cloud_models)
+        if end - row < needed + (1 if hidden_after else 0):
+            break
+        row = model_card(row, model, model_meta_x, one_line=one_line)
+        shown += 1
+    shown_cloud = 0
+    if shown == len(local_models):
+        for entry in cloud_models:
+            hidden_after = len(cloud_models) - shown_cloud - 1
+            if end - row < 1 + (1 if hidden_after else 0):
+                break
+            _add(scr, row, 0, entry["model"], colors["model_name"])
+            limit = entry.get("context_limit")
+            state = "aktiv" if entry["active"] else "bereit"
+            for offset, value, attr in (
+                    (0, entry["family"] or "Cloud", colors["structure"]),
+                    (8, entry["provider"][:11], colors["secondary"]),
+                    (20, f"ctx {limit if limit else '-'}", colors["secondary"]),
+                    (32, f"Pi · {state}",
+                     colors["status_green"] if entry["active"] else colors["secondary"])):
+                _add(scr, row, model_meta_x + offset, value, attr)
             row += 1
-            for run in source_visible:
-                for index, (name, width) in enumerate(columns):
-                    column_x = sum(item[1] + 1 for item in columns[:index])
-                    if name == "kontext":
-                        draw_live_context_cell(row, column_x, width, run)
-                        continue
-                    value = current_run_cell(run, name)[:width].ljust(width)
-                    attr = (_rate_color(colors, token_rate(run)) if name == "rate"
-                            else colors["structure"])
-                    _add(scr, row, column_x, value, attr)
+            shown_cloud += 1
+    hidden = (len(local_models) - shown) + (len(cloud_models) - shown_cloud)
+    if hidden and row < end:
+        if shown + shown_cloud == 0:
+            names_text = ", ".join(str(m.get("name", "?")) for m in local_models) or ", ".join(
+                e["model"] for e in cloud_models)
+            text = f"{hidden} Modell{'e' if hidden != 1 else ''} geladen: {names_text}"
+        else:
+            text = f"… {hidden} weitere{'s' if hidden == 1 else ''} Modell{'e' if hidden != 1 else ''} (Fenster vergrößern)"
+        _add(scr, row, 0, _fit(text, w - 3), colors["secondary"])
+        row += 1
+    row = end + gap
+
+    # ---- Aktuelle Runs ----
+    columns = table_columns([run for _index, run in grouped_runs])
+    end = row + runs_rows
+    row = section(row, "Aktuelle Runs", focused=run_focus)
+    if grouped_runs:
+        body = end - row - 1  # minus Spaltenkopf
+
+        def take(start, room):
+            used, chosen, last_group = 0, [], None
+            for group_index, run in grouped_runs[start:]:
+                cost = 1 + (1 if group_index != last_group else 0)
+                if used + cost > room:
+                    break
+                used += cost
+                chosen.append((group_index, run))
+                last_group = group_index
+            return chosen
+
+        visible = take(min(st.get("run_offset", 0), len(grouped_runs) - 1), body)
+        scrolling = len(visible) < len(grouped_runs)
+        if scrolling:
+            room = max(1, body - 1)
+            max_offset = len(grouped_runs) - 1
+            while max_offset > 0 and len(take(max_offset - 1, room)) == len(grouped_runs) - max_offset + 1:
+                max_offset -= 1
+            st["run_offset"] = min(max(0, st.get("run_offset", 0)), max_offset)
+            visible = take(st["run_offset"], room)
+        else:
+            st["run_offset"] = 0
+        x = 0
+        for name, width in columns:
+            _add(scr, row, x, history_header_label(name, None, False)[:width], colors["structure"])
+            x += width + 1
+        row += 1
+        last_group = None
+        for group_index, run in visible:
+            if group_index != last_group:
+                source, identity, running, finished = groups[group_index]
+                label = f"{source_label(source)} · {run_identity_label(identity)}"
+                _add(scr, row, 0, f"{label} (aktiv {len(running)} · Ergebnis {len(finished)})",
+                     colors["group"] | curses.A_UNDERLINE)
+                row_map[row] = ("runs", None)
                 row += 1
-        if len(grouped_runs) > visible_runs:
-            _add(scr, row, 0, f"Runs {st['run_offset'] + 1}-{min(len(grouped_runs), st['run_offset'] + visible_runs)} von {len(grouped_runs)}  ·  a/↑↓ scrollen",
-                 colors["secondary"])
+                last_group = group_index
+            draw_cells(row, run, columns, colors["structure"], live=True)
+            row_map[row] = ("runs", None)
+            row += 1
+        if scrolling:
+            _add(scr, row, 0, f"Runs {st['run_offset'] + 1}-{st['run_offset'] + len(visible)} von "
+                              f"{len(grouped_runs)}  ·  a/↑↓ scrollen", colors["secondary"])
             row += 1
     else:
+        st["run_offset"] = 0
         _add(scr, row, 0, "Keine instrumentierten Requests", colors["secondary"])
         row += 1
-    row += 1
-    draw_history_table(row, h - row - 2, columns)
+    row = end + gap
+    draw_history_table(row, min(hist_rows, h - 1 - row), columns, focused=not run_focus)
 
-    draw_footer(FOOTER_TEXT)
+    draw_footer()
     draw_overlays()
     scr.refresh()
-
 
 
 
@@ -1302,7 +1400,7 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
              "history_cursor": None, "history_expanded": set(), "history_generation": 0,
              "history_overlay": None, "history_overlay_offset": 0,
              "run_offset": 0,
-             "run_focus": False}
+             "run_focus": False, "generation": 0, "_row_map": {}}
     lock = threading.Lock()
     stop = threading.Event()
     refresh = threading.Event()
@@ -1321,13 +1419,26 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
             result = collect_ollama(host)
             with lock:
                 state["ollama"] = result
+                state["generation"] += 1
                 delay = interval
             ollama_ready.set()
             ollama_refresh.wait(max(0.2, delay))
             ollama_refresh.clear()
 
+    history_signature = None
+
+    def history_stamp(models):
+        """Dateistand der Run-History plus geladene Modelle (für den Kontext-Nachtrag)."""
+        try:
+            stat = os.stat(run_history_path())
+            file_sig = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            file_sig = None
+        return file_sig, tuple(sorted((str(m.get("name")), m.get("context_length"))
+                                      for m in models or [] if isinstance(m, dict)))
+
     def sample():
-        nonlocal interval, last_history_write
+        nonlocal interval, last_history_write, history_signature
         while not stop.is_set():
             with lock:
                 history_generation = state["history_generation"]
@@ -1338,8 +1449,14 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
             with lock:
                 ollama = state["ollama"]
             runs = load_run_events()
-            run_history = load_run_history()
-            backfill_context_limits(run_history, ollama.get("models", []))
+            # Die History (bis 500 Runs) nur neu einlesen, wenn sich Datei oder
+            # geladene Modelle geändert haben; sonst bleibt die Liste (und ihr Cache) gleich.
+            signature = history_stamp(ollama.get("models", []))
+            run_history = None
+            if signature != history_signature or history_generation != state.get("_loaded_generation"):
+                run_history = load_run_history()
+                backfill_context_limits(run_history, ollama.get("models", []))
+                history_signature = signature
             gpus, gpu_err = collect_gpus(use_nvidia)
             with lock:
                 rapl_reader = state.get("rapl_reader")
@@ -1370,8 +1487,10 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                               "cpu_temp": cpu_temp,
                               "cpu_temp_source": cpu_temp_source, "history_ok": history_ok,
                               "collector_status": collector.status()})
-                if history_generation == state["history_generation"]:
+                if run_history is not None and history_generation == state["history_generation"]:
                     state["run_history"] = run_history
+                    state["_loaded_generation"] = history_generation
+                state["generation"] += 1
                 delay = interval
             refresh.wait(max(0.2, delay))
             refresh.clear()
@@ -1448,27 +1567,105 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
             except curses.error:
                 pass
 
+    def open_selected():
+        """Öffnet das Detailfenster zum History-Cursor (Enter oder Doppelklick)."""
+        _sorted, items = normalize_history_state(state)
+        selected = next((item for item in items if item["key"] == state.get("history_cursor")), None)
+        if not selected:
+            return
+        group = selected.get("group")
+        if group is None:
+            group = next((candidate for candidate in grouped_history(
+                state.get("run_history", []), state.get("history_sort", "zeit"),
+                state.get("history_desc", True))[1]
+                if candidate["key"] == selected.get("group_key")), None)
+        if group:
+            state["history_overlay"] = {"group": group}
+            state["history_overlay_offset"] = 0
+
+    def handle_mouse():
+        """Mausrad scrollt, Klick wählt eine History-Zeile, erneuter Klick öffnet sie."""
+        try:
+            _id, _x, y, _z, bstate = curses.getmouse()
+        except curses.error:
+            return
+        wheel_up = bstate & getattr(curses, "BUTTON4_PRESSED", 0)
+        wheel_down = bstate & getattr(curses, "BUTTON5_PRESSED", 0x200000)
+        target = state.get("_row_map", {}).get(y)
+        if state.get("history_overlay"):
+            if wheel_up or wheel_down:
+                state["history_overlay_offset"] = max(
+                    0, state.get("history_overlay_offset", 0) + (-3 if wheel_up else 3))
+            return
+        if wheel_up or wheel_down:
+            delta = -3 if wheel_up else 3
+            if target and target[0] == "runs":
+                state["run_offset"] = max(0, state["run_offset"] + delta)
+                return
+            _sorted, items = normalize_history_state(state)
+            if items:
+                keys = [item["key"] for item in items]
+                index = keys.index(state["history_cursor"]) if state["history_cursor"] in keys else 0
+                state["history_cursor"] = keys[max(0, min(len(keys) - 1, index + delta))]
+            return
+        if not target or target[0] != "history":
+            return
+        state["run_focus"] = False
+        double = bstate & getattr(curses, "BUTTON1_DOUBLE_CLICKED", 0)
+        if target[1] == state.get("history_cursor") or double:
+            state["history_cursor"] = target[1]
+            if target[1][0] == "group" and not double:
+                group_key = target[1][1]
+                state["history_expanded"].symmetric_difference_update({group_key})
+            else:
+                open_selected()
+        else:
+            state["history_cursor"] = target[1]
+
     def session(scr):
         nonlocal interval
         curses.curs_set(0)
         scr.keypad(True)
+        if hasattr(curses, "set_escdelay"):
+            curses.set_escdelay(25)  # Esc schließt sofort statt nach 1 s
+        try:
+            curses.mousemask(curses.BUTTON1_CLICKED | curses.BUTTON1_DOUBLE_CLICKED
+                             | getattr(curses, "BUTTON4_PRESSED", 0)
+                             | getattr(curses, "BUTTON5_PRESSED", 0x200000))
+            curses.mouseinterval(200)
+        except curses.error:
+            pass
         with lock:
             state["colors"] = _init_colors()
+        last_generation, last_draw, dirty = None, 0.0, True
         while True:
             with lock:
-                view = dict(state)
-            _draw(scr, view, host, interval)
-            with lock:
-                state["history_offset"] = view.get("history_offset", 0)
-                state["history_cursor"] = view.get("history_cursor")
-                state["history_expanded"] = view.get("history_expanded", set())
-                # Beim Zeichnen begrenzte Scrollstände zurückschreiben, damit
-                # nach Überscrollen keine Tastendrücke wirkungslos bleiben.
-                state["run_offset"] = view.get("run_offset", 0)
-                state["history_overlay_offset"] = view.get("history_overlay_offset", 0)
+                generation = state["generation"]
+            now = time.monotonic()
+            # Nur neu zeichnen bei neuen Daten, Tastendruck oder einmal je Sekunde
+            # (laufende Dauer, Entladezeit); sonst bleibt die CPU im Leerlauf.
+            if dirty or generation != last_generation or now - last_draw >= 1.0:
+                with lock:
+                    view = dict(state)
+                _draw(scr, view, host, interval)
+                with lock:
+                    state["history_offset"] = view.get("history_offset", 0)
+                    state["history_cursor"] = view.get("history_cursor")
+                    state["history_expanded"] = view.get("history_expanded", set())
+                    # Beim Zeichnen begrenzte Scrollstände zurückschreiben, damit
+                    # nach Überscrollen keine Tastendrücke wirkungslos bleiben.
+                    state["run_offset"] = view.get("run_offset", 0)
+                    state["history_overlay_offset"] = view.get("history_overlay_offset", 0)
+                    state["_row_map"] = view.get("_row_map", {})
+                last_generation, last_draw, dirty = generation, now, False
             scr.timeout(250)
             key = scr.getch()
             if key == -1:
+                continue
+            dirty = True
+            if key == curses.KEY_MOUSE:
+                with lock:
+                    handle_mouse()
                 continue
             if key in (ord("q"), ord("Q")):
                 return 0
@@ -1533,18 +1730,7 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                     state["history_cursor"] = None
                 elif key in (10, 13, getattr(curses, "KEY_ENTER", 343)):
                     if not state["run_focus"]:
-                        _sorted, items = normalize_history_state(state)
-                        selected = next((item for item in items
-                                         if item["key"] == state.get("history_cursor")), None)
-                        if selected:
-                            group = selected.get("group")
-                            if group is None:
-                                group = next((candidate for candidate in build_history_groups(
-                                    state.get("run_history", []))
-                                    if candidate["key"] == selected.get("group_key")), None)
-                            if group:
-                                state["history_overlay"] = {"group": group}
-                                state["history_overlay_offset"] = 0
+                        open_selected()
                 elif key == ord(" "):
                     if not state["run_focus"]:
                         _sorted, items = normalize_history_state(state)

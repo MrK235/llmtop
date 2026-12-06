@@ -1170,7 +1170,8 @@ class SystemSampler:
                     self._vram_peak = max(sum(vram), self._vram_peak or 0.0)
                 if temps:
                     self._temp_max = max(max(temps), self._temp_max or 0.0)
-                self.latest = {"cpu_pct": cpu, "ram_pct": ram, "gpus": gpus}
+                self.latest = {"cpu_pct": cpu, "ram_pct": ram, "gpus": gpus,
+                               "cpu_watt": cpu_watt, "cpu_temp": cpu_temp}
 
     def mark(self):
         """Liefert die Werte seit dem letzten Aufruf und setzt die Fenster zurück."""
@@ -1663,8 +1664,9 @@ def _vram(megabytes):
 
 
 def _when(value):
+    """Zeitpunkt in Ortszeit (wie Haupt-TUI und Weboberfläche)."""
     parsed = llmtop_metrics._parse_time(value)
-    return parsed.strftime("%d.%m.%Y %H:%M UTC") if parsed else "?"
+    return parsed.astimezone().strftime("%d.%m.%Y %H:%M") if parsed else "?"
 
 
 STATUS_TEXT = {"completed": "abgeschlossen", "aborted": "abgebrochen", "running": "unvollständig",
@@ -1672,7 +1674,18 @@ STATUS_TEXT = {"completed": "abgeschlossen", "aborted": "abgebrochen", "running"
 
 
 def _summary(model):
-    return model.get("summary") or {}
+    """Zusammenfassung eines Modells; Sitzungen vor 2.5.13 erhalten Watt und °C aus den Aufgaben."""
+    summary = model.get("summary") or {}
+    if "gpu_power_med_w" in summary or not model.get("tasks"):
+        return summary
+    metrics = [t.get("metrics") for t in model.get("tasks", []) if isinstance(t.get("metrics"), dict)]
+    values = lambda key: [m[key] for m in metrics if isinstance(m.get(key), (int, float))]
+    peak = lambda items: max(items) if items else None
+    derived = dict(summary)
+    derived.update(gpu_power_med_w=_median(values("gpu_power_mean_w")),
+                   cpu_power_med_w=_median(values("cpu_power_mean_w")),
+                   gpu_temp_max_c=peak(values("temp_max_c")), cpu_temp_max_c=peak(values("cpu_temp_max_c")))
+    return derived
 
 
 def _power_w(summary):
@@ -2043,17 +2056,26 @@ def scan_models(host, use_nvidia):
     for tag in list_models(host):
         details = tag.get("details") if isinstance(tag.get("details"), dict) else {}
         size = tag.get("size") if isinstance(tag.get("size"), (int, float)) else None
+        caps = tag.get("capabilities") if isinstance(tag.get("capabilities"), list) else None
+        # Reine Embedding-Modelle können keine Chat-Aufgaben lösen.
+        embedding_only = bool(caps) and "completion" not in caps and "embedding" in caps
         entries.append({"model": tag["name"], "params": details.get("parameter_size") or "",
                         "quant": details.get("quantization_level") or "", "size_bytes": size,
-                        "hint": fit_hint(size, vram)})
+                        "hint": "nur Embedding – nicht testbar" if embedding_only else fit_hint(size, vram),
+                        "embedding_only": embedding_only})
     return entries
+
+
+def benchable(models):
+    """Modellnamen, die Chat-Aufgaben lösen können (ohne reine Embedding-Modelle)."""
+    return [m["model"] for m in models if not m.get("embedding_only")]
 
 
 def new_state(host, use_nvidia=True, preset=None, installed=None, version=None):
     """Startzustand der Bench-Ansicht; `preset` übernimmt die Kommandozeilenoptionen."""
     preset = preset or {}
     installed = installed if installed is not None else []
-    names = [m["model"] for m in installed]
+    names = benchable(installed)
     wanted = preset.get("models")
     if isinstance(wanted, str) and wanted.strip().lower() == "all":
         chosen = list(names)
@@ -2075,7 +2097,9 @@ def new_state(host, use_nvidia=True, preset=None, installed=None, version=None):
         "progress": {}, "last_entry": None, "started_mono": None, "cancelling": False,
         "result_cursor": 0, "result_offset": 0, "sort": "qualitaet", "descending": True,
         "overlay": None, "overlay_offset": 0, "compare": False, "previous": None,
-        "exit_code": 0,
+        "exit_code": 0, "help": False, "confirm_cancel": False, "done_view": [],
+        "tasks_done": 0, "estimate_s": None, "sessions_cursor": 0, "sessions_offset": 0,
+        "return_phase": "select",
         # Aus der Haupt-TUI geöffnet, führt q zurück statt zu beenden.
         "quit_label": preset.get("quit_label") or "Ende",
     }
@@ -2114,6 +2138,10 @@ def handle_select_key(state, key):
     state["message"] = ""
     models, cats = state["installed"], list(CATEGORIES)
     in_models = state["focus"] == "models"
+    if state.get("help"):
+        state["help"] = False  # jede Taste schließt die Hilfe
+        if key not in (ord("q"), ord("Q")):
+            return None
     if key in (ord("q"), ord("Q")):
         return "quit"
     if key in _MOVE_KEYS or key in (curses.KEY_HOME, curses.KEY_END):
@@ -2127,10 +2155,15 @@ def handle_select_key(state, key):
             state[name] = _move(state[name], _MOVE_KEYS[key], count)
     elif key in (9, curses.KEY_BTAB):
         state["focus"] = "categories" if in_models else "models"
+    elif key in (ord("h"), ord("H")):
+        state["help"] = not state["help"]
     elif key == ord(" "):
         if in_models and models:
-            name = models[state["cursor"]]["model"]
-            state["selected"].symmetric_difference_update({name})
+            model = models[state["cursor"]]
+            if model.get("embedding_only"):
+                state["message"] = f"{model['model']} ist ein reines Embedding-Modell"
+            else:
+                state["selected"].symmetric_difference_update({model["model"]})
         elif not in_models:
             category = cats[state["cat_cursor"]]
             if category in state["categories"]:
@@ -2138,7 +2171,7 @@ def handle_select_key(state, key):
             else:
                 state["categories"] = [c for c in cats if c in state["categories"] + [category]]
     elif key in (ord("a"), ord("A")):
-        names = {m["model"] for m in models}
+        names = set(benchable(models))
         state["selected"] = set() if names and names <= state["selected"] else names
     elif key in (ord("p"), ord("P")):
         state["profile"] = "full" if state["profile"] == "quick" else "quick"
@@ -2167,11 +2200,22 @@ def handle_select_key(state, key):
 
 
 def handle_run_key(state, key):
-    if key in (ord("q"), ord("Q")) and state["runner"] is not None:
-        state["runner"].cancel.set()
-        state["cancelling"] = True
-        state["message"] = "Abbruch angefordert, Teilstand wird gespeichert …"
-        return "cancel"
+    """q fragt nach; erst q, j oder y bestätigt den Abbruch, jede andere Taste setzt fort."""
+    if state.get("cancelling") or state["runner"] is None:
+        return None
+    if state.get("confirm_cancel"):
+        state["confirm_cancel"] = False
+        if key in (ord("q"), ord("Q"), ord("j"), ord("J"), ord("y"), ord("Y")):
+            state["runner"].cancel.set()
+            state["cancelling"] = True
+            state["message"] = "Abbruch angefordert, Teilstand wird gespeichert …"
+            return "cancel"
+        state["message"] = "Benchmark läuft weiter"
+        return None
+    if key in (ord("q"), ord("Q")):
+        state["confirm_cancel"] = True
+        state["message"] = "Benchmark abbrechen? q/j bestätigen, andere Taste setzt fort"
+        return "confirm"
     return None
 
 
@@ -2237,10 +2281,19 @@ def handle_result_key(state, key):
         elif key in (ord("q"), ord("Q")):
             return "quit"
         return None
+    if state.get("help"):
+        state["help"] = False
+        if key not in (ord("q"), ord("Q")):
+            return None
     if key in (ord("q"), ord("Q")):
         return "quit"
     if key in (ord("n"), ord("N")):
         return "new"
+    if key in (ord("h"), ord("H")):
+        state["help"] = True
+        return None
+    if key in (ord("l"), ord("L")):
+        return "sessions"
     if key in _MOVE_KEYS:
         state["result_cursor"] = _move(state["result_cursor"], _MOVE_KEYS[key], len(models))
     elif key == curses.KEY_HOME:
@@ -2266,6 +2319,24 @@ def handle_result_key(state, key):
     elif key in KEY_ENTER_CODES and models:
         state["overlay"] = models[state["result_cursor"]]["model"]
         state["overlay_offset"] = 0
+    return None
+
+
+def handle_sessions_key(state, key):
+    """Tasten der Sitzungsliste; Rückgabe: None, back, open oder quit."""
+    sessions = state["sessions"]
+    if key in (ord("q"), ord("Q")):
+        return "quit"
+    if key in (27, ord("l"), ord("L"), ord("n"), ord("N")):
+        return "back"
+    if key in _MOVE_KEYS:
+        state["sessions_cursor"] = _move(state["sessions_cursor"], _MOVE_KEYS[key], len(sessions))
+    elif key == curses.KEY_HOME:
+        state["sessions_cursor"] = 0
+    elif key == curses.KEY_END:
+        state["sessions_cursor"] = max(0, len(sessions) - 1)
+    elif key in KEY_ENTER_CODES and sessions:
+        return "open"
     return None
 
 
@@ -2344,6 +2415,37 @@ def _compact(scr):
     return w < 70 or h < 22
 
 
+SELECT_FOOTER = (("Leertaste", "wählen", 0), ("Enter", "Start", 0), ("q", None, 0), ("h", "Hilfe", 0),
+                 ("Tab", "Bereich", 1), ("p", "Profil", 2), ("+/-", "Wdh.", 2), ("j", "Judge", 2),
+                 ("a", "alle", 3), ("e", "Code", 3), ("l", "Sitzungen", 3), ("r", "neu suchen", 4))
+RESULT_FOOTER = (("↑↓", "Modell", 1), ("Enter", "Details", 0), ("Tab/s", "sortieren", 2),
+                 ("v", "Vergleich", 2), ("l", "Sitzungen", 1), ("n", "neu", 1), ("q", None, 0), ("h", "Hilfe", 0))
+HELP_LINES = {
+    "select": (("Leertaste", "Modell bzw. Kategorie an/aus"), ("Tab", "zwischen Modellen und Kategorien"),
+               ("↑↓ Bild Pos1 Ende", "Cursor bewegen"), ("a", "alle Modelle an/aus"), ("p", "Profil quick/full"),
+               ("+/-", "Wiederholungen"), ("e", "Code-Aufgaben ausführen an/aus"), ("j", "Judge-Modell wechseln"),
+               ("r", "Modelle neu einlesen"), ("l", "gespeicherte Sitzungen"), ("Enter", "Benchmark starten"),
+               ("q", "zurück bzw. beenden")),
+    "result": (("↑↓", "Modell wählen"), ("Enter", "Modell-Details"), ("Tab/Shift-Tab", "Sortierspalte"),
+               ("s", "Sortierrichtung"), ("v", "Vergleich mit voriger Sitzung"), ("l", "gespeicherte Sitzungen"),
+               ("n", "neuer Lauf"), ("Esc", "Details schließen"), ("q", "zurück bzw. beenden")),
+}
+
+
+def _footer(scr, colors, state, items):
+    """Fußzeile nach Priorität; q (zurück/Ende) und h bleiben immer sichtbar."""
+    h, w = scr.getmaxyx()
+    quit_label = state.get("quit_label", "Ende")
+    entries = [(key, label if label is not None else quit_label, prio) for key, label, prio in items]
+    text = _tui().fit_footer(entries, max(0, w - 3), " · ")
+    _tui()._add(scr, h - 1, 0, text, colors["secondary"])
+
+
+def _draw_help(scr, state, colors, phase):
+    lines = [(f"{key:<18} {text}", False) for key, text in HELP_LINES[phase]]
+    draw_box(scr, "Hilfe · beliebige Taste schließt", lines, colors)
+
+
 def draw_select(scr, state, colors):
     add = _tui()._add
     scr.erase()
@@ -2375,15 +2477,17 @@ def draw_select(scr, state, colors):
         state["offset"] = state["cursor"] - model_rows + 1
     if not installed:
         add(scr, 2, 0, "Keine Modelle gefunden – läuft Ollama? (r erneut suchen)", colors["secondary"])
+    name_w = max(12, min(30, max((len(m["model"]) for m in installed), default=12)))
     for line, model in enumerate(installed[state["offset"]:state["offset"] + model_rows]):
         index = state["offset"] + line
-        mark = "[x]" if model["model"] in state["selected"] else "[ ]"
+        blocked = model.get("embedding_only")
+        mark = " – " if blocked else "[x]" if model["model"] in state["selected"] else "[ ]"
         size = f"{model['size_bytes'] / 1e9:.1f}G" if model.get("size_bytes") else ""
         if compact:
-            text = f"{mark} {model['model'][:w - 12]}"
+            text = f"{mark} {_name(model['model'], w - 12)}"
         else:
-            text = (f"{mark} {model['model']:<26.26} {model['params']:>6} {model['quant']:<8.8} "
-                    f"{size:>6}  {model['hint']}")
+            text = (f"{mark} {_name(model['model'], name_w):<{name_w}} {model['params']:>8.8} "
+                    f"{model['quant']:<8.8} {size:>6}  {model['hint']}")
         active = state["focus"] == "models" and index == state["cursor"]
         add(scr, 2 + line, 0, text.ljust(w - 3) if active else text,
             colors["cursor"] if active else colors["status_green"] if mark == "[x]" else colors["secondary"])
@@ -2408,10 +2512,9 @@ def draw_select(scr, state, colors):
     add(scr, row, 0, settings, colors["structure"])
     if state["message"]:
         add(scr, row + 1, 0, state["message"], colors["error"])
-    footer = ("Leertaste wählen · Tab Bereich · p Profil · +/- Wdh. · j Judge · Enter Start"
-              f" · q {state.get('quit_label', 'Ende')}"
-              if not compact else "Space Tab p +/- j Enter q")
-    add(scr, h - 1, 0, footer, colors["secondary"])
+    _footer(scr, colors, state, SELECT_FOOTER)
+    if state.get("help"):
+        _draw_help(scr, state, colors, "select")
     scr.refresh()
 
 
@@ -2438,13 +2541,18 @@ def draw_run(scr, state, colors):
     title = "abbrechend" if state["cancelling"] else "läuft"
     add(scr, 0, 0, f"llmtop bench · {title}", colors["structure"])
     clock = f"{elapsed // 3600:02d}:{elapsed % 3600 // 60:02d}:{elapsed % 60:02d}"
+    estimate = state.get("estimate_s")
+    if isinstance(estimate, (int, float)) and not state["cancelling"]:
+        remaining = max(0, int(estimate - elapsed))
+        clock += f" · Rest ~{remaining // 60}:{remaining % 60:02d}"
     add(scr, 0, max(0, w - len(clock) - 3), clock, colors["secondary"])
     models_total = max(1, len(state["runner"].models) if state["runner"] else 1)
-    records_now = list((state["session"] or {}).get("models", []))
-    finished = sum(1 for m in records_now if m.get("status") != "running")
-    running = next((m for m in records_now if m.get("status") == "running"), None)
-    pct = 100.0 * (finished + (len(running["tasks"]) / total if running else 0.0)) / models_total
-    _sensor(scr, colors, 1, "Lauf", min(100.0, pct), f"{number}/{total} · {progress.get('model', '')}", max(8, min(24, w - 30)))
+    # Nur Schnappschüsse aus den Ereignissen lesen (unter Lock erstellt), nie die
+    # Sitzung, die der Runner-Thread gerade verändert.
+    done_view = list(state.get("done_view") or [])
+    per_model = total if progress.get("total") else 1
+    pct = 100.0 * min(1.0, (state.get("tasks_done") or 0) / max(1, per_model * models_total))
+    _sensor(scr, colors, 1, "Lauf", pct, f"{number}/{total} · {progress.get('model', '')}", max(8, min(24, w - 30)))
     _section(scr, colors, 2, "Aktuell", w)
     add(scr, 3, 0, f"{progress.get('model', '…')} · {progress.get('task_id', 'Vorbereitung')}"
                    f" · Wdh. {progress.get('rep', 1)}", colors["structure"])
@@ -2456,38 +2564,50 @@ def draw_run(scr, state, colors):
                        f"TTFT {_num(metrics.get('first_token_duration_s'), '.2f', 's')}",
             colors["secondary"])
     _section(scr, colors, 5, "System", w)
-    latest = (state["runner"].sampler.latest if state["runner"] and state["runner"].sampler else {}) or {}
-    gpu = (latest.get("gpus") or [{}])[0]
+    sampler = state["runner"].sampler if state["runner"] is not None else None
+    latest = dict(getattr(sampler, "latest", None) or {})
+    gpus = [g for g in latest.get("gpus") or [] if isinstance(g, dict)]
     cpu, ram = latest.get("cpu_pct"), latest.get("ram_pct")
-    util, vram = gpu.get("util"), gpu.get("vram_pct")
-    temp, power = gpu.get("temp_c"), gpu.get("power_watt")
+    cpu_watt, cpu_temp = latest.get("cpu_watt"), latest.get("cpu_temp")
     fmt = lambda v: "n/a" if v is None else f"{v:.0f}%"
+    extra = lambda temp, power: ((f"  {temp:.0f}°C" if isinstance(temp, (int, float)) else "")
+                                 + (f"  {power:.0f} W" if isinstance(power, (int, float)) else ""))
     row = 6
+    room_for_sensors = max(2, h - row - 4)
     if _compact(scr):
-        add(scr, row, 0, f"CPU {fmt(cpu)} RAM {fmt(ram)}", colors["secondary"])
-        add(scr, row + 1, 0, f"GPU {fmt(util)} VRAM {fmt(vram)}" + (f" {temp:.0f}°C" if temp else ""),
-            colors["secondary"])
-        row += 2
+        add(scr, row, 0, f"CPU {fmt(cpu)}{extra(cpu_temp, cpu_watt)}  RAM {fmt(ram)}", colors["secondary"])
+        row += 1
+        for index, g in enumerate(gpus[:max(1, room_for_sensors - 1)]):
+            add(scr, row, 0, f"GPU{index} {fmt(g.get('util'))} VRAM {fmt(g.get('vram_pct'))}"
+                             f"{extra(g.get('temp_c'), g.get('power_watt'))}", colors["secondary"])
+            row += 1
     else:
-        bar_width = max(8, min(24, w - 24))
-        _sensor(scr, colors, row, "CPU", cpu, fmt(cpu), bar_width)
+        bar_width = max(8, min(24, w - 30))
+        _sensor(scr, colors, row, "CPU", cpu, fmt(cpu) + extra(cpu_temp, cpu_watt), bar_width)
         _sensor(scr, colors, row + 1, "RAM", ram, fmt(ram), bar_width)
-        _sensor(scr, colors, row + 2, "GPU", util, fmt(util) + (f"  {temp:.0f}°C" if temp else "")
-                + (f"  {power:.0f} W" if power else ""), bar_width)
-        _sensor(scr, colors, row + 3, "VRAM", vram, fmt(vram), bar_width)
-        row += 4
+        row += 2
+        for index, g in enumerate(gpus):
+            if row + 2 > 6 + room_for_sensors:
+                break
+            label = f"GPU{index}" if len(gpus) > 1 else "GPU"
+            power = None if g.get("power_scope") == "cpu" else g.get("power_watt")
+            _sensor(scr, colors, row, label[:5], g.get("util"), fmt(g.get("util")) + extra(g.get("temp_c"), power)
+                    + f"  {_name(g.get('name') or '', 24)}", bar_width)
+            uma = llmtop_sources.is_uma_gpu(g)
+            _sensor(scr, colors, row + 1, "VRAM", None if uma else g.get("vram_pct"),
+                    fmt(g.get("vram_pct")) + ("  fester iGPU-Bereich" if uma else ""), bar_width)
+            row += 2
     _section(scr, colors, row, "Erledigt", w)
-    records = list((state["session"] or {}).get("models", []))
     room = max(1, h - row - 3)
-    for line, record in enumerate(records[-room:]):
-        symbols = "".join(task_symbol(t) for t in record.get("tasks", []))
-        quality = _summary(record).get("quality")
+    for line, record in enumerate(done_view[-room:]):
+        quality = record.get("quality")
         add(scr, row + 1 + line, 0,
-            f"{_name(record.get('model'), 14):<14} {symbols[-(w - 28):]}" + (f"  {quality:.0f}" if quality is not None else ""),
+            f"{_name(record.get('model'), 14):<14} {record.get('symbols', '')[-(w - 28):]}"
+            + (f"  {quality:.0f}" if quality is not None else ""),
             colors["structure"] if record.get("status") == "completed" else colors["secondary"])
     add(scr, h - 2, 0, state["message"], colors["error"])
-    add(scr, h - 1, 0, "q abbrechen (Teilstand wird gespeichert)" if not _compact(scr) else "q abbrechen",
-        colors["secondary"])
+    add(scr, h - 1, 0, "q abbrechen (mit Rückfrage, Teilstand wird gespeichert)" if not _compact(scr)
+        else "q abbrechen", colors["secondary"])
     scr.refresh()
 
 
@@ -2546,8 +2666,9 @@ def draw_result(scr, state, colors):
         # Volle Kategorienamen, sobald die Spalte breit genug ist; der Wert
         # steht mit Abstand rechts neben dem Balken.
         column_w = (w - 4) // 2
-        label_w = 15 if column_w >= 15 + 4 + 6 else 8
-        width = max(3, min(20, column_w - label_w - 6))
+        label_w = 15 if column_w >= 15 + 4 + 8 else 8
+        # Balken + Leerzeichen + dreistelliger Wert + zwei Zeichen Abstand zur Nachbarspalte
+        width = max(3, min(20, column_w - label_w - 8))
         for index, category in enumerate(names):
             column, line = index % 2, index // 2
             if line >= max(0, h - row - 3):
@@ -2558,17 +2679,58 @@ def draw_result(scr, state, colors):
             add(scr, row + 1 + line, x, f"{CATEGORIES[category][:label_w - 1]:<{label_w}}",
                 colors["structure"])
             add(scr, row + 1 + line, x + label_w, _tui().bar(value, width), attr)
-            add(scr, row + 1 + line, x + label_w + width + 3, f"{value:3.0f}", attr)
+            add(scr, row + 1 + line, x + label_w + width + 3, f"{value:3.0f}", attr)  # nach "]" + Leerzeichen
     if state["message"]:
         add(scr, h - 2, 0, state["message"], colors["error"])
-    footer = (f"↑↓ Modell · Tab/s sortieren · Enter Details · v Vergleich · n neu · q {state.get('quit_label', 'Ende')}"
-              if not compact else "↑↓ Tab Enter v n q")
-    add(scr, h - 1, 0, footer, colors["secondary"])
+    _footer(scr, colors, state, RESULT_FOOTER)
     if state["overlay"] is not None:
         model = next((m for m in models if m.get("model") == state["overlay"]), None)
         if model:
             state["overlay_offset"] = draw_box(scr, "Modell-Details", model_overlay_lines(model),
                                                colors, state["overlay_offset"])
+    elif state.get("help"):
+        _draw_help(scr, state, colors, "result")
+    scr.refresh()
+
+
+def _session_row(session):
+    """Kurzzeile einer gespeicherten Sitzung: Zeit, Profil, Status, bestes Modell."""
+    models = [m for m in session.get("models", []) if isinstance(m, dict)]
+    rated = [(_summary(m).get("quality"), m.get("model")) for m in models
+             if isinstance(_summary(m).get("quality"), (int, float))]
+    best = max(rated, key=lambda pair: pair[0]) if rated else None
+    suite = session.get("suite") or {}
+    status = STATUS_TEXT.get(session.get("status"), session.get("status") or "?")
+    best_text = f"{_name(best[1], 22)} {best[0]:.1f}" if best else "–"
+    return (f"{_when(session.get('started_at'))}  {suite.get('profile', '?'):<5} {status:<14} "
+            f"{len(models):>2} Mod.  bestes {best_text}")
+
+
+def draw_sessions(scr, state, colors):
+    """Liste aller gespeicherten Sitzungen (neueste oben); Enter öffnet das Ergebnis."""
+    add = _tui()._add
+    scr.erase()
+    h, w = scr.getmaxyx()
+    if not _fits(scr, colors):
+        return
+    sessions = state["sessions"]
+    add(scr, 0, 0, f"llmtop bench · Sitzungen ({len(sessions)})", colors["structure"])
+    _section(scr, colors, 1, "Gespeicherte Sitzungen · neueste oben", w)
+    room = max(1, h - 4)
+    ordered = list(reversed(sessions))
+    cursor = state["sessions_cursor"] = _move(state["sessions_cursor"], 0, len(ordered))
+    if cursor < state["sessions_offset"]:
+        state["sessions_offset"] = cursor
+    if cursor >= state["sessions_offset"] + room:
+        state["sessions_offset"] = cursor - room + 1
+    if not ordered:
+        add(scr, 2, 0, "Keine gespeicherten Sitzungen.", colors["secondary"])
+    for line, session in enumerate(ordered[state["sessions_offset"]:state["sessions_offset"] + room]):
+        active = state["sessions_offset"] + line == cursor
+        text = _session_row(session)
+        add(scr, 2 + line, 0, text.ljust(w - 3) if active else text,
+            colors["cursor"] if active else colors["secondary"])
+    _footer(scr, colors, state, (("↑↓", "wählen", 1), ("Enter", "öffnen", 0), ("Esc", "zurück", 0), ("q", None, 0)))
     scr.refresh()
 
 
@@ -2599,7 +2761,14 @@ def _start_run(state, rapl_reader, cooldown, lock):
     tasks = selected_tasks(state)
     models = [m["model"] for m in state["installed"] if m["model"] in state["selected"]]
 
+    def snapshot(record):
+        return {"model": record.get("model"), "status": record.get("status"),
+                "symbols": "".join(task_symbol(t) for t in record.get("tasks", [])),
+                "quality": _summary(record).get("quality")}
+
     def handler(event):
+        # Läuft im Runner-Thread: Anzeigewerte hier kopieren, damit draw_run nie
+        # die Sitzung liest, während der Runner sie verändert.
         with lock:
             kind = event.get("type")
             if kind == "start":
@@ -2608,7 +2777,19 @@ def _start_run(state, rapl_reader, cooldown, lock):
                 state["progress"] = {key: event.get(key) for key in
                                      ("model", "task_id", "rep", "number", "total")}
             elif kind == "task_done":
-                state["last_entry"] = event["entry"]
+                state["last_entry"] = dict(event["entry"])
+                state["tasks_done"] += 1
+                current = next((m for m in (state["session"] or {}).get("models", [])
+                                if m.get("model") == event.get("model")), None)
+                if current is not None:
+                    view = [v for v in state["done_view"] if v["model"] != current.get("model")]
+                    state["done_view"] = view + [snapshot(current)]
+            elif kind == "model_done":
+                record = event.get("record") or {}
+                view = [v for v in state["done_view"] if v["model"] != record.get("model")]
+                state["done_view"] = view + [snapshot(record)]
+                total = state["progress"].get("total") or len(tasks) * state["repeat"]
+                state["tasks_done"] = sum(1 for v in state["done_view"] if v["status"] != "running") * total
             elif kind == "judge_start":
                 state["progress"] = dict(state["progress"], model=event["model"], task_id="Judge-Bewertung")
     runner = BenchRunner(state["host"], models, tasks, repeat=state["repeat"],
@@ -2617,7 +2798,9 @@ def _start_run(state, rapl_reader, cooldown, lock):
                          profile=state["profile"], baseline_s=BASELINE_SECONDS,
                          judge_model=state["judge"], settings=state.get("settings"))
     state.update(runner=runner, phase="run", progress={}, last_entry=None, session=None,
-                 started_mono=time.monotonic(), cancelling=False, message="")
+                 started_mono=time.monotonic(), cancelling=False, message="", confirm_cancel=False,
+                 done_view=[], tasks_done=0, help=False,
+                 estimate_s=estimate_seconds(tasks, state["repeat"], len(models), state["sessions"]))
     thread = threading.Thread(target=runner.run, name="llmtop-bench", daemon=True)
     state["thread"] = thread
     thread.start()
@@ -2640,6 +2823,15 @@ def _show_session(state, session):
     state["exit_code"] = session_exit_code(session)
 
 
+def _open_sessions(state, return_phase):
+    """Öffnet die Sitzungsliste (neueste oben) oder meldet, dass es keine gibt."""
+    state["sessions"] = load_sessions()
+    if not state["sessions"]:
+        state["message"] = "Keine gespeicherten Sitzungen"
+        return
+    state.update(phase="sessions", sessions_cursor=0, sessions_offset=0, return_phase=return_phase)
+
+
 def ui_loop(scr, state, colors, rapl_reader=None, cooldown=0.0, rescan=None):
     """Hauptschleife der Bench-Ansicht; `scr` darf ein Testdouble sein."""
     lock = threading.Lock()
@@ -2648,7 +2840,8 @@ def ui_loop(scr, state, colors, rapl_reader=None, cooldown=0.0, rescan=None):
         phase = state["phase"]
         with lock:
             view = state
-            {"select": draw_select, "run": draw_run, "result": draw_result}[phase](scr, view, colors)
+            {"select": draw_select, "run": draw_run, "result": draw_result,
+             "sessions": draw_sessions}[phase](scr, view, colors)
         key = scr.getch()
         if phase == "run":
             thread = state["thread"]
@@ -2657,7 +2850,8 @@ def ui_loop(scr, state, colors, rapl_reader=None, cooldown=0.0, rescan=None):
                 _finish_run(state)
                 continue
             if key != -1:
-                handle_run_key(state, key)
+                with lock:
+                    handle_run_key(state, key)
             continue
         if key == -1:
             continue
@@ -2671,22 +2865,28 @@ def ui_loop(scr, state, colors, rapl_reader=None, cooldown=0.0, rescan=None):
                 _start_run(state, rapl_reader, cooldown, lock)
             elif action == "rescan" and rescan is not None:
                 state["installed"] = rescan()
-                state["selected"] &= {m["model"] for m in state["installed"]}
+                state["selected"] &= set(benchable(state["installed"]))
                 state["cursor"] = _move(state["cursor"], 0, len(state["installed"]))
                 state["message"] = f"{len(state['installed'])} Modelle gefunden"
             elif action == "load_last":
-                stored = load_sessions()
-                state["sessions"] = stored
-                if stored:
-                    _show_session(state, stored[-1])
-                else:
-                    state["message"] = "Keine gespeicherten Sitzungen"
+                _open_sessions(state, "select")
+        elif phase == "sessions":
+            action = handle_sessions_key(state, key)
+            if action == "quit":
+                return state["exit_code"]
+            if action == "back":
+                state["phase"] = state.get("return_phase") or "select"
+            elif action == "open" and state["sessions"]:
+                ordered = list(reversed(state["sessions"]))
+                _show_session(state, ordered[state["sessions_cursor"]])
         else:
             action = handle_result_key(state, key)
             if action == "quit":
                 return state["exit_code"]
             if action == "new":
                 state["phase"] = "select"
+            elif action == "sessions":
+                _open_sessions(state, "result")
 
 
 def run_tui(host, preset=None, use_nvidia=True, rapl_reader=None, version=None):
@@ -2700,6 +2900,8 @@ def run_tui(host, preset=None, use_nvidia=True, rapl_reader=None, version=None):
     def session(scr):
         curses.curs_set(0)
         scr.keypad(True)
+        if hasattr(curses, "set_escdelay"):
+            curses.set_escdelay(25)
         colors = _tui()._init_colors()
         return ui_loop(scr, state, colors, rapl_reader, cooldown,
                        rescan=lambda: scan_models(host, use_nvidia))

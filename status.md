@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.18** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.19** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -113,6 +113,10 @@ Modellanzahl, einer Kurzzeile je Run-Quelle und der History-Tabelle; Hilfe und
 Detail-Overlay stehen auch dort zur Verfügung.
 
 ## Weiterhin bekannte Grenzen
+
+- TUI-Mausbedienung: Solange llmtop Mausereignisse empfängt, markiert das Terminal
+  Text nur mit gedrückter Umschalttaste. Terminals ohne Mausunterstützung bleiben
+  unverändert per Tastatur bedienbar.
 
 - Ollama-Verwaltung (Weboberfläche): Die Serverkonfiguration ist nur bei lokalem
   Ollama lesbar und nur aus Docker, einem lesbaren Prozess oder systemd-Unit-Dateien;

@@ -1628,6 +1628,22 @@ def ollama_server_config(host):
     return result
 
 
+def is_uma_gpu(gpu):
+    """iGPU mit festem Speicherbereich (sysfs, ≤ 2 GiB): hohe Belegung ist dort normal."""
+    total = gpu.get("mem_total") if isinstance(gpu, dict) else None
+    return gpu.get("source") == "sysfs" and isinstance(total, (int, float)) and total <= 2048
+
+
+def primary_gpu(gpus):
+    """Wichtigste GPU für Kompaktansichten: eigene Grafikkarte mit dem meisten Speicher."""
+    gpus = [g for g in gpus or [] if isinstance(g, dict)]
+    if not gpus:
+        return None, None
+    ranked = sorted(range(len(gpus)), key=lambda i: (not is_uma_gpu(gpus[i]),
+                                                       gpus[i].get("mem_total") or 0), reverse=True)
+    return ranked[0], gpus[ranked[0]]
+
+
 def disk_free(path):
     """Freier und gesamter Platz des Dateisystems unter `path`; None, wenn nicht lesbar."""
     probe = os.path.expanduser(path) if path else None

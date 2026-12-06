@@ -145,9 +145,7 @@ class LiveSampler:
 
 
 def _is_uma(gpu):
-    """iGPU mit festem Speicherbereich (sysfs, ≤ 2 GiB): hohe Belegung ist normal."""
-    total = gpu.get("mem_total")
-    return gpu.get("source") == "sysfs" and isinstance(total, (int, float)) and total <= 2048
+    return llmtop_sources.is_uma_gpu(gpu)
 
 
 def _vram_values(gpus):
@@ -457,6 +455,11 @@ class WebBench:
         unknown = [m for m in wanted if m not in installed]
         if unknown:
             raise ValueError("Unbekannte Modelle: " + ", ".join(map(str, unknown)))
+        embedding = [m["name"] for m in llmtop_bench.list_models(self.host)
+                      if m["name"] in wanted and isinstance(m.get("capabilities"), list)
+                      and "completion" not in m["capabilities"] and "embedding" in m["capabilities"]]
+        if embedding:
+            raise ValueError("Reine Embedding-Modelle sind nicht testbar: " + ", ".join(embedding))
         models = [m for m in installed if m in wanted]
         try:
             repeat = int(config.get("repeat") or 1)
@@ -2239,11 +2242,12 @@ function renderModelTable() {
   if (!ms.length) { $("#bench-models").morphHTML = `<div class="empty">Keine Modelle gefunden. Läuft Ollama?</div>`; return; }
   const caps = m => (m.capabilities || []).filter(c => c !== "completion").map(c => `<span class="cap">${esc(c)}</span>`).join("") || `<span class="c-dim">–</span>`;
   $("#bench-models").morphHTML = `<table><thead><tr><th style="width:30px"></th><th>Modell</th><th>Parameter</th><th>Quant.</th><th class="n">Größe</th><th class="n">Kontext max.</th><th>Fähigkeiten</th><th>VRAM</th></tr></thead><tbody>` +
-    ms.map((m, i) => `<tr tabindex="0" class="click${S.bench.selected.has(m.model) ? " sel" : " off"}" data-i="${i}"><td><input type="checkbox" aria-label="${esc(m.model)} auswählen" ${S.bench.selected.has(m.model) ? "checked" : ""}></td>
+    ms.map((m, i) => `<tr tabindex="0" class="click${S.bench.selected.has(m.model) ? " sel" : " off"}" data-i="${i}"${m.embedding_only ? ' aria-disabled="true" title="reines Embedding-Modell – nicht testbar"' : ""}><td><input type="checkbox" aria-label="${esc(m.model)} auswählen" ${S.bench.selected.has(m.model) ? "checked" : ""}${m.embedding_only ? " disabled" : ""}></td>
       <td class="mono">${esc(m.model)}</td><td class="mono">${esc(m.params || "–")}</td><td class="mono">${esc(m.quant || "–")}</td>
       <td class="n">${bytes(m.size_bytes)}</td><td class="n">${isNum(m.context_length) ? tok(m.context_length) : "–"}</td><td>${caps(m)}</td>
       <td class="${/passt/.test(m.hint || "") ? "c-green" : m.hint ? "c-amber" : "c-dim"}">${esc(m.hint || "–")}</td></tr>`).join("") + `</tbody></table>`;
   $$("#bench-models tbody tr").forEach(tr => tr.onclick = () => {
+    if (ms[+tr.dataset.i].embedding_only) { $("#bench-error").textContent = ms[+tr.dataset.i].model + " ist ein reines Embedding-Modell und nicht testbar."; return; }
     const m = ms[+tr.dataset.i].model;
     S.bench.selected.has(m) ? S.bench.selected.delete(m) : S.bench.selected.add(m);
     renderBenchForm();
@@ -2294,7 +2298,7 @@ function updateBenchSummary() {
 $$("#bench-profile button").forEach(b => b.onclick = () => { S.bench.profile = b.dataset.v; renderBenchForm(); });
 $("#bench-repeat").oninput = updateBenchSummary;
 $("#bench-judge").onchange = e => { S.bench.judge = e.target.value; };
-$("#sel-all").onclick = () => { (S.bench.options?.models || []).forEach(m => S.bench.selected.add(m.model)); renderBenchForm(); };
+$("#sel-all").onclick = () => { (S.bench.options?.models || []).filter(m => !m.embedding_only).forEach(m => S.bench.selected.add(m.model)); renderBenchForm(); };
 $("#sel-none").onclick = () => { S.bench.selected.clear(); renderBenchForm(); };
 $("#bench-rescan").onclick = () => loadBenchOptions();
 async function loadBenchOptions() {
