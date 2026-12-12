@@ -10,7 +10,7 @@ import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.5.25"  # Single Source of Truth; History in version.md
+VERSION = "2.5.26"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -230,6 +230,11 @@ def main(argv=None):
     ap.add_argument("--bench-judge", metavar="QUELLE",
                     help="Judge für offene Aufgaben (getrennt von der Qualität): Ollama-Modell oder lokal "
                          "installiertes Agent-CLI, z. B. codex oder codex:MODELL (extern, siehe --bench-judges)")
+    ap.add_argument("--bench-backend", choices=("ollama", "strata"), metavar="{ollama,strata}",
+                    help="Backend für --bench: ollama (Standard) oder strata (OpenAI-kompatibel, "
+                         "Key in LLMTOP_STRATA_KEY oder .env)")
+    ap.add_argument("--strata-url", metavar="URL",
+                    help="Strata-Adresse für --bench-backend strata; Standard http://127.0.0.1:8080")
     ap.add_argument("--bench-models", metavar="A,B", help="Modelle für --bench (kommagetrennt oder 'all')")
     ap.add_argument("--bench-categories", metavar="X,Y", help="Kategorien einschränken; Standard alle")
     ap.add_argument("--bench-profile", choices=("quick", "full", "hard"),
@@ -270,18 +275,20 @@ def main(argv=None):
         ap.error("--web-port muss zwischen 0 und 65535 liegen")
     bench_options = (args.bench_models, args.bench_categories, args.bench_profile, args.bench_repeat,
                      args.bench_no_exec or None, args.bench_cooldown, args.bench_think,
-                     args.bench_num_predict, args.bench_preset)
+                     args.bench_num_predict, args.bench_preset, args.bench_backend, args.strata_url)
     if args.bench_judge is not None and not (args.bench or args.bench_rejudge):
         ap.error("--bench-judge ist nur mit --bench oder --bench-rejudge möglich")
     if any(option is not None for option in bench_options) and not args.bench:
         ap.error("--bench-models, --bench-categories, --bench-profile, --bench-repeat, "
-                 "--bench-no-exec, --bench-cooldown, --bench-think, --bench-num-predict "
-                 "und --bench-preset sind nur mit --bench möglich")
+                 "--bench-no-exec, --bench-cooldown, --bench-think, --bench-num-predict, "
+                 "--bench-preset, --bench-backend und --strata-url sind nur mit --bench möglich")
     if args.bench_preset is not None:
         import llmtop_bench
         if args.bench_preset not in llmtop_bench.PRESETS:
             ap.error(f"--bench-preset: unbekanntes Preset {args.bench_preset!r} "
                      f"(verfügbar: {', '.join(llmtop_bench.PRESETS)})")
+    if args.strata_url is not None and args.bench_backend != "strata":
+        ap.error("--strata-url ist nur mit --bench-backend strata möglich")
     if args.bench_num_predict is not None and not 1 <= args.bench_num_predict <= 131072:
         ap.error("--bench-num-predict muss zwischen 1 und 131072 liegen")
     if args.bench_repeat is not None and not 1 <= args.bench_repeat <= 10:
@@ -295,7 +302,8 @@ def main(argv=None):
                   or args.bench or args.bench_list or args.bench_show or args.bench_rejudge
                   or args.bench_judges or args.web
                   or args.setup or args.discover or args.reset_setup)
-    bench_interactive = bool(args.bench and not args.once and sys.stdin.isatty() and sys.stdout.isatty())
+    bench_interactive = bool(args.bench and not args.once and args.bench_backend != "strata"
+                             and sys.stdin.isatty() and sys.stdout.isatty())
     is_tui = is_tui or bench_interactive
     try:
         configure_logging(args.debug, args.log_file, tui=is_tui)
@@ -429,7 +437,8 @@ def main(argv=None):
                 host, args.bench_models, plan["categories"], plan["profile"],
                 plan["repeat"], not args.bench_no_exec, plan["cooldown"],
                 use_nvidia=not args.no_nvidia, rapl_reader=rapl_reader,
-                judge=args.bench_judge, settings=plan["settings"])
+                judge=args.bench_judge, settings=plan["settings"],
+                backend=args.bench_backend or "ollama", strata_url=args.strata_url)
         except (OSError, PermissionError) as exc:
             sys.stderr.write(f"Benchmark fehlgeschlagen: {type(exc).__name__}: {exc}\n")
             return 1

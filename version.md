@@ -17,6 +17,12 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.26 — 12.12.2026
+
+- Benchmark-Backend Strata: `--bench --bench-backend strata [--strata-url URL]` führt dieselben Aufgaben und Prüfer gegen einen lokalen Strata-Server (OpenAI-kompatibel, `/v1/chat/completions`, SSE) aus. Der Key kommt aus `LLMTOP_STRATA_KEY` oder `STRATA_API_KEY` (Umgebung oder `.env`), nie aus einem Argument und nie in der Sitzung.
+- `llmtop_metrics.OpenAIStream` übersetzt den SSE-Stream in die Ollama-Chunk-Form (Text, `reasoning_content` als Thinking, Tool-Calls, `usage`, llama.cpp-`timings`); Tok/s, Prefill, TTFT und Energie laufen über denselben Pfad wie bei Ollama. Ollama-Aufrufe und -Sitzungen bleiben unverändert; Strata-Sitzungen tragen `backend: strata`.
+- Backend-Schicht in `llmtop_bench.py` (`OllamaBackend`, `StrataBackend`): Strata hält ein Modell je Server, daher kein Laden/Entladen, kein Kaltstart-Ladewert und kein VRAM-Anteil. Ein Ollama-Judge (`--bench-judge`) nutzt weiterhin die Ollama-Adresse.
+
 ### 2.5.25 — 06.12.2026
 
 - Benchmark-Judge: neben Ollama-Modellen kann ein lokal installiertes Agent-CLI bewerten. Angebunden ist Codex (`--bench-judge codex` oder `codex:MODELL`). Die Schicht ist tabellengesteuert (`CLI_JUDGES`); ein weiteres CLI braucht nur Fundorte, Prüfaufrufe, Aufruf und Ausgabeleser.

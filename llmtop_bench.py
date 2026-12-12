@@ -1942,6 +1942,161 @@ def summarize_model(entries):
 
 # ----------------------------------------------------------------- Runner --
 
+# ---------------------------------------------------------------- Backends --
+# Der Benchmark spricht Ollama (Standard) oder einen Strata-Server (OpenAI-kompatibel,
+# `/v1/chat/completions` mit Bearer-Key). Die Aufgaben, Prüfer und Metriken sind für
+# beide gleich; nur Modellliste, Payload und Stream-Übersetzung unterscheiden sich.
+
+STRATA_DEFAULT_URL = "http://127.0.0.1:8080"
+BACKENDS = ("ollama", "strata")
+
+
+def strata_settings(url=None, key=None):
+    """Adresse und Key des Strata-Servers: Argument, Umgebung, `.env` (Key nie geloggt)."""
+    dotenv = llmtop_metrics.read_dotenv()
+    url = url or os.environ.get("LLMTOP_STRATA_URL") or dotenv.get("LLMTOP_STRATA_URL") or STRATA_DEFAULT_URL
+    key = (key or os.environ.get("LLMTOP_STRATA_KEY") or os.environ.get("STRATA_API_KEY")
+           or dotenv.get("LLMTOP_STRATA_KEY") or dotenv.get("STRATA_API_KEY") or None)
+    return llmtop_sources.normalize_host(url), key
+
+
+def _openai_messages(messages):
+    """Ollama-Nachrichten (Tool-Calls mit Objekt-Argumenten) in OpenAI-Form."""
+    out, pending = [], []
+    for number, message in enumerate(messages):
+        message = dict(message)
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            calls = []
+            for index, call in enumerate(message["tool_calls"]):
+                function = dict(call.get("function") or {})
+                arguments = function.get("arguments")
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(arguments or {}, ensure_ascii=False)
+                call_id = f"call_{number}_{index}"
+                pending.append(call_id)
+                calls.append({"id": call_id, "type": "function",
+                              "function": {"name": function.get("name"), "arguments": arguments}})
+            message["tool_calls"] = calls
+        elif message.get("role") == "tool":
+            message.pop("tool_name", None)
+            message["tool_call_id"] = pending.pop(0) if pending else "call_0_0"
+        out.append(message)
+    return out
+
+
+class OllamaBackend:
+    name = "ollama"
+    endpoint = "/api/chat"
+    api = "ollama"
+    api_key = None
+
+    def __init__(self, host):
+        self.host = llmtop_sources.normalize_host(host)
+
+    def list_models(self):
+        return list_models(self.host)
+
+    def model_info(self, tag):
+        return model_info(self.host, tag)
+
+    def loaded_models(self):
+        return loaded_models(self.host)
+
+    def unload(self, model):
+        unload_model(self.host, model)
+
+    def offload(self, model):
+        return offload_info(self.host, model)
+
+    def version(self):
+        try:
+            return llmtop_sources.http_json(self.host, "/api/version").get("version")
+        except Exception:
+            return None
+
+    def payload(self, model, task, options, keep_alive, num_predict, think):
+        return build_payload(model, task, options, keep_alive, num_predict, think)
+
+
+class StrataBackend:
+    """Strata: genau ein geladenes Modell je Server; kein Laden/Entladen durch den Benchmark."""
+    name = "strata"
+    endpoint = "/v1/chat/completions"
+    api = "openai"
+
+    def __init__(self, host=None, api_key=None):
+        self.host, self.api_key = strata_settings(host, api_key)
+
+    def _get(self, path):
+        request = urllib.request.Request(
+            self.host + path, headers={"Authorization": "Bearer " + self.api_key} if self.api_key else {})
+        with urllib.request.urlopen(request, timeout=5.0) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"{path} liefert kein JSON-Objekt")
+        return data
+
+    def list_models(self):
+        try:
+            data = self._get("/v1/models").get("data") or []
+        except Exception as exc:
+            log.debug("Strata-Modellliste nicht lesbar: %s", exc)
+            return []
+        models = []
+        for item in data:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str) or item.get("alias_of"):
+                continue
+            outputs = (item.get("architecture") or {}).get("output_modalities")
+            if isinstance(outputs, list) and "text" not in outputs:
+                continue  # Bildmodell
+            models.append({"name": item["id"], "_strata": item})
+        return models
+
+    def model_info(self, tag):
+        item = tag.get("_strata") if isinstance(tag.get("_strata"), dict) else {}
+        try:
+            family = self._get("/health").get("family")
+        except Exception:
+            family = None
+        context = item.get("max_model_len") or item.get("context_length")
+        return {"model": tag["name"], "digest": None, "size_bytes": None, "params": None,
+                "quant": None, "family": family, "capabilities": None,
+                "context_length": context if isinstance(context, int) else None}
+
+    def loaded_models(self):
+        return []
+
+    def unload(self, _model):
+        return None
+
+    def offload(self, _model):
+        return {"offload_gpu_pct": None, "loaded_context": None}
+
+    def version(self):
+        return None
+
+    def payload(self, model, task, options, _keep_alive, num_predict, _think):
+        options = options or {}
+        payload = {"model": model, "stream": True,
+                   "messages": _openai_messages(build_messages(task)),
+                   "max_tokens": num_predict or task["num_predict"]}
+        for key in ("temperature", "top_p", "seed"):
+            if options.get(key) is not None:
+                payload[key] = options[key]
+        if task.get("tools"):
+            payload["tools"] = task["tools"]
+        return payload
+
+
+def make_backend(name, host=None, api_key=None):
+    """`ollama` (host = Ollama-Adresse) oder `strata` (host = Strata-Adresse, optional)."""
+    if name == "strata":
+        return StrataBackend(host, api_key)
+    if name in (None, "ollama"):
+        return OllamaBackend(host)
+    raise ValueError(f"Unbekanntes Backend: {name} (verfügbar: {', '.join(BACKENDS)})")
+
+
 class _SharedRapl:
     """Reicht einen geteilten RAPL-Leser durch, ohne ihn nach jedem Run zu beenden."""
 
@@ -1966,8 +2121,10 @@ class BenchRunner:
     def __init__(self, host, models, tasks, repeat=1, use_nvidia=True, rapl_reader=None,
                  execute=True, cooldown=0.0, baseline_s=5.0, cancel_event=None,
                  on_event=None, store_path=None, profile="quick", sampler_interval=1.0,
-                 task_timeout=TASK_TIMEOUT, judge_model=None, settings=None):
-        self.host = llmtop_sources.normalize_host(host)
+                 task_timeout=TASK_TIMEOUT, judge_model=None, settings=None, backend=None, judge_host=None):
+        self.backend = backend or OllamaBackend(host)
+        self.host = self.backend.host
+        self.judge_host = llmtop_sources.normalize_host(judge_host) if judge_host else self.host
         self.models = list(models)
         self.tasks = list(tasks)
         self.repeat = max(1, min(10, int(repeat)))
@@ -2003,10 +2160,7 @@ class BenchRunner:
         return save_session(self.session, self.store_path)
 
     def _new_session(self):
-        try:
-            version = llmtop_sources.http_json(self.host, "/api/version").get("version")
-        except Exception:
-            version = None
+        version = self.backend.version()
         try:
             gpus = [g.get("name") for g in llmtop_sources.collect_gpus(self.use_nvidia)[0]]
         except Exception:
@@ -2027,6 +2181,7 @@ class BenchRunner:
                             keep_alive=self.keep_alive, num_predict=self.num_predict,
                             **({} if self.think is None else {"think": self.think})),
             "host": self.host,
+            **({"backend": self.backend.name} if self.backend.name != "ollama" else {}),
             "hardware": {"cpu": llmtop_sources.cpu_name(), "cores": llmtop_sources.cpu_count(),
                          "gpus": gpus, "ram_gb": _ram_gb(), "ollama_version": version},
             "baseline": None, "judge": None, "warnings": [], "models": []}
@@ -2053,8 +2208,9 @@ class BenchRunner:
             collector.clear()
             try:
                 run = llmtop_metrics.run_ollama_request(
-                    self.host, "/api/chat",
-                    build_payload(model, task, self.options, self.keep_alive, predict, think),
+                    self.host, self.backend.endpoint,
+                    self.backend.payload(model, task, self.options, self.keep_alive, predict, think),
+                    api=self.backend.api, api_key=self.backend.api_key,
                     use_nvidia=self.use_nvidia,
                     rapl_reader=self.rapl_reader, echo=False, source="bench",
                     extra={"session_id": bench_id}, collector=collector, cancel_event=self.cancel,
@@ -2113,13 +2269,13 @@ class BenchRunner:
                   "vram_peak_mb": None, "scores": None, "summary": None, "tasks": []}
         self.session["models"].append(record)
         self._emit(type="model_start", model=model)
-        for entry in loaded_models(self.host):
+        for entry in self.backend.loaded_models():
             name = entry.get("name") or entry.get("model")
             if isinstance(name, str):
-                unload_model(self.host, name)
+                self.backend.unload(name)
         sampler.mark()
         record["cold"] = self._cold_start(model, bench_id)
-        record.update(offload_info(self.host, model))
+        record.update(self.backend.offload(model))
         errors = 0
         total = len(self.tasks) * self.repeat
         number = 0
@@ -2148,7 +2304,7 @@ class BenchRunner:
                 record["status"] = "failed"
             else:
                 record["status"] = "completed"
-        unload_model(self.host, model)
+        self.backend.unload(model)
         peaks = [t["metrics"].get("vram_peak_mb") for t in record["tasks"] if t.get("metrics")]
         peaks = [p for p in peaks if p is not None]
         record["vram_peak_mb"] = max(peaks) if peaks else None
@@ -2165,11 +2321,11 @@ class BenchRunner:
         sampler = self.sampler = SystemSampler(self.use_nvidia, self.sampler_interval).start()
         self._emit(type="start", session=self.session)
         try:
-            infos = {t["name"]: model_info(self.host, t) for t in list_models(self.host)}
+            infos = {t["name"]: self.backend.model_info(t) for t in self.backend.list_models()}
             for name in self.models:
                 if name not in infos:
                     self.session["warnings"].append(f"Modell {name} nicht installiert")
-            foreign = [m.get("name") for m in loaded_models(self.host)
+            foreign = [m.get("name") for m in self.backend.loaded_models()
                        if m.get("name") not in self.models]
             if foreign:
                 self.session["warnings"].append("Fremde Modelle geladen: " + ", ".join(map(str, foreign)))
@@ -2188,7 +2344,7 @@ class BenchRunner:
             if self.judge_model and not self.cancel.is_set() and self.session["models"]:
                 self._emit(type="judge_start", model=self.judge_model,
                            **judge_event_info(self.judge_model))
-                judge_session(self.host, self.session, self.judge_model, self.cancel, self.on_event)
+                judge_session(self.judge_host, self.session, self.judge_model, self.cancel, self.on_event)
         finally:
             sampler.stop()
             self.session["status"] = "aborted" if self.cancel.is_set() else "completed"
@@ -2974,7 +3130,8 @@ def resolve_models(requested, installed):
     """Wertet `a,b` oder `all` gegen installierte Modelle aus; ValueError bei Fehlern."""
     names = [m["name"] for m in installed]
     if not names:
-        raise ValueError("Keine Modelle installiert oder Ollama nicht erreichbar")
+        raise ValueError("Keine Modelle installiert oder Server nicht erreichbar "
+                         "(Strata: Adresse und LLMTOP_STRATA_KEY prüfen)")
     if requested is None or not requested.strip():
         raise ValueError("--bench benötigt --bench-models (z. B. a:1b,b:2b oder all)")
     if requested.strip().lower() == "all":
@@ -3076,18 +3233,25 @@ def cli_rejudge(host, ref, judge, out=None, err=None, store_path=None):
 
 def cli_run(host, models=None, categories=None, profile="quick", repeat=1, execute=True,
             cooldown=0.0, use_nvidia=True, rapl_reader=None, out=None, err=None,
-            baseline_s=None, store_path=None, judge=None, settings=None):
-    """Textmodus: führt den Benchmark aus; Exit 0 Erfolg, 1 Fehler, 130 Abbruch."""
+            baseline_s=None, store_path=None, judge=None, settings=None, backend="ollama",
+            strata_url=None):
+    """Textmodus: führt den Benchmark aus; Exit 0 Erfolg, 1 Fehler, 130 Abbruch.
+
+    `host` ist die Ollama-Adresse (bei `backend="strata"` nur noch für Ollama-Judges);
+    das Backend liefert Modelle und Antworten.
+    """
     out, err = out or sys.stdout, err or sys.stderr
     host = llmtop_sources.normalize_host(host)
     try:
+        engine = make_backend(backend, strata_url if backend == "strata" else host)
         tasks = select_tasks(profile, categories)
         if not tasks:
             raise ValueError("Keine Aufgaben für die gewählten Kategorien")
-        installed = list_models(host)
+        installed = engine.list_models()
         names = resolve_models(models, installed)
         if judge:
-            judge = resolve_judge(judge, [m["name"] for m in installed])
+            judge = resolve_judge(judge, [m["name"] for m in list_models(host)]
+                                  if backend == "strata" else [m["name"] for m in installed])
         run_settings(settings)
     except ValueError as exc:
         print(f"Benchmark nicht gestartet: {exc}", file=err)
@@ -3099,7 +3263,7 @@ def cli_run(host, models=None, categories=None, profile="quick", repeat=1, execu
                          baseline_s=BASELINE_SECONDS if baseline_s is None else baseline_s,
                          cancel_event=cancel, on_event=progress_printer(err),
                          store_path=store_path, profile=profile, judge_model=judge,
-                         settings=settings)
+                         settings=settings, backend=engine, judge_host=host)
     result = {}
     worker = threading.Thread(target=lambda: result.update(session=runner.run()),
                               name="llmtop-bench", daemon=True)

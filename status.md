@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.25** · Stand 06.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.26** · Stand 12.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -115,6 +115,7 @@ Detail-Overlay stehen auch dort zur Verfügung.
 
 ## Weiterhin bekannte Grenzen
 
+- Benchmark-Backend Strata (`--bench-backend strata`): bisher nur Textmodus, nicht in TUI und Weboberfläche. Strata hat ein Modell je Server; der Benchmark lädt nichts, daher fehlen Ladezeit und VRAM-Anteil. Die Denkeinstellung (`think`) wird nicht gesendet; Denkmodelle brauchen bei Bedarf `--bench-num-predict`. Fähigkeiten (Werkzeuge) sind unbekannt und werden nicht vorab geprüft. Die Zeiten stammen aus dem `timings`-Feld des Servers; fehlt es, bleiben Tok/s `n/a`.
 - Profil `hard`: Die Aufgaben sind deutlich schwerer, aber weiterhin ein kleiner,
   deutschsprachiger Katalog; Kontamination ist nicht ausschließbar. Langkontext bis
   32k Token braucht genug Speicher für das größere Kontextfenster und kann auf

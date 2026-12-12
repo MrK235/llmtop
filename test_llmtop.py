@@ -3722,6 +3722,186 @@ def test_web_cli_options_require_web():
             raise AssertionError('--web-* ohne --web muss abgelehnt werden')
 
 
+class _MockStrata:
+    """Strata-Ersatz: OpenAI-kompatibler SSE-Stream mit Bearer-Key (nur lokal)."""
+
+    def __init__(self, model='strata-test', key='geheim', behavior='good'):
+        self.model, self.key, self.behavior = model, key, behavior
+        self.requests = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def _send(self, payload, status=200):
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _authorized(self):
+                return self.headers.get('Authorization') == 'Bearer ' + outer.key
+
+            def do_GET(self):
+                if self.path == '/health':
+                    self._send({'status': 'ok', 'model': outer.model, 'family': 'qwen4', 'service': 'strata'})
+                elif not self._authorized():
+                    self._send({'error': {'type': 'authentication_error', 'message': 'missing or wrong API key'}}, 401)
+                elif self.path == '/v1/models':
+                    model = {'id': outer.model, 'object': 'model', 'max_model_len': 131072,
+                             'architecture': {'output_modalities': ['text']}}
+                    self._send({'object': 'list', 'data': [
+                        model, dict(model, id='alias', alias_of=outer.model),
+                        {'id': 'bild', 'architecture': {'output_modalities': ['image']}}]})
+                else:
+                    self._send({}, 404)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                if not self._authorized():
+                    self._send({'error': {'message': 'missing or wrong API key'}}, 401)
+                    return
+                outer.requests.append((self.path, body))
+                prompt = body['messages'][-1]['content']
+                task = next((t for t in llmtop_bench.SUITE if t['prompt'] == prompt), None)
+                text, calls = 'OK', []
+                if task is not None and outer.behavior == 'good':
+                    if task['id'] in BENCH_TOOL_REFERENCES:
+                        text, calls = '', BENCH_TOOL_REFERENCES[task['id']]
+                    else:
+                        text = BENCH_REFERENCES[task['id']]
+                elif task is not None:
+                    text = 'keine Ahnung'
+
+                def chunk(delta, finish=None, **extra):
+                    return dict({'object': 'chat.completion.chunk',
+                                 'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}, **extra)
+                events = [chunk({'role': 'assistant', 'content': ''}), chunk({'reasoning_content': 'denkt'})]
+                for index, call in enumerate(calls):
+                    function = call['function']
+                    events.append(chunk({'tool_calls': [{'index': index, 'id': f'c{index}', 'type': 'function',
+                                                         'function': {'name': function['name'], 'arguments': ''}}]}))
+                    arguments = json.dumps(function['arguments'])
+                    for part in (arguments[:5], arguments[5:]):
+                        events.append(chunk({'tool_calls': [{'index': index, 'function': {'arguments': part}}]}))
+                for index in range(0, len(text), 40):
+                    events.append(chunk({'content': text[index:index + 40]}))
+                events.append(chunk({}, 'tool_calls' if calls else 'stop',
+                                    usage={'prompt_tokens': 50, 'completion_tokens': 100, 'total_tokens': 150},
+                                    timings={'prompt_n': 50, 'prompt_ms': 100.0,
+                                             'predicted_n': 100, 'predicted_ms': 1000.0}))
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                try:
+                    for event in events:
+                        self.wfile.write(b'data: ' + json.dumps(event).encode() + b'\n\n')
+                        self.wfile.flush()
+                    self.wfile.write(b'data: [DONE]\n\n')
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f'http://127.0.0.1:{self.server.server_address[1]}'
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_openai_stream_translator_collects_text_thinking_tools_and_timings():
+    stream = llmtop_metrics_stream = llmtop.OpenAIStream()
+    lines = [
+        {'choices': [{'delta': {'reasoning_content': 'hm'}}]},
+        {'choices': [{'delta': {'content': 'Hallo'}}]},
+        {'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'a', 'function': {'name': 'f', 'arguments': '{"x"'}}]}}]},
+        {'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': ': 1}'}}]}}]},
+        {'choices': [{'delta': {}, 'finish_reason': 'length'}], 'usage': {'prompt_tokens': 7, 'completion_tokens': 3},
+         'timings': {'prompt_ms': 20.0, 'predicted_ms': 300.0}},
+    ]
+    items = []
+    for line in lines:
+        items += stream.feed(b'data: ' + json.dumps(line).encode() + b'\n')
+    assert stream.feed(b': keep-alive\n') == [] and stream.feed(b'\n') == []
+    items += stream.feed(b'data: [DONE]\n')
+    assert items[0]['message']['thinking'] == 'hm' and items[1]['message']['content'] == 'Hallo'
+    final = items[-1]
+    assert final['done'] and final['done_reason'] == 'length'
+    assert final['message']['tool_calls'] == [{'function': {'name': 'f', 'arguments': {'x': 1}}}]
+    assert final['prompt_eval_count'] == 7 and final['eval_count'] == 3
+    assert final['prompt_eval_duration'] == 20_000_000 and final['eval_duration'] == 300_000_000
+    assert stream.feed(b'data: [DONE]\n') == []
+    try:
+        llmtop.OpenAIStream().feed(b'data: {"error": {"message": "kaputt"}}\n')
+    except ValueError as exc:
+        assert 'kaputt' in str(exc)
+    else:
+        raise AssertionError('Fehlerobjekt muss ValueError auslösen')
+
+
+def test_strata_payload_uses_openai_fields_and_converts_tool_messages():
+    backend = llmtop_bench.StrataBackend('http://127.0.0.1:9', 'k')
+    tasks = [t for p in ('quick', 'full', 'hard') for t in llmtop_bench.select_tasks(p)
+             if t.get('messages') and t.get('tools') and any(m.get('tool_calls') for m in t['messages'])]
+    assert tasks
+    payload = backend.payload('m', tasks[0], dict(llmtop_bench.OPTIONS), '10m', None, True)
+    assert payload['max_tokens'] == tasks[0]['num_predict'] and payload['seed'] == 42
+    assert 'options' not in payload and 'keep_alive' not in payload and 'think' not in payload
+    assistant = next(m for m in payload['messages'] if m.get('tool_calls'))
+    call = assistant['tool_calls'][0]
+    assert call['type'] == 'function' and isinstance(call['function']['arguments'], str)
+    tool = next(m for m in payload['messages'] if m['role'] == 'tool')
+    assert tool['tool_call_id'] == call['id'] and 'tool_name' not in tool
+
+
+def test_strata_backend_lists_text_models_only_and_needs_key():
+    with _MockStrata() as mock:
+        backend = llmtop_bench.StrataBackend(mock.url, 'geheim')
+        assert [m['name'] for m in backend.list_models()] == ['strata-test']
+        info = backend.model_info(backend.list_models()[0])
+        assert info['family'] == 'qwen4' and info['context_length'] == 131072
+        assert llmtop_bench.StrataBackend(mock.url, 'falsch').list_models() == []
+
+
+def test_bench_runner_with_strata_backend():
+    with _bench_environment(), _MockStrata() as mock:
+        backend = llmtop_bench.StrataBackend(mock.url, 'geheim')
+        events = []
+        runner = llmtop_bench.BenchRunner(mock.url, ['strata-test'], llmtop_bench.select_tasks('quick'),
+                                          use_nvidia=False, baseline_s=0, sampler_interval=0.2,
+                                          backend=backend, on_event=events.append)
+        session = runner.run()
+        assert session['status'] == 'completed' and session['backend'] == 'strata'
+        record = session['models'][0]
+        assert record['status'] == 'completed' and record['family'] == 'qwen4'
+        assert record['scores']['quality'] == 100.0
+        assert record['summary']['decode_tps_med'] == 100.0 and record['summary']['prefill_tps_med'] == 500.0
+        assert record['tasks'][0]['metrics']['output_tokens'] == 100
+        assert all(path == '/v1/chat/completions' for path, _ in mock.requests)
+        assert 'Bearer' not in json.dumps(session) and 'geheim' not in json.dumps(session)
+
+
+def test_bench_cli_strata_without_key_does_not_start_and_ollama_session_has_no_backend():
+    with _bench_environment(), _MockStrata() as mock:
+        err = io.StringIO()
+        os.environ.pop('LLMTOP_STRATA_KEY', None)
+        os.environ.pop('STRATA_API_KEY', None)
+        code = llmtop_bench.cli_run('http://127.0.0.1:9', 'all', backend='strata',
+                                    strata_url=mock.url, err=err, out=io.StringIO())
+        assert code == 1 and 'LLMTOP_STRATA_KEY' in err.getvalue()
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock:
+        session = _bench_runner(mock.url, ['gut:1b']).run()
+        assert 'backend' not in session
+
+
 def run_all():
     """Führt alle test_*-Funktionen ohne pytest aus (nur Standardbibliothek)."""
     failed = 0

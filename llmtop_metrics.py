@@ -1402,10 +1402,103 @@ def _collect_stream_item(collector, item):
         collector["done_reason"] = item.get("done_reason")
 
 
+class OpenAIStream:
+    """Übersetzt einen OpenAI-kompatiblen SSE-Stream (z. B. Strata) in Ollama-Chunks.
+
+    `feed(zeile)` nimmt eine rohe SSE-Zeile und liefert eine Liste von Ollama-förmigen
+    Dicts (`message.content`, `message.thinking`, am Ende ein `done`-Objekt mit
+    Token- und Dauerfeldern). Zeiten stammen aus dem `timings`-Feld (llama.cpp-Form:
+    prompt_n, prompt_ms, predicted_n, predicted_ms), Token aus `usage`.
+    """
+
+    def __init__(self, started=None):
+        self.started = started if started is not None else time.monotonic()
+        self.calls = {}
+        self.finish = None
+        self.usage = {}
+        self.timings = {}
+        self.closed = False
+
+    def feed(self, raw):
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        line = line.strip()
+        if self.closed or not line.startswith("data:"):
+            return []
+        data = line[5:].strip()
+        if data == "[DONE]":
+            return self._final()
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            return []
+        if not isinstance(chunk, dict):
+            return []
+        if isinstance(chunk.get("error"), (dict, str)):
+            error = chunk["error"]
+            raise ValueError(error.get("message") if isinstance(error, dict) else error)
+        if isinstance(chunk.get("usage"), dict):
+            self.usage = chunk["usage"]
+        if isinstance(chunk.get("timings"), dict):
+            self.timings = chunk["timings"]
+        out = []
+        for choice in chunk.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+            message = {}
+            if isinstance(delta.get("content"), str) and delta["content"]:
+                message["content"] = delta["content"]
+            for key in ("reasoning_content", "reasoning"):
+                if isinstance(delta.get(key), str) and delta[key]:
+                    message["thinking"] = delta[key]
+                    break
+            for call in delta.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                slot = self.calls.setdefault(call.get("index", len(self.calls)), {"name": "", "arguments": ""})
+                function = call.get("function") if isinstance(call.get("function"), dict) else {}
+                slot["name"] += function.get("name") or ""
+                arguments = function.get("arguments")
+                slot["arguments"] += arguments if isinstance(arguments, str) else json.dumps(arguments or {})
+            if message:
+                out.append({"message": dict(message, role="assistant"), "done": False})
+            if choice.get("finish_reason"):
+                self.finish = choice["finish_reason"]
+        return out
+
+    def _final(self):
+        self.closed = True
+        calls = []
+        for _index, slot in sorted(self.calls.items()):
+            try:
+                arguments = json.loads(slot["arguments"]) if slot["arguments"].strip() else {}
+            except ValueError:
+                arguments = slot["arguments"]
+            calls.append({"function": {"name": slot["name"], "arguments": arguments}})
+        message = {"role": "assistant", "content": ""}
+        if calls:
+            message["tool_calls"] = calls
+        def ns(ms):
+            return int(ms * 1_000_000) if isinstance(ms, (int, float)) and ms >= 0 else None
+        timings, usage = self.timings, self.usage
+        prompt = usage.get("prompt_tokens")
+        output = usage.get("completion_tokens")
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        if isinstance(prompt, (int, float)) and isinstance(cached, (int, float)) and timings.get("prompt_n") is not None:
+            prompt = timings.get("prompt_n") if timings.get("prompt_n") else prompt
+        item = {"done": True, "message": message,
+                "done_reason": "length" if self.finish == "length" else "stop",
+                "prompt_eval_count": prompt, "eval_count": output,
+                "prompt_eval_duration": ns(timings.get("prompt_ms")),
+                "eval_duration": ns(timings.get("predicted_ms")),
+                "total_duration": int((time.monotonic() - self.started) * 1_000_000_000)}
+        return [{k: v for k, v in item.items() if v is not None}]
+
+
 def run_ollama_request(host, endpoint, payload, use_nvidia=True, rapl_reader=None, *,
                        echo=True, source="ollama-cli", extra=None, collector=None,
                        cancel_event=None, timeout=600, max_seconds=None,
-                       record_history=True, on_chunk=None):
+                       record_history=True, on_chunk=None, api="ollama", api_key=None):
     """Direkter opt-in Ollama-Client mit optionaler Komponentenenergiemessung.
 
     Die Schlüsselwortparameter erweitern den Client für den Benchmark, ohne das
@@ -1427,13 +1520,18 @@ def run_ollama_request(host, endpoint, payload, use_nvidia=True, rapl_reader=Non
     payload["stream"] = True
     request = urllib.request.Request(
         host.rstrip("/") + endpoint, data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST")
+        headers=dict({"Content-Type": "application/json"},
+                     **({"Authorization": "Bearer " + api_key} if api_key else {})),
+        method="POST")
     final = None
     first_token_seen = False
+    translator = None
     energy_monitor = EnergyMonitor(use_nvidia=use_nvidia, rapl_reader=rapl_reader).start()
     try:
         request_started = time.monotonic()
         with urllib.request.urlopen(request, timeout=timeout) as response:
+            if api == "openai":
+                translator = OpenAIStream(request_started)
             for raw in response:
                 if cancel_event is not None and cancel_event.is_set():
                     raise RunCancelled("abgebrochen")
@@ -1442,24 +1540,34 @@ def run_ollama_request(host, endpoint, payload, use_nvidia=True, rapl_reader=Non
                 if echo:
                     sys.stdout.buffer.write(raw)
                     sys.stdout.buffer.flush()
-                try:
-                    item = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(item, dict):
-                    continue
-                if collector is not None:
-                    _collect_stream_item(collector, item)
-                if on_chunk is not None:
-                    on_chunk(item)
-                if not first_token_seen and _stream_has_first_token(item, endpoint):
-                    first_token_seen = True
-                    run["first_token_duration_s"] = max(0.0, time.monotonic() - request_started)
-                    run["updated_at"] = _utc_now()
-                    write_live_run(run)
-                if item.get("done"):
-                    final = item
+                if translator is not None:
+                    items = translator.feed(raw)
+                else:
+                    try:
+                        items = [json.loads(raw)]
+                    except json.JSONDecodeError:
+                        continue
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if collector is not None:
+                        _collect_stream_item(collector, item)
+                    if on_chunk is not None:
+                        on_chunk(item)
+                    if not first_token_seen and _stream_has_first_token(item, endpoint):
+                        first_token_seen = True
+                        run["first_token_duration_s"] = max(0.0, time.monotonic() - request_started)
+                        run["updated_at"] = _utc_now()
+                        write_live_run(run)
+                    if item.get("done"):
+                        final = item
+                        break
+                if final is not None:
                     break
+            if final is None and translator is not None and translator.finish and not translator.closed:
+                final = translator._final()[0]  # Strom ohne [DONE], aber mit Abschlussgrund
+                if collector is not None:
+                    _collect_stream_item(collector, final)
         if final is None:
             raise ValueError("Ollama lieferte kein finales done-Objekt")
         energy = energy_monitor.stop()
