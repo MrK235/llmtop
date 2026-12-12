@@ -17,6 +17,11 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.29 — 12.12.2026
+
+- Weboberfläche: Ollama- und Strata-Modelle stehen in einer Liste und lassen sich in einem Benchmark vergleichen. Die Quelle ist ein Filter („alle Quellen“, „nur Ollama“, „nur Strata“); die Auswahl bleibt beim Filterwechsel erhalten. Strata-Modelle tragen ein Kennzeichen in Modellliste, Ergebnistabelle und Sitzungsliste; `GET /api/bench/options` liefert `backends` (Anzahl, Hinweis) und je Modell `backend` und `key` (`strata::NAME`), `POST /api/bench/start` nimmt diese Schlüssel (reine Namen bleiben Ollama).
+- `BenchRunner` nimmt je Modell ein Backend (`(backend, name)` oder `backends=`); Sitzung `backend: mixed`, Modelle mit `backend`, Warnung zur gemeinsamen VRAM-Nutzung. Anfragen gehen an den Host des jeweiligen Backends (behebt, dass ein Strata-Modell sonst an Ollama ginge). Tests laufen ohne echten Strata-Server und ohne Key des Rechners.
+
 ### 2.5.28 — 12.12.2026
 
 - Strata-Key und -Adresse werden wie die übrigen `.env`-Werte auch aus `~/.config/llmtop/.env` gelesen (`./.env` hat Vorrang), nicht mehr nur aus dem aktuellen Ordner; so findet auch eine installierte Version (`/usr/lib/llmtop`, Start aus beliebigem Ordner) den Key. Eine ältere installierte Version zeigt die Strata-Auswahl nicht: nach dem Update neu starten.

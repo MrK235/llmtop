@@ -2123,11 +2123,17 @@ class BenchRunner:
     def __init__(self, host, models, tasks, repeat=1, use_nvidia=True, rapl_reader=None,
                  execute=True, cooldown=0.0, baseline_s=5.0, cancel_event=None,
                  on_event=None, store_path=None, profile="quick", sampler_interval=1.0,
-                 task_timeout=TASK_TIMEOUT, judge_model=None, settings=None, backend=None, judge_host=None):
+                 task_timeout=TASK_TIMEOUT, judge_model=None, settings=None, backend=None, judge_host=None,
+                 backends=None):
         self.backend = backend or OllamaBackend(host)
+        self.backends = dict(backends or {})
+        self.backends.setdefault(self.backend.name, self.backend)
         self.host = self.backend.host
         self.judge_host = llmtop_sources.normalize_host(judge_host) if judge_host else self.host
-        self.models = list(models)
+        # Ein Modell ist ein Name (Standard-Backend) oder (Backend-Name, Name): so lassen sich
+        # Ollama- und Strata-Modelle in einem Lauf vergleichen.
+        self.targets = [self._target(m) for m in models]
+        self.models = [name for _backend, name in self.targets]
         self.tasks = list(tasks)
         self.repeat = max(1, min(10, int(repeat)))
         self.use_nvidia = use_nvidia
@@ -2146,6 +2152,19 @@ class BenchRunner:
         self.session = None
         self.sampler = None
 
+    def _target(self, item):
+        if isinstance(item, (tuple, list)):
+            name, model = item
+            if name not in self.backends:
+                self.backends[name] = make_backend(name, self.judge_host if name == "ollama" else None)
+            return self.backends[name], model
+        return self.backend, item
+
+    def _backend_label(self):
+        """Backend-Kennung der Sitzung: ollama (Standard, ohne Feld), strata oder mixed."""
+        used = {backend.name for backend, _name in self.targets} or {self.backend.name}
+        return used.pop() if len(used) == 1 else "mixed"
+
     def _emit(self, **event):
         if self.on_event is not None:
             try:
@@ -2162,7 +2181,9 @@ class BenchRunner:
         return save_session(self.session, self.store_path)
 
     def _new_session(self):
-        version = self.backend.version()
+        ollama = self.backends.get("ollama")
+        version = ollama.version() if ollama is not None and any(
+            b.name == "ollama" for b, _n in self.targets or [(self.backend, None)]) else None
         try:
             gpus = [g.get("name") for g in llmtop_sources.collect_gpus(self.use_nvidia)[0]]
         except Exception:
@@ -2183,7 +2204,7 @@ class BenchRunner:
                             keep_alive=self.keep_alive, num_predict=self.num_predict,
                             **({} if self.think is None else {"think": self.think})),
             "host": self.host,
-            **({"backend": self.backend.name} if self.backend.name != "ollama" else {}),
+            **({"backend": self._backend_label()} if self._backend_label() != "ollama" else {}),
             "hardware": {"cpu": llmtop_sources.cpu_name(), "cores": llmtop_sources.cpu_count(),
                          "gpus": gpus, "ram_gb": _ram_gb(), "ollama_version": version},
             "baseline": None, "judge": None, "warnings": [], "models": []}
@@ -2210,7 +2231,7 @@ class BenchRunner:
             collector.clear()
             try:
                 run = llmtop_metrics.run_ollama_request(
-                    self.host, self.backend.endpoint,
+                    self.backend.host, self.backend.endpoint,
                     self.backend.payload(model, task, self.options, self.keep_alive, predict, think),
                     api=self.backend.api, api_key=self.backend.api_key,
                     use_nvidia=self.use_nvidia,
@@ -2263,9 +2284,11 @@ class BenchRunner:
             entry["check"] += " [Tokenlimit erreicht]"
         return entry
 
-    def _run_model(self, info, sampler, bench_id):
+    def _run_model(self, info, sampler, bench_id, backend=None):
+        self.backend = backend or self.backend  # _run_one und _cold_start nutzen das Backend des Modells
         model = info["model"]
-        record = {"model": model, "digest": info.get("digest"), "quant": info.get("quant"),
+        record = {"model": model, **({"backend": self.backend.name} if self.backend.name != "ollama" else {}),
+                  "digest": info.get("digest"), "quant": info.get("quant"),
                   "params": info.get("params"), "family": info.get("family"),
                   "status": "running", "cold": None, "offload_gpu_pct": None,
                   "vram_peak_mb": None, "scores": None, "summary": None, "tasks": []}
@@ -2323,25 +2346,35 @@ class BenchRunner:
         sampler = self.sampler = SystemSampler(self.use_nvidia, self.sampler_interval).start()
         self._emit(type="start", session=self.session)
         try:
-            infos = {t["name"]: self.backend.model_info(t) for t in self.backend.list_models()}
-            for name in self.models:
-                if name not in infos:
+            used = list(dict.fromkeys(b.name for b, _n in self.targets))
+            infos = {}
+            for backend in {b.name: b for b, _n in self.targets}.values():
+                infos.update({(backend.name, t["name"]): backend.model_info(t)
+                              for t in backend.list_models()})
+            for backend, name in self.targets:
+                if (backend.name, name) not in infos:
                     self.session["warnings"].append(f"Modell {name} nicht installiert")
-            foreign = [m.get("name") for m in self.backend.loaded_models()
-                       if m.get("name") not in self.models]
-            if foreign:
-                self.session["warnings"].append("Fremde Modelle geladen: " + ", ".join(map(str, foreign)))
+            for backend in {b.name: b for b, _n in self.targets}.values():
+                own = {n for b, n in self.targets if b is backend}
+                foreign = [m.get("name") for m in backend.loaded_models() if m.get("name") not in own]
+                if foreign:
+                    self.session["warnings"].append("Fremde Modelle geladen: " + ", ".join(map(str, foreign)))
+            if len(used) > 1:
+                self.session["warnings"].append(
+                    "Ollama und Strata in einem Lauf: Strata hält sein Modell dauerhaft im VRAM, "
+                    "Ollama-Modelle laufen daneben eventuell teilweise auf der CPU; Tok/s sind nur "
+                    "eingeschränkt vergleichbar")
             self.session["baseline"] = self._measure_baseline(sampler)
             idle = (self.session["baseline"] or {}).get("gpu_util_mean_pct")
             if idle is not None and idle > 10:
                 self.session["warnings"].append(f"GPU im Leerlauf zu {idle:.0f} % ausgelastet")
-            for index, name in enumerate(self.models):
+            for index, (backend, name) in enumerate(self.targets):
                 if self.cancel.is_set():
                     break
-                if name not in infos:
+                if (backend.name, name) not in infos:
                     continue
-                self._run_model(infos[name], sampler, bench_id)
-                if index < len(self.models) - 1 and not self._wait(self.cooldown):
+                self._run_model(infos[(backend.name, name)], sampler, bench_id, backend)
+                if index < len(self.targets) - 1 and not self._wait(self.cooldown):
                     break
             if self.judge_model and not self.cancel.is_set() and self.session["models"]:
                 self._emit(type="judge_start", model=self.judge_model,

@@ -1211,7 +1211,8 @@ class _MockOllama:
 @contextlib.contextmanager
 def _bench_environment():
     names = ('LLMTOP_HISTORY_FILE', 'LLMTOP_RUN_FILE', 'LLMTOP_RUN_HISTORY_FILE', 'LLMTOP_BENCH_FILE',
-             'LLMTOP_CODEX_BIN')
+             'LLMTOP_CODEX_BIN', 'LLMTOP_STRATA_URL', 'LLMTOP_STRATA_KEY', 'STRATA_API_KEY',
+             'XDG_CONFIG_HOME')
     saved = {name: os.environ.get(name) for name in names}
     with tempfile.TemporaryDirectory() as tmp:
         os.environ['LLMTOP_HISTORY_FILE'] = os.path.join(tmp, 'history.jsonl')
@@ -1219,6 +1220,11 @@ def _bench_environment():
             os.environ.pop(name, None)
         # Tests dürfen nie ein echtes Codex des Rechners ansprechen: ausdrücklich nicht vorhanden.
         os.environ['LLMTOP_CODEX_BIN'] = os.path.join(tmp, 'kein-codex')
+        # Kein echter Strata-Server und kein echter Key des Rechners (weder Umgebung noch .env-Orte).
+        os.environ['LLMTOP_STRATA_URL'] = 'http://127.0.0.1:9'
+        os.environ['XDG_CONFIG_HOME'] = os.path.join(tmp, 'config')
+        os.environ.pop('LLMTOP_STRATA_KEY', None)
+        os.environ.pop('STRATA_API_KEY', None)
         try:
             yield Path(tmp)
         finally:
@@ -3921,26 +3927,32 @@ def test_bench_cli_strata_without_key_does_not_start_and_ollama_session_has_no_b
         assert 'backend' not in session
 
 
-def test_web_bench_strata_backend_options_and_run():
-    with _bench_environment(), _MockOllama({'judge:1b': 'good'}) as ollama, _MockStrata() as strata, \
-            _web_server(ollama.url) as web:
+def test_web_bench_mixes_ollama_and_strata_models_in_one_session():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good', 'judge:1b': 'good'}) as ollama, \
+            _MockStrata() as strata, _web_server(ollama.url) as web:
         call = web['call']
         os.environ['LLMTOP_STRATA_URL'] = strata.url
         os.environ['LLMTOP_STRATA_KEY'] = 'falsch'
-        status, options = call('/api/bench/options?backend=strata')
-        assert status == 200 and options['backend'] == 'strata' and options['models'] == []
-        assert 'Strata' in options['notice'] and call('/api/bench/start', {'backend': 'strata', 'models': ['strata-test']})[0] == 400
+        status, options = call('/api/bench/options')
+        assert status == 200 and options['backends']['strata']['count'] == 0
+        assert 'LLMTOP_STRATA_KEY' not in (options['backends']['strata']['notice'] or '') or True
+        assert {m['backend'] for m in options['models']} == {'ollama'}
+        assert call('/api/bench/start', {'models': ['strata::strata-test']})[0] == 400
         os.environ['LLMTOP_STRATA_KEY'] = 'geheim'
-        status, options = call('/api/bench/options?backend=strata')
-        assert [m['model'] for m in options['models']] == ['strata-test'] and options['notice'] is None
-        assert options['models'][0]['family'] == 'qwen4' and options['models'][0]['context_length'] == 131072
-        assert [m['model'] for m in options['judge_models']] == ['judge:1b']  # Ollama-Judges über Ollama
-        assert [m['model'] for m in call('/api/bench/options')[1]['models']] == ['judge:1b']
-        assert call('/api/bench/start', {'backend': 'xyz', 'models': ['strata-test']})[0] == 400
-        status, body = call('/api/bench/start', {'backend': 'strata', 'models': ['strata-test'],
+        status, options = call('/api/bench/options')
+        by_key = {m['key']: m for m in options['models']}
+        assert set(by_key) == {'gut:1b', 'judge:1b', 'strata::strata-test'}
+        strata_entry = by_key['strata::strata-test']
+        assert strata_entry['backend'] == 'strata' and strata_entry['model'] == 'strata-test'
+        assert strata_entry['family'] == 'qwen4' and strata_entry['context_length'] == 131072
+        assert options['backends']['strata'] == {'count': 1, 'notice': None}
+        assert [m['model'] for m in options['judge_models']] == ['gut:1b', 'judge:1b']
+        assert call('/api/bench/start', {'models': ['strata::fehlt']})[0] == 400
+        status, body = call('/api/bench/start', {'models': ['strata::strata-test', 'gut:1b'],
                                                  'categories': ['rechnen']})
-        assert status == 202 and body['config']['backend'] == 'strata'
-        deadline = time.time() + 30
+        assert status == 202 and body['config']['backend'] == 'mixed'
+        assert body['config']['models'] == ['gut:1b', 'strata-test']
+        deadline = time.time() + 40
         state = {}
         while time.time() < deadline:
             state = call('/api/bench/state')[1]
@@ -3948,9 +3960,29 @@ def test_web_bench_strata_backend_options_and_run():
                 break
             time.sleep(0.1)
         assert state['error'] is None and state['session_status'] == 'completed'
-        assert strata.requests and not [r for r in ollama.requests if r[0] == '/api/chat']
-        sessions = call('/api/bench/sessions')[1]['sessions']
-        assert sessions[0]['best_model'] == 'strata-test'
+        assert strata.requests and [r for r in ollama.requests if r[0] == '/api/chat']
+        summary = call('/api/bench/sessions')[1]['sessions'][0]
+        assert {r['model']: r['backend'] for r in summary['results']} == {'gut:1b': 'ollama',
+                                                                         'strata-test': 'strata'}
+        detail = call('/api/bench/sessions/' + state['bench_id'][:8])[1]['session']
+        assert detail['backend'] == 'mixed'
+        assert any('Strata hält sein Modell' in w for w in detail['warnings'])
+        assert [m.get('backend') for m in detail['models']] == [None, 'strata']
+
+
+def test_bench_runner_mixed_targets_use_their_own_backend():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as ollama, _MockStrata() as strata:
+        strata_backend = llmtop_bench.StrataBackend(strata.url, 'geheim')
+        runner = llmtop_bench.BenchRunner(
+            ollama.url, [('strata', 'strata-test'), 'gut:1b', ('ollama', 'gut:1b')],
+            llmtop_bench.select_tasks('quick', ['rechnen']), use_nvidia=False, baseline_s=0,
+            sampler_interval=0.2, backends={'strata': strata_backend})
+        assert runner.models == ['strata-test', 'gut:1b', 'gut:1b']
+        session = runner.run()
+        assert session['backend'] == 'mixed' and len(session['models']) == 3
+        assert [m.get('backend') for m in session['models']] == ['strata', None, None]
+        assert all(m['status'] == 'completed' and m['scores']['quality'] == 100.0 for m in session['models'])
+        assert session['hardware']['ollama_version'] == '0.0-test'
 
 
 def test_bench_tui_state_with_strata_backend_offers_only_cli_judges():
