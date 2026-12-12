@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.31** · Stand 12.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.32** · Stand 12.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -114,6 +114,8 @@ Modellanzahl, einer Kurzzeile je Run-Quelle und der History-Tabelle; Hilfe und
 Detail-Overlay stehen auch dort zur Verfügung.
 
 ## Weiterhin bekannte Grenzen
+
+- Strata-Modelle in „Geladene Modelle“: RAM ist die proportionale Größe (Pss) des Prozesses, der auf dem Strata-Port lauscht, samt Kindprozessen (bei einer einzigen Engine zusätzlich deren Prozess); mehrere gleichzeitig laufende Strata-Starts ohne Port-Treffer zeigen `n/a`. Gemappte Experten (`--mmap-experts`) zählen nur mit den tatsächlich geladenen Seiten. Der Kontext ist das Limit des Starts, nicht die aktuelle Füllung.
 
 - Strata-Erkennung: Adresse und Key kommen vom `strata`-CLI (`launch --status`/`--show-key`); ändert Strata diese Aufrufe, greift nur noch die manuelle Einstellung. Läuft der Server noch im Zustand „starting“, ist die Modellliste leer (Hinweis in der Weboberfläche, danach „neu einlesen“). Strata hält ein Modell je Start; Benchmark (Strata-Backend) und Gateway wechseln es über gespeicherte Presets (`launch --preset … --restart`), was Minuten dauert und das GPU-Modell des Nutzers kurzzeitig ersetzt (der Benchmark stellt den vorherigen Start danach wieder her, das Gateway nicht). Ein Start ohne Preset lässt sich nicht wiederherstellen. Das Gateway bedient Chat- und Completion-Anfragen (keine Embeddings, keine Bilder) und beendet vor einem Wechsel laufende Anfragen; sehr lange Wechsel können Client-Zeitlimits (Open WebUI) überschreiten.
 - Benchmark-Backend Strata (`--bench-backend strata`): Textmodus, Bench-TUI (`--bench --bench-backend strata`) und Weboberfläche (Modelle beider Quellen in einer Liste, Quelle als Filter, gemischte Läufe möglich; Adresse und Key kommen aus `LLMTOP_STRATA_URL`/`LLMTOP_STRATA_KEY`). Gemischte Läufe: Strata hält sein Modell dauerhaft im VRAM, Ollama-Modelle laufen daneben eventuell teilweise auf der CPU (Sitzungswarnung); gleichnamige Modelle beider Quellen werden in den Ergebnisansichten nicht getrennt. CLI und TUI laufen weiterhin mit genau einem Backend. Die Ergebnisansicht kennzeichnet das Backend noch nicht gesondert (die Sitzung speichert `backend`). Strata hat ein Modell je Server; der Benchmark lädt nichts, daher fehlen Ladezeit und VRAM-Anteil. Die Denkeinstellung (`think`) wird nicht gesendet; Denkmodelle brauchen bei Bedarf `--bench-num-predict`. Fähigkeiten (Werkzeuge) sind unbekannt und werden nicht vorab geprüft. Die Zeiten stammen aus dem `timings`-Feld des Servers; fehlt es, bleiben Tok/s `n/a`.

@@ -47,6 +47,7 @@ from llmtop_metrics import (
 log = logging.getLogger(__name__)
 
 from llmtop_adapters import hermes_adapter_status
+from llmtop_strata import collect_strata
 from llmtop_sources import (
     CPU_POWER_DISPLAY_SCALE_W, GPU_POWER_DISPLAY_SCALE_W, PrivilegedRaplReader,
     bar, collect_cpu_power, is_uma_gpu, primary_gpu,
@@ -1110,6 +1111,8 @@ def _draw(scr, st, host, interval):
         cpu_mem = max(0, size - vram)
         gpu_pct = 100.0 * vram / size if size else None
         name = str(model.get("name", "?"))
+        if model.get("backend") == "strata" and model.get("vram_measured") is False:
+            gpu_pct = None  # VRAM nicht messbar (kein nvidia-smi/fdinfo): nicht als 0 % ausgeben
         unload = unload_attr = None
         exp = model.get("expires_at")
         if exp:
@@ -1126,7 +1129,7 @@ def _draw(scr, st, host, interval):
         if one_line:
             meta_fields.append((20, f"GPU {gpu_pct:.0f} %" if gpu_pct is not None else "GPU n/a"))
         else:
-            meta_fields += [(20, f"ctx {model.get('context_length', '-')}"),
+            meta_fields += [(20, f"ctx {model.get('context_length') or '-'}"),
                             (32, str(model.get("runner", "-")))]
         unload_x = w - len(unload) - 2 if unload else w
         # Runner bzw. Kontext entfallen, bevor sie sich mit der Entladezeit überschneiden.
@@ -1160,7 +1163,7 @@ def _draw(scr, st, host, interval):
             _add(scr, row, x + bar_w + 1, "]", bracket_attr)
         x += len(bar(None, bar_w)) + 1
         if gpu_pct is None:
-            sizes = "VRAM/RAM n/a"
+            sizes = (f"{cpu_mem / (1024 ** 2):.0f} MiB RAM · VRAM n/a" if size else "VRAM/RAM n/a")
             _add(scr, row, x, "n/a".rjust(7), colors["secondary"])
         else:
             sizes = (f"{vram / (1024 ** 2):.0f} MiB VRAM · "
@@ -1221,7 +1224,9 @@ def _draw(scr, st, host, interval):
     row += gap
 
     # ---- Inhalte der unteren Bereiche vorbereiten, dann Höhen verteilen ----
-    local_models = list(oll.get("models") or []) if oll["ok"] and not oll["error"] else []
+    ollama_down = not oll["ok"] or bool(oll["error"])
+    local_models = list(oll.get("models") or []) if not ollama_down else []
+    local_models += list((st.get("strata") or {}).get("models") or [])  # Strata wie geladene Ollama-Modelle
     cloud_models = pi_cloud_models(displayed_runs, oll.get("models", []))
     final_statuses = ("completed", "error", "cancelled")
 
@@ -1252,7 +1257,7 @@ def _draw(scr, st, host, interval):
 
     avail = h - 1 - row - 2 * gap
     models_need = 1 + (1 if not local_models and not cloud_models else 0) + 2 * len(local_models) + len(cloud_models)
-    if not oll["ok"] or oll["error"]:
+    if ollama_down and not local_models:
         models_need = 2 + len(cloud_models)
     runs_need = 1 + (1 + len(groups) + len(grouped_runs) if grouped_runs else 1)
     hist_min = 2 + min(3, max(1, len(history_items))) + (1 if len(history_items) > 3 else 0)
@@ -1265,7 +1270,7 @@ def _draw(scr, st, host, interval):
     row = section(row, "Geladene Modelle")
     names = [len(str(m.get("name", "?"))) for m in local_models] + [len(e["model"]) for e in cloud_models]
     model_meta_x = max(16, ((max(names or [0]) + 9) // 8) * 8)
-    if not oll["ok"] or oll["error"]:
+    if ollama_down and not local_models:
         _add(scr, row, 0, oll["error"] or "Ollama nicht erreichbar", colors["error"])
         row += 1
     elif not local_models and not cloud_models:
@@ -1389,6 +1394,7 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
         collector.start()
     state = {"colors": None, "help": False, "prev_cpu": read_cpu_totals(),
              "ollama": {"ok": False, "version": None, "models": [], "error": "Messung"},
+             "strata": {"ok": False, "available": False, "models": [], "error": None},
              "cpu": None, "cpu_power_watt": None, "cpu_power_limit": None,
              "cpu_power_source": "keine CPU-Powerquelle",
              "rapl_reader": None, "rapl_status": "nicht aktiviert",
@@ -1424,6 +1430,18 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
             ollama_ready.set()
             ollama_refresh.wait(max(0.2, delay))
             ollama_refresh.clear()
+
+    def sample_strata():
+        # Eigener Thread: strata-CLI und Prozessmessung dürfen weder Sensoren noch Ollama bremsen.
+        while not stop.is_set():
+            result = collect_strata()
+            with lock:
+                state["strata"] = result
+                state["generation"] += 1
+                delay = interval
+            if not result["available"]:
+                break  # kein strata-CLI: nicht erneut suchen
+            stop.wait(max(1.0, delay))
 
     history_signature = None
 
@@ -1499,6 +1517,7 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
     ollama_worker = threading.Thread(target=sample_ollama, name="llmtop-ollama", daemon=True)
     worker.start()
     ollama_worker.start()
+    threading.Thread(target=sample_strata, name="llmtop-strata", daemon=True).start()
 
     def activate_rapl(scr):
         """Authentifiziert sudo sichtbar und startet den begrenzten Helper."""

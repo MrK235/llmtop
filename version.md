@@ -17,6 +17,10 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.32 — 12.12.2026
+
+- Laufende Strata-Modelle erscheinen wie geladene Ollama-Modelle unter „Geladene Modelle“ in TUI und Weboberfläche: Preset-Name, Familie, Quantisierung, Kontext, KV-Format, RAM und VRAM (neue Funktion `collect_strata()` in `llmtop_strata.py`, eigener Thread, `strata launch --status` höchstens alle 5 s). RAM/VRAM stammen aus dem Prozessbaum des Strata-Ports (`/proc`, `nvidia-smi --query-compute-apps`, ersatzweise DRM-fdinfo); ohne Messung `VRAM n/a`. Die Anzeige funktioniert auch bei nicht erreichbarem Ollama.
+
 ### 2.5.31 — 12.12.2026
 
 - Neues Modul `llmtop_strata.py`: Strata-Erkennung (aus `llmtop_bench.py` verschoben), `StrataControl` (Presets, Start, Wechsel, Wiederherstellung) und das Gateway. `AGENTS.md`, `build_deb.sh` und README entsprechend angepasst.

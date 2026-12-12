@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import llmtop_bench
 import llmtop_metrics
 import llmtop_sources
+import llmtop_strata
 
 log = logging.getLogger(__name__)
 
@@ -68,12 +69,14 @@ class LiveSampler:
                        ("t", "cpu", "ram", "cpu_w", "cpu_t", "gpu", "vram", "gpu_w", "gpu_t")}
         self.state = {"sensors": None, "ollama": {"ok": False, "version": None, "models": [],
                                                    "error": "Messung"},
+                      "strata": {"ok": False, "available": False, "models": [], "error": None},
                       "runs": [], "updated": None}
         self.tracker = RunTracker()
 
     def start(self):
         for name, target in (("llmtop-web-sensors", self._sensor_loop),
-                             ("llmtop-web-ollama", self._ollama_loop)):
+                             ("llmtop-web-ollama", self._ollama_loop),
+                             ("llmtop-web-strata", self._strata_loop)):
             thread = threading.Thread(target=target, name=name, daemon=True)
             thread.start()
             self._threads.append(thread)
@@ -88,6 +91,15 @@ class LiveSampler:
             with self._lock:
                 self.state["ollama"] = result
             self._stop.wait(OLLAMA_INTERVAL)
+
+    def _strata_loop(self):
+        while not self._stop.is_set():
+            result = llmtop_strata.collect_strata()
+            with self._lock:
+                self.state["strata"] = result
+            if not result["available"]:
+                return  # kein strata-CLI: nicht erneut suchen
+            self._stop.wait(max(OLLAMA_INTERVAL, self.interval))
 
     def sample_sensors(self, previous):
         """Ein Sensordurchlauf; liefert (Messwerte, neue CPU-Summen)."""
@@ -2102,19 +2114,24 @@ function unloadText(exp) {
   return `unload in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 function renderModels(st) {
-  const o = st.ollama || {};
+  const o = st.ollama || {}, sm = (st.strata || {}).models || [];
   $("#ollama-host").textContent = st.host;
-  if (!o.ok) { $("#models").morphHTML = `<div class="empty c-red">Ollama nicht erreichbar${o.error ? ": " + esc(o.error) : ""}</div>`; $("#ollama-count").textContent = ""; return; }
-  const ms = o.models || [];
+  const ms = (o.ok ? o.models || [] : []).concat(sm);
+  if (!ms.length) {
+    $("#ollama-count").textContent = "";
+    $("#models").morphHTML = o.ok ? `<div class="empty">Kein Modell geladen (/api/ps ist leer)</div>` : `<div class="empty c-red">Ollama nicht erreichbar${o.error ? ": " + esc(o.error) : ""}</div>`;
+    return;
+  }
   $("#ollama-count").textContent = ms.length === 1 ? "1 Modell geladen" : ms.length + " Modelle geladen";
-  if (!ms.length) { $("#models").morphHTML = `<div class="empty">Kein Modell geladen (/api/ps ist leer)</div>`; return; }
   $("#models").morphHTML = ms.map(m => {
-    const d = m.details || {}, size = Math.max(0, m.size || 0), vram = size ? Math.max(0, Math.min(size, m.size_vram || 0)) : 0;
-    const gp = size ? 100 * vram / size : null;
-    return `<div class="model"><div class="top"><span class="name">${esc(m.name)}</span>
-      ${[d.parameter_size, d.quantization_level, m.context_length ? "ctx " + m.context_length : ""].filter(Boolean).map(t => `<span class="tag">${esc(t)}</span>`).join("")}<span class="unload">${esc(unloadText(m.expires_at))}</span></div>
+    const d = m.details || {}, st_ = m.backend === "strata", size = Math.max(0, m.size || 0), vram = size ? Math.max(0, Math.min(size, m.size_vram || 0)) : 0;
+    const gp = size && !(st_ && m.vram_measured === false) ? 100 * vram / size : null;
+    const tags = [d.parameter_size, d.quantization_level, m.context_length ? "ctx " + m.context_length : "", st_ && m.kv ? "KV " + m.kv : ""].filter(Boolean).map(t => `<span class="tag">${esc(t)}</span>`).join("");
+    const badge = st_ ? `<span class="tag">Strata${m.state && m.state !== "ready" ? " · " + esc(m.state) : ""}</span>` : "";
+    return `<div class="model"><div class="top"><span class="name">${esc(m.name)}</span>${badge}
+      ${tags}<span class="unload">${m.expires_at ? esc(unloadText(m.expires_at)) : ""}</span></div>
       <div class="split" title="GPU ${fx(gp, 0)} % · CPU ${fx(isNum(gp) ? 100 - gp : null, 0)} %"><span class="bg-${offCls(gp)}" style="width:${gp || 0}%"></span><span class="bg-dim" style="width:${isNum(gp) ? 100 - gp : 0}%;opacity:.5"></span></div>
-      <div class="legend"><span><i class="bg-${offCls(gp)}"></i>VRAM ${bytes(vram)} · ${fx(gp, 0)} %</span><span><i class="bg-dim"></i>RAM ${bytes(size - vram)}</span><span>gesamt ${bytes(size)}</span></div></div>`;
+      <div class="legend"><span><i class="bg-${offCls(gp)}"></i>VRAM ${isNum(gp) ? bytes(vram) + " · " + fx(gp, 0) + " %" : "n/a"}</span><span><i class="bg-dim"></i>RAM ${bytes(size - vram)}</span><span>gesamt ${bytes(size)}</span></div></div>`;
   }).join("");
 }
 function ctxCell(r) {

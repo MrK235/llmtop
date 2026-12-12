@@ -24,6 +24,7 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -412,6 +413,229 @@ class StrataControl:
                 return f"Strata konnte nicht auf {original} zurückgestellt werden: {exc}"
             self.refresh(force=True)
             return f"Strata wieder auf {original} gestellt"
+
+
+# ------------------------------------------------------- Laufende Modelle --
+# Strata liefert für laufende Starts nur Name, Zustand und Adresse. RAM und VRAM kommen
+# aus dem Prozessbaum, der auf dem Port lauscht (`/proc`, VRAM über nvidia-smi bzw. fdinfo);
+# Kontext und KV-Format aus der Kommandozeile der Engine, sonst aus dem Preset.
+
+STATUS_SECONDS = 5.0       # Mindestabstand der strata-CLI-Aufrufe (`--status`)
+PRESET_SECONDS = 60.0
+_live = {"status": (0.0, []), "presets": (0.0, [])}
+
+
+def _cached(kind, fetch, seconds):
+    stamp, value = _live[kind]
+    if time.monotonic() - stamp >= seconds:
+        try:
+            value = fetch()
+        except Exception as exc:  # fehlendes Tool darf nie abbrechen
+            log.debug("strata %s nicht lesbar: %s", kind, exc)
+            value = []
+        _live[kind] = (time.monotonic(), value)
+    return value
+
+
+def _read(path):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError:
+        return b""
+
+
+def _listening_inodes(port):
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for line in _read(table).decode("ascii", "replace").splitlines()[1:]:
+            cols = line.split()
+            if len(cols) > 9 and cols[3] == "0A":
+                try:
+                    if int(cols[1].rsplit(":", 1)[1], 16) == port:
+                        inodes.add(cols[9])
+                except (ValueError, IndexError):
+                    pass
+    return inodes
+
+
+def _process_table():
+    """`{pid: ppid}` aller lesbaren Prozesse."""
+    table = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return table
+    for name in names:
+        if name.isdigit():
+            stat = _read(f"/proc/{name}/stat").decode("utf-8", "replace")
+            fields = stat[stat.rfind(")") + 2:].split()  # hinter dem Kommandonamen
+            if len(fields) > 1 and fields[1].isdigit():
+                table[int(name)] = int(fields[1])
+    return table
+
+
+def _listener_pids(port, table):
+    inodes = {"socket:[%s]" % i for i in _listening_inodes(port)}
+    if not inodes:
+        return set()
+    found = set()
+    for pid in table:
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                try:
+                    if os.readlink(f"/proc/{pid}/fd/{fd}") in inodes:
+                        found.add(pid)
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return found
+
+
+def _with_descendants(pids, table):
+    tree, grew = set(pids), True
+    while grew:
+        grew = False
+        for pid, parent in table.items():
+            if parent in tree and pid not in tree:
+                tree.add(pid)
+                grew = True
+    return tree
+
+
+def _engine_pids(table):
+    """Engine-Prozesse (`strata --serve ... --max-context N`), falls der Port-Weg nichts findet."""
+    out = set()
+    for pid in table:
+        args = _read(f"/proc/{pid}/cmdline").split(b"\0")
+        if b"--serve" in args and b"--max-context" in args and os.path.basename(
+                args[0].decode("utf-8", "replace")) == "strata":
+            out.add(pid)
+    return out
+
+
+def _cmdline_option(pids, option):
+    for pid in sorted(pids):
+        args = [a.decode("utf-8", "replace") for a in _read(f"/proc/{pid}/cmdline").split(b"\0")]
+        if option in args and args.index(option) + 1 < len(args):
+            return args[args.index(option) + 1]
+    return None
+
+
+def _process_ram(pids):
+    """Summe des tatsächlich belegten Arbeitsspeichers (Pss, sonst VmRSS) in Bytes."""
+    total, seen = 0, False
+    for pid in pids:
+        value = None
+        for path, key in ((f"/proc/{pid}/smaps_rollup", "Pss:"), (f"/proc/{pid}/status", "VmRSS:")):
+            for line in _read(path).decode("ascii", "replace").splitlines():
+                if line.startswith(key):
+                    try:
+                        value = int(line.split()[1]) * 1024
+                    except (IndexError, ValueError):
+                        pass
+                    break
+            if value is not None:
+                break
+        if value is not None:
+            total += value
+            seen = True
+    return total if seen else None
+
+
+def _process_vram(pids):
+    """VRAM der Prozesse in Bytes: nvidia-smi je PID, sonst DRM-fdinfo (AMD/Intel); None ohne Messung."""
+    command = llmtop_sources._nvidia_command()
+    if command:
+        try:
+            result = subprocess.run([command, "--query-compute-apps=pid,used_memory",
+                                     "--format=csv,noheader,nounits"],
+                                    capture_output=True, text=True, timeout=4)
+        except (OSError, subprocess.TimeoutExpired):
+            result = None
+        if result is not None and result.returncode == 0:
+            total = 0
+            for line in result.stdout.splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) in pids:
+                    try:
+                        total += int(float(parts[1])) * 1024 * 1024
+                    except ValueError:
+                        pass
+            return total
+    total, measured, clients = 0, False, set()
+    for pid in pids:
+        try:
+            fds = os.listdir(f"/proc/{pid}/fdinfo")
+        except OSError:
+            continue
+        for fd in fds:
+            info = _read(f"/proc/{pid}/fdinfo/{fd}").decode("utf-8", "replace")
+            if "drm-driver" not in info:
+                continue
+            values = dict(line.split(":", 1) for line in info.splitlines() if ":" in line)
+            client = (values.get("drm-pdev", "").strip(), values.get("drm-client-id", "").strip())
+            used = values.get("drm-memory-vram", "").split()
+            if client in clients or not used or not used[0].isdigit():
+                continue
+            clients.add(client)
+            measured = True
+            total += int(used[0]) * (1024 if len(used) > 1 and used[1] == "KiB" else
+                                     1024 ** 2 if len(used) > 1 and used[1] == "MiB" else 1)
+    return total if measured else None
+
+
+def _context_tokens(text):
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def collect_strata():
+    """Laufende Strata-Modelle in der Form von Ollamas `/api/ps` (plus `backend: "strata"`).
+
+    Rückgabe `{"ok", "available", "models", "error"}`; `available` ist falsch ohne strata-CLI.
+    `size` ist RAM plus VRAM des Strata-Prozessbaums, `size_vram` der VRAM-Anteil (0 ohne
+    Messung). Fehler führen nie zum Abbruch.
+    """
+    out = {"ok": False, "available": False, "models": [], "error": None}
+    cli = StrataCLI()
+    if not cli.binary:
+        return out
+    out["available"] = True
+    try:
+        running = _cached("status", cli.running, STATUS_SECONDS)
+        presets = {p["id"]: p for p in _cached("presets", cli.presets, PRESET_SECONDS)}
+        out["ok"] = True
+        table = _process_table() if running else {}
+        engines = _engine_pids(table) if len(running) == 1 else set()
+        for entry in running:
+            try:
+                port = int(urllib.parse.urlsplit(entry["url"]).port or 0)
+            except ValueError:
+                port = 0
+            pids = _with_descendants(_listener_pids(port, table) if port else set(), table)
+            pids |= _with_descendants(engines, table)
+            preset = presets.get(entry["name"]) or {}
+            ram, vram = (_process_ram(pids), _process_vram(pids)) if pids else (None, None)
+            context = (_context_tokens(_cmdline_option(pids, "--max-context")) or _context_tokens(preset.get("context")))
+            vram_bytes = vram or 0
+            total = (ram or 0) + vram_bytes if ram is not None or vram is not None else 0
+            out["models"].append({
+                "name": preset.get("name") or entry["name"], "model": preset.get("name") or entry["name"],
+                "backend": "strata", "runner": "Strata" if entry["ready"] else "Strata · startet",
+                "state": entry["state"] or "ready", "size": total, "size_vram": vram_bytes,
+                "vram_measured": vram is not None, "context_length": context,
+                "kv": _cmdline_option(pids, "--kv"), "expires_at": None, "pids": sorted(pids)[:8],
+                "details": {"parameter_size": preset.get("family") or "-",
+                            "quantization_level": preset.get("model") or "-"}})
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
+        log.debug("Strata-Messung fehlgeschlagen: %s", exc, exc_info=True)
+    return out
 
 
 # ----------------------------------------------------------------- Gateway --

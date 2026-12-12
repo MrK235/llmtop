@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.31** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.32** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.31_all.deb
+sudo apt install ./llmtop_2.5.32_all.deb
 llmtop --version
 ```
 
@@ -213,6 +213,11 @@ verfügbaren Powerwerte weiterhin an.
   bereits die CPU-Power liefert
 - geladene Ollama-Modelle aus `/api/ps` mit Name, Größe, VRAM-Anteil,
   Quantisierung, Kontextlimit, Runner und Ablaufzeit
+- laufende Strata-Modelle (Erkennung über `strata launch --status`) in derselben Karte
+  wie Ollama-Modelle, mit Preset-Name, Familie, Quantisierung, Kontext (Engine-
+  Kommandozeile, sonst Preset), KV-Format sowie RAM und VRAM des Strata-Prozessbaums
+  (`/proc`, VRAM per `nvidia-smi --query-compute-apps`, sonst DRM-fdinfo; ohne
+  Messung `VRAM n/a`); in TUI und Weboberfläche, auch wenn Ollama nicht läuft
 - in Pi verwendete Cloud-Modelle (z. B. Claude über `anthropic`, ChatGPT über
   `openai`/`openai-codex`) als einzeilige Karte unter den Ollama-Modellen mit
   Familie, Provider, Kontextlimit und Zustand `Pi · aktiv` beziehungsweise

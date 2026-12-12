@@ -4042,6 +4042,24 @@ else:
                    'log': lambda: json.loads(state.read_text())['log']}
 
 
+def test_collect_strata_reports_running_model_like_ollama_ps():
+    import llmtop_strata
+    with _strata_world() as world:
+        llmtop_strata._live['status'] = (0.0, [])
+        llmtop_strata._live['presets'] = (0.0, [])
+        result = llmtop_strata.collect_strata()
+        assert result['ok'] and result['available'] and result['error'] is None
+        (model,) = result['models']
+        assert model['backend'] == 'strata' and model['name'] == 'Alpha 128K'
+        assert model['context_length'] == 131072  # aus dem Preset (keine Engine-Kommandozeile)
+        assert model['size'] > 0 and model['pids']  # Mock-Server lauscht in diesem Prozess: RAM messbar
+        assert 0 <= model['size_vram'] <= model['size']
+        assert model['details']['parameter_size'] == 'qwen4'
+    llmtop_strata._live['status'] = (0.0, [])
+    os.environ['LLMTOP_STRATA_BIN'] = '/nicht/da'
+    assert llmtop_strata.collect_strata() == {'ok': False, 'available': False, 'models': [], 'error': None}
+
+
 def test_strata_control_lists_presets_and_switches_models():
     with _strata_world(download={'Gamma 8K': 5.0}) as world:
         control = llmtop_strata.StrataControl()
