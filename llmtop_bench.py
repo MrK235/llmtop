@@ -27,6 +27,7 @@ import uuid
 
 import llmtop_metrics
 import llmtop_sources
+import llmtop_strata
 
 log = logging.getLogger(__name__)
 
@@ -1947,116 +1948,17 @@ def summarize_model(entries):
 # `/v1/chat/completions` mit Bearer-Key). Die Aufgaben, Prüfer und Metriken sind für
 # beide gleich; nur Modellliste, Payload und Stream-Übersetzung unterscheiden sich.
 
-STRATA_DEFAULT_URL = "http://127.0.0.1:8080"
+STRATA_DEFAULT_URL = llmtop_strata.DEFAULT_URL
 BACKENDS = ("ollama", "strata")
 
 
-STRATA_PROBE_TIMEOUT = 5.0   # Sekunden je Aufruf des strata-CLI
-STRATA_CACHE_SECONDS = 20.0
-_STRATA_LOCATIONS = ("~/.local/bin/strata", "/usr/local/bin/strata", "/opt/strata/bin/strata",
-                     "~/.strata/bin/strata")
-_strata_cache = {}
-
-
-def find_strata_binary():
-    """Pfad des strata-CLI: `LLMTOP_STRATA_BIN`, PATH, dann übliche Orte; sonst None."""
-    override = (os.environ.get("LLMTOP_STRATA_BIN")
-                or llmtop_metrics.read_dotenv().get("LLMTOP_STRATA_BIN") or "").strip()
-    if override:  # ausdrücklich gesetzt: nur dieser Eintrag zählt
-        path = os.path.expanduser(override) if os.sep in override else shutil.which(override)
-        return path if _executable_file(path) else None
-    found = shutil.which("strata")
-    if found:
-        return found
-    for path in _STRATA_LOCATIONS:
-        path = os.path.expanduser(path)
-        if _executable_file(path):
-            return path
-    return None
-
-
-def _first_json_object(text):
-    """Erstes JSON-Objekt eines Textes (Strata hängt der JSON-Ausgabe teils eine Textzeile an)."""
-    start = (text or "").find("{")
-    if start < 0:
-        return {}
-    try:
-        value, _end = json.JSONDecoder().raw_decode(text[start:])
-    except ValueError:
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
-def discover_strata(refresh=False):
-    """Laufende Strata-Server samt Key über das offizielle CLI (nichts davon wird gespeichert).
-
-    `strata launch --status --output json` nennt Name und Adresse jedes laufenden Starts,
-    `strata launch --show-key --preset NAME` den zugehörigen Key. Rückgabe: Liste von
-    `{"name", "url", "key"}` (Key None bei Server ohne Key); leer, wenn das CLI fehlt,
-    nichts läuft oder ein Aufruf scheitert. Das Ergebnis wird kurz zwischengespeichert,
-    der Key bleibt nur im Arbeitsspeicher.
-    """
-    binary = find_strata_binary()
-    if not binary:
-        return []
-    hit = _strata_cache.get(binary)
-    if hit and not refresh and time.monotonic() - hit[0] < STRATA_CACHE_SECONDS:
-        return [dict(item) for item in hit[1]]
-
-    def call(*args):
-        try:
-            code, out, _err = _run_process([binary, *args], STRATA_PROBE_TIMEOUT)
-        except (_ProcessAborted, OSError) as exc:
-            log.debug("strata %s fehlgeschlagen: %s", " ".join(args), exc)
-            return None
-        return out if code == 0 else None
-
-    found = []
-    status = _first_json_object(call("launch", "--status", "--output", "json"))
-    running = [r for r in (status.get("running") or []) if isinstance(r, dict) and r.get("url")]
-    for item in running:
-        name = str(item.get("name") or "")
-        key = (call("launch", "--show-key", "--preset", name) if name else None)
-        if key is None and len(running) == 1:
-            key = call("launch", "--show-key")
-        key = (key or "").strip() or None
-        ready = item.get("state") in (None, "ready")
-        found.append({"name": name, "url": str(item["url"]), "key": key, "ready": ready})
-    found.sort(key=lambda r: not r["ready"])
-    _strata_cache[binary] = (time.monotonic(), found)
-    return [dict(item) for item in found]
-
-
-def strata_connection(url=None, key=None, refresh=False):
-    """Adresse, Key und Herkunft: Argument, Umgebung, `.env`, sonst das laufende Strata.
-
-    Ausdrücklich gesetzte Werte gewinnen; fehlt Adresse oder Key, ergänzt das strata-CLI
-    sie (bei gesetzter Adresse nur vom Server mit dieser Adresse). Herkunft des Keys:
-    `einstellung`, `automatisch` oder None. Der Key wird nie geloggt.
-    """
-    dotenv = {}
-    for path in reversed(llmtop_metrics.dotenv_candidates()):  # ./.env hat Vorrang vor ~/.config/llmtop/.env
-        dotenv.update(llmtop_metrics.read_dotenv(path))
-    set_url = url or os.environ.get("LLMTOP_STRATA_URL") or dotenv.get("LLMTOP_STRATA_URL") or None
-    set_key = (key or os.environ.get("LLMTOP_STRATA_KEY") or os.environ.get("STRATA_API_KEY")
-               or dotenv.get("LLMTOP_STRATA_KEY") or dotenv.get("STRATA_API_KEY") or None)
-    found, source = None, "einstellung" if set_key else None
-    if not (set_url and set_key) or refresh:
-        wanted = llmtop_sources.normalize_host(set_url) if set_url else None
-        for server in discover_strata(refresh):
-            if wanted is None or llmtop_sources.normalize_host(server["url"]) == wanted:
-                found = server
-                break
-    chosen_url = set_url or (found["url"] if found else STRATA_DEFAULT_URL)
-    chosen_key = (found["key"] if found and (refresh or not set_key) and found["key"] else set_key)
-    if found and chosen_key and chosen_key == found["key"] and chosen_key != set_key:
-        source = "automatisch"
-    return {"url": llmtop_sources.normalize_host(chosen_url), "key": chosen_key, "source": source,
-            "server": found["name"] if found else None, "ready": found["ready"] if found else None}
+find_strata_binary = llmtop_strata.find_strata_binary
+discover_strata = llmtop_strata.discover_strata
+strata_connection = llmtop_strata.strata_connection
 
 
 def strata_settings(url=None, key=None):
-    """Adresse und Key des Strata-Servers (siehe `strata_connection`)."""
+    """Adresse und Key des Strata-Servers (siehe `llmtop_strata.strata_connection`)."""
     connection = strata_connection(url, key)
     return connection["url"], connection["key"]
 
@@ -2120,67 +2022,49 @@ class OllamaBackend:
 
 
 class StrataBackend:
-    """Strata: genau ein geladenes Modell je Server; kein Laden/Entladen durch den Benchmark."""
+    """Strata: ein Modell je laufendem Start; Presets sind die Modelle, der Benchmark wechselt sie.
+
+    Mit strata-CLI (und Adresse dieses Rechners) bietet `list_models` die gespeicherten Presets
+    an, `prepare` startet das jeweils gewählte und wartet auf Bereitschaft, `finish` stellt den
+    vorher laufenden Start wieder her. Ohne CLI gilt der Server wie er ist (ein Modell).
+    """
     name = "strata"
     endpoint = "/v1/chat/completions"
     api = "openai"
 
     def __init__(self, host=None, api_key=None):
-        self._given = (host, api_key)
-        connection = strata_connection(host, api_key)
-        self.host, self.api_key = connection["url"], connection["key"]
-        self.key_source, self.server_name = connection["source"], connection["server"]
-        self.server_ready = connection["ready"]
+        self.control = llmtop_strata.StrataControl(host, api_key)
+        self._served = {}
 
-    def _get(self, path, retry=True):
-        request = urllib.request.Request(
-            self.host + path, headers={"Authorization": "Bearer " + self.api_key} if self.api_key else {})
-        try:
-            with urllib.request.urlopen(request, timeout=5.0) as response:
-                data = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401 and retry and self._refresh_key():
-                return self._get(path, retry=False)  # Key hat sich beim Neustart von Strata geändert
-            raise
-        if not isinstance(data, dict):
-            raise ValueError(f"{path} liefert kein JSON-Objekt")
-        return data
+    # Verbindungsdaten leben im StrataControl (ändern sich nach einem Neustart von Strata).
+    host = property(lambda self: self.control.host)
+    api_key = property(lambda self: self.control.api_key)
+    key_source = property(lambda self: self.control.key_source)
+    server_name = property(lambda self: self.control.server_name)
+    server_ready = property(lambda self: self.control.server_ready)
 
-    def _refresh_key(self):
-        """Holt nach einem abgelehnten Key den aktuellen vom laufenden Strata; True bei neuem Key."""
-        connection = strata_connection(self._given[0], None, refresh=True)
-        if connection["key"] and connection["key"] != self.api_key:
-            self.host, self.api_key = connection["url"], connection["key"]
-            self.key_source, self.server_name = connection["source"], connection["server"]
-            self.server_ready = connection["ready"]
-            return True
-        return False
+    def _single(self):
+        return [{"name": m["id"], "_strata": m} for m in self.control.served()]
 
     def list_models(self):
-        try:
-            data = self._get("/v1/models").get("data") or []
-        except Exception as exc:
-            log.debug("Strata-Modellliste nicht lesbar: %s", exc)
-            return []
-        models = []
-        for item in data:
-            if not isinstance(item, dict) or not isinstance(item.get("id"), str) or item.get("alias_of"):
-                continue
-            outputs = (item.get("architecture") or {}).get("output_modalities")
-            if isinstance(outputs, list) and "text" not in outputs:
-                continue  # Bildmodell
-            models.append({"name": item["id"], "_strata": item})
-        return models
+        self.control.refresh()
+        if self.control.managed:
+            presets = self.control.models()
+            if presets:
+                return [{"name": m["id"], "_strata": m} for m in presets]
+        return self._single()
 
     def model_info(self, tag):
         item = tag.get("_strata") if isinstance(tag.get("_strata"), dict) else {}
-        try:
-            family = self._get("/health").get("family")
-        except Exception:
-            family = None
-        context = item.get("max_model_len") or item.get("context_length")
+        family, context = item.get("family"), item.get("context") or item.get("max_model_len") \
+            or item.get("context_length")
+        if item.get("running") or not item.get("display"):
+            try:
+                family = family or self.control.get("/health").get("family")
+            except Exception:
+                pass
         return {"model": tag["name"], "digest": None, "size_bytes": None, "params": None,
-                "quant": None, "family": family, "capabilities": None,
+                "quant": item.get("model"), "family": family, "capabilities": None,
                 "context_length": context if isinstance(context, int) else None}
 
     def loaded_models(self):
@@ -2195,9 +2079,18 @@ class StrataBackend:
     def version(self):
         return None
 
+    def prepare(self, model, cancel=None):
+        """Stellt sicher, dass `model` läuft (startet das Preset bei Bedarf); StrataError bei Fehlern."""
+        if self.control.managed:
+            self._served[model] = self.control.ensure(model, cancel)
+
+    def finish(self, cancel=None):
+        """Stellt den Start von vor dem Lauf wieder her; Rückgabe: Hinweis für die Sitzung oder None."""
+        return self.control.restore(cancel) if self.control.managed else None
+
     def payload(self, model, task, options, _keep_alive, num_predict, _think):
         options = options or {}
-        payload = {"model": model, "stream": True,
+        payload = {"model": self._served.get(model, model), "stream": True,
                    "messages": _openai_messages(build_messages(task)),
                    "max_tokens": num_predict or task["num_predict"]}
         for key in ("temperature", "top_p", "seed"):
@@ -2412,6 +2305,21 @@ class BenchRunner:
                   "vram_peak_mb": None, "scores": None, "summary": None, "tasks": []}
         self.session["models"].append(record)
         self._emit(type="model_start", model=model)
+        prepare = getattr(self.backend, "prepare", None)
+        if prepare is not None:  # Strata: das Preset starten, bevor gemessen wird (dauert Minuten)
+            self._emit(type="model_loading", model=model)
+            try:
+                prepare(model, self.cancel)
+            except llmtop_strata.StrataError as exc:
+                record["status"] = "aborted" if self.cancel.is_set() else "failed"
+                record["cold"] = {"error": str(exc)}
+                self.session["warnings"].append(f"{model}: {exc}")
+                record["summary"] = summarize_model(record["tasks"])
+                record["scores"] = {"quality": record["summary"]["quality"],
+                                    "categories": record["summary"]["categories"], "judge": None}
+                self._persist()
+                self._emit(type="model_done", model=model, record=record)
+                return
         for entry in self.backend.loaded_models():
             name = entry.get("name") or entry.get("model")
             if isinstance(name, str):
@@ -2500,6 +2408,17 @@ class BenchRunner:
                 judge_session(self.judge_host, self.session, self.judge_model, self.cancel, self.on_event)
         finally:
             sampler.stop()
+            for backend in {b.name: b for b, _n in self.targets}.values():
+                finish = getattr(backend, "finish", None)
+                if finish is None:
+                    continue
+                self._emit(type="restore", backend=backend.name)
+                try:
+                    note = finish()
+                except Exception as exc:  # Wiederherstellung darf das Ergebnis nie verlieren
+                    note = f"Wiederherstellung fehlgeschlagen: {type(exc).__name__}: {exc}"
+                if note:
+                    self.session["warnings"].append(note)
             self.session["status"] = "aborted" if self.cancel.is_set() else "completed"
             self._persist()
             self._emit(type="done", session=self.session)
@@ -3259,6 +3178,10 @@ def progress_printer(stream):
                   f"· Suite {suite['id'][:8]}", file=stream, flush=True)
         elif kind == "model_start":
             print(f"== {event['model']}", file=stream, flush=True)
+        elif kind == "model_loading":
+            print("   Modell wird geladen …", file=stream, flush=True)
+        elif kind == "restore":
+            print("== Strata wird zurückgestellt …", file=stream, flush=True)
         elif kind == "task_done":
             entry = event["entry"]
             tps = _num((entry.get("metrics") or {}).get("decode_tps"), ".1f", " tok/s")

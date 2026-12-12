@@ -10,7 +10,7 @@ import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.5.30"  # Single Source of Truth; History in version.md
+VERSION = "2.5.31"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -253,6 +253,11 @@ def main(argv=None):
     ap.add_argument("--web-port", type=int, metavar="PORT", help="Port der Weboberfläche (Default 11436)")
     ap.add_argument("--web-allow-host", action="append", metavar="NAME", default=None,
                     help="zusätzlich erlaubter Host-Name der Weboberfläche, z. B. für einen DNS-Namen im LAN (mehrfach möglich)")
+    request_group.add_argument("--strata-gateway", action="store_true",
+                    help="OpenAI-kompatibles Gateway für Open WebUI: bietet alle Strata-Presets als Modelle an, "
+                         "startet das passende bei Bedarf und hat einen festen Key (siehe README, Strata-Anbindung)")
+    ap.add_argument("--gateway-bind", metavar="ADRESSE", help="Bind-Adresse des Gateways (Default 127.0.0.1 plus Docker-Gateway von Open WebUI)")
+    ap.add_argument("--gateway-port", type=int, metavar="PORT", help="Port des Gateways (Default 11437)")
     ap.add_argument("--collector-bind", help="Collector-Bind-Adresse (Default 127.0.0.1)")
     ap.add_argument("--collector-port", type=int, help="Collector-Port (Default 11435)")
     ap.add_argument("--once", action="store_true", help="ein Einzel-Snapshot, kein Vollbild")
@@ -271,6 +276,10 @@ def main(argv=None):
         ap.error("--energy-rapl-sudo ist nur mit --chat, --generate, --bench oder --web möglich")
     if (args.web_bind is not None or args.web_port is not None or args.web_allow_host) and not args.web:
         ap.error("--web-bind, --web-port und --web-allow-host sind nur mit --web möglich")
+    if (args.gateway_bind is not None or args.gateway_port is not None) and not args.strata_gateway:
+        ap.error("--gateway-bind und --gateway-port sind nur mit --strata-gateway möglich")
+    if args.gateway_port is not None and not 1 <= args.gateway_port <= 65535:
+        ap.error("--gateway-port muss zwischen 1 und 65535 liegen")
     if args.web_port is not None and not 0 <= args.web_port <= 65535:
         ap.error("--web-port muss zwischen 0 und 65535 liegen")
     bench_options = (args.bench_models, args.bench_categories, args.bench_profile, args.bench_repeat,
@@ -300,7 +309,7 @@ def main(argv=None):
     is_tui = not (args.install_open_webui_adapter or args.install_hermes_adapter or args.collector or args.emit
                   or args.chat or args.generate or args.once or args.rapl_helper
                   or args.bench or args.bench_list or args.bench_show or args.bench_rejudge
-                  or args.bench_judges or args.web
+                  or args.bench_judges or args.web or args.strata_gateway
                   or args.setup or args.discover or args.reset_setup)
     bench_interactive = bool(args.bench and not args.once and sys.stdin.isatty() and sys.stdout.isatty())
     is_tui = is_tui or bench_interactive
@@ -397,6 +406,9 @@ def main(argv=None):
         except (OSError, PermissionError, ValueError, urllib.error.URLError) as exc:
             sys.stderr.write(f"Ollama-Run fehlgeschlagen: {type(exc).__name__}: {exc}\n")
             return 2
+    if args.strata_gateway:
+        import llmtop_strata
+        return llmtop_strata.serve_gateway(args.gateway_bind, args.gateway_port)
     if args.web:
         return run_web(host, args.web_bind, args.web_port, not args.no_nvidia, args.energy_rapl_sudo,
                        args.web_allow_host or ())

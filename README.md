@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.30** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.31** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.30_all.deb
+sudo apt install ./llmtop_2.5.31_all.deb
 llmtop --version
 ```
 
@@ -89,6 +89,7 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--bench-repeat N` | Wiederholungen je Aufgabe (1–10); Standard 1 |
 | `--bench-judge QUELLE` | optionaler Judge für offene Aufgaben: Ollama-Modell oder lokal installiertes Agent-CLI (`codex`, `codex:MODELL`, extern; siehe [Judge](#judge-optional)); nur mit `--bench` oder `--bench-rejudge` |
 | `--bench-backend {ollama,strata}` | Backend für `--bench`: `ollama` (Standard) oder `strata` (OpenAI-kompatibler Server, `/v1/chat/completions`); gilt für Textmodus und Bench-TUI (Judges dann nur Agent-CLIs, Ollama-Judges nur mit Ollama-Backend in der Weboberfläche). In der Weboberfläche zeigt „Neuer Lauf“ die Modelle beider Quellen zusammen (Auswahl „alle Quellen / nur Ollama / nur Strata“ ist nur ein Filter); Ollama- und Strata-Modelle lassen sich in einem Lauf vergleichen. Adresse und Key werden automatisch vom laufenden Strata übernommen (siehe [Strata-Anbindung](#strata-anbindung)); ein gesetzter Key in `LLMTOP_STRATA_KEY` (oder `STRATA_API_KEY`) in Umgebung oder `.env` hat Vorrang, nie als Argument |
+| `--strata-gateway` | Gateway für Open WebUI starten (siehe [Strata-Anbindung](#strata-anbindung)); mit `--gateway-bind ADRESSE` und `--gateway-port PORT` (Standard 11437) |
 | `--strata-url URL` | Strata-Adresse; Standard `LLMTOP_STRATA_URL` oder `http://127.0.0.1:8080`; nur mit `--bench-backend strata` |
 | `--bench-judges` | verfügbare Judge-Quellen mit Status anzeigen (Ollama-Modelle, Agent-CLIs) |
 | `--bench-no-exec` | Code-Aufgaben nicht ausführen, nur Syntax prüfen |
@@ -482,7 +483,22 @@ llmtop braucht dafür keine Pflege von Adresse oder Key:
 
 Der Key wird nie gespeichert oder geloggt. Strata hält nur dann einen festen Key, wenn der Start über ein gespeichertes Preset
 (`strata launch --preset NAME`) oder mit `--api-key`/`--api-key-env` erfolgt; ein Start ohne Preset erzeugt jedes Mal einen neuen Key.
-Für Open WebUI (Docker) trägt man unter Verbindungen → OpenAI-API `http://host.docker.internal:8080/v1` und diesen festen Key ein.
+
+**Alle Strata-Modelle im Benchmark.** Strata bedient je Start ein Modell; die gespeicherten Presets
+(`strata launch --list-presets`) sind die Modelle. Mit strata-CLI bietet das Strata-Backend (`--bench-backend strata`, Weboberfläche,
+Bench-TUI) alle Presets zur Auswahl an (`--bench-models all` nimmt alle). Der Lauf startet jedes gewählte Preset nacheinander
+(`strata launch --preset NAME --restart --yes --no-tui`, danach Warten auf „ready“; ein Wechsel dauert je nach Modell Minuten) und sendet an
+den Modellnamen, den der Server nennt. Nach dem Lauf stellt llmtop den vorher laufenden Start wieder her (Sitzungswarnung „Strata wieder auf …“;
+war er ohne Preset gestartet, lässt er sich nicht zurückstellen). Ein Preset, das erst heruntergeladen werden müsste, wird nie still nachgeladen:
+sein Eintrag scheitert mit Hinweis. Ohne CLI oder bei Adresse eines anderen Rechners gilt der Server wie er ist (ein Modell, kein Wechsel).
+
+**Gateway für Open WebUI** (`llmtop --strata-gateway [--gateway-bind ADRESSE] [--gateway-port PORT]`, Standard `127.0.0.1:11437` plus das Docker-Gateway
+von Open WebUI): ein OpenAI-kompatibler Proxy (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) mit **festem Key**
+(`LLMTOP_GATEWAY_KEY` oder 0600-Datei `$XDG_STATE_HOME/llmtop/strata-gateway.key`, wird beim ersten Start angelegt und ausgegeben).
+Er listet alle Presets als Modelle, startet bei einer Anfrage an ein nicht laufendes Preset das passende (laufende Anfragen werden vorher beendet,
+Streams erhalten währenddessen Kommentarzeilen als Lebenszeichen) und reicht die Anfrage mit dem jeweils aktuellen Strata-Key weiter. Strata selbst braucht
+keinen festen Key mehr. In Open WebUI: Verbindungen → OpenAI-API → URL `http://host.docker.internal:11437/v1`, Key aus der Gateway-Ausgabe.
+Ohne Key kein Zugriff; das Gateway startet nichts außer gespeicherten Presets und lädt nie Modelle herunter.
 
 ## Weboberfläche
 
@@ -738,6 +754,7 @@ kommen aus `.env` oder der Umgebung:
 | `LLMTOP_BENCH_FILE` | Benchmark-Datei überschreiben |
 | `LLMTOP_CODEX_BIN` | Pfad oder Name des Codex-CLI für den Judge (`--bench-judge codex`); gesetzt zählt nur dieser Eintrag, sonst PATH und übliche Orte |
 | `LLMTOP_STRATA_URL`, `LLMTOP_STRATA_KEY` | optional: Adresse und Key des Strata-Servers; ohne sie übernimmt llmtop beides vom laufenden `strata launch` |
+| `LLMTOP_GATEWAY_KEY` | fester Key des Strata-Gateways; ohne ihn wird ein Key in `strata-gateway.key` angelegt |
 | `LLMTOP_STRATA_BIN` | Pfad oder Name des `strata`-CLI; gesetzt zählt nur dieser Eintrag, sonst PATH und übliche Orte |
 | `LLMTOP_OPEN_WEBUI_DB` | optionaler lesender Open-WebUI-Datenbank-Fallback |
 | `XDG_STATE_HOME` | Basisverzeichnis für llmtop-Zustandsdaten |
@@ -804,6 +821,7 @@ sie sperren gleichzeitige Schreibzugriffe mehrerer llmtop-Prozesse (`fcntl.flock
 | `llmtop_adapters.py` | Onboarding, Diensterkennung sowie Installation der Open-WebUI-, Pi- und Hermes-Adapter |
 | `llmtop_tui.py` | curses-Rendering und Sampler (Sensor- und Ollama-Thread) |
 | `llmtop_bench.py` | Benchmark: Aufgabenkatalog, Prüfer, Runner, Judge, Textbericht und curses-Ansicht |
+| `llmtop_strata.py` | Strata-Anbindung: CLI-Erkennung von Adresse und Key, Modellwechsel über Presets, Gateway für Open WebUI (`--strata-gateway`) |
 | `llmtop_web.py` | lokale Weboberfläche (`--web`): HTTP-Server, JSON-API und eingebettete Seite |
 | `open_webui/llmtop_run_metrics.py` | Open-WebUI-Filter (Test: `open_webui/test_llmtop_run_metrics.py`) |
 | `pi/llmtop_run_metrics.ts` | Pi-Adapter |
@@ -822,7 +840,7 @@ sie sperren gleichzeitige Schreibzugriffe mehrerer llmtop-Prozesse (`fcntl.flock
 Die kleinsten Projektprüfungen sind:
 
 ```bash
-python3 -m py_compile llmtop.py llmtop_sources.py llmtop_metrics.py llmtop_adapters.py llmtop_tui.py llmtop_bench.py llmtop_web.py
+python3 -m py_compile llmtop.py llmtop_sources.py llmtop_metrics.py llmtop_adapters.py llmtop_tui.py llmtop_bench.py llmtop_strata.py llmtop_web.py
 python3 llmtop.py --version
 python3 llmtop.py --once
 python3 llmtop.py --once --no-nvidia

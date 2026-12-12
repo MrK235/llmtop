@@ -17,6 +17,12 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.31 — 12.12.2026
+
+- Neues Modul `llmtop_strata.py`: Strata-Erkennung (aus `llmtop_bench.py` verschoben), `StrataControl` (Presets, Start, Wechsel, Wiederherstellung) und das Gateway. `AGENTS.md`, `build_deb.sh` und README entsprechend angepasst.
+- Benchmark: das Strata-Backend bietet alle gespeicherten Presets als Modelle an und startet sie nacheinander (`launch --preset NAME --restart --yes --no-tui`, Warten auf „ready“, Download-Prüfung per `--plan`, nie stilles Nachladen); nach dem Lauf wird der vorher laufende Start wiederhergestellt. Neue Ereignisse `model_loading` und `restore` (Textmodus, Weboberfläche: „Modell wird geladen“, „Strata wird zurückgestellt“); ein nicht startbares Preset scheitert einzeln mit Warnung, die übrigen laufen weiter. Weboberfläche: Strata-Modelle zeigen „läuft gerade“ oder „wird beim Lauf gestartet“.
+- Gateway für Open WebUI: `llmtop --strata-gateway [--gateway-bind] [--gateway-port]`, OpenAI-kompatibel (`/v1/models`, `/v1/chat/completions`, `/v1/completions`), fester Key (`LLMTOP_GATEWAY_KEY` oder 0600-Datei), listet alle Presets, startet das angefragte bei Bedarf, sendet bei Streams Lebenszeichen während des Wechsels und nutzt den jeweils aktuellen Strata-Key.
+
 ### 2.5.30 — 12.12.2026
 
 - Strata-Adresse und -Key werden automatisch erkannt: `strata launch --status --output json` und `strata launch --show-key --preset NAME` (Zeitlimit 5 s, 20 s Zwischenspeicher, `LLMTOP_STRATA_BIN`, PATH und übliche Orte). Ausdrücklich gesetzte Werte (`--strata-url`, `LLMTOP_STRATA_URL/KEY`, `.env`) behalten Vorrang; wird ein gesetzter Key abgelehnt, holt llmtop den aktuellen. Der Key bleibt nur im Arbeitsspeicher.

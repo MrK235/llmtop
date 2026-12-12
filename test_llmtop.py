@@ -18,6 +18,7 @@ import llmtop_adapters
 import llmtop_bench
 import llmtop_metrics as llmtop
 import llmtop_sources
+import llmtop_strata
 import llmtop_tui
 import llmtop_web
 
@@ -3735,8 +3736,9 @@ def test_web_cli_options_require_web():
 class _MockStrata:
     """Strata-Ersatz: OpenAI-kompatibler SSE-Stream mit Bearer-Key (nur lokal)."""
 
-    def __init__(self, model='strata-test', key='geheim', behavior='good'):
+    def __init__(self, model='strata-test', key='geheim', behavior='good', model_fn=None):
         self.model, self.key, self.behavior = model, key, behavior
+        self.model_fn = model_fn  # liefert den gerade "laufenden" Modellnamen oder None (Wechsel per Preset)
         self.requests = []
         outer = self
 
@@ -3757,14 +3759,17 @@ class _MockStrata:
 
             def do_GET(self):
                 if self.path == '/health':
-                    self._send({'status': 'ok', 'model': outer.model, 'family': 'qwen4', 'service': 'strata'})
+                    self._send({'status': 'ok', 'model': outer._model(), 'family': 'qwen4', 'service': 'strata'})
                 elif not self._authorized():
                     self._send({'error': {'type': 'authentication_error', 'message': 'missing or wrong API key'}}, 401)
                 elif self.path == '/v1/models':
-                    model = {'id': outer.model, 'object': 'model', 'max_model_len': 131072,
+                    if outer._model() is None:
+                        self._send({'object': 'list', 'data': []})
+                        return
+                    model = {'id': outer._model(), 'object': 'model', 'max_model_len': 131072,
                              'architecture': {'output_modalities': ['text']}}
                     self._send({'object': 'list', 'data': [
-                        model, dict(model, id='alias', alias_of=outer.model),
+                        model, dict(model, id='alias', alias_of=outer._model()),
                         {'id': 'bild', 'architecture': {'output_modalities': ['image']}}]})
                 else:
                     self._send({}, 404)
@@ -3817,6 +3822,9 @@ class _MockStrata:
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.url = f'http://127.0.0.1:{self.server.server_address[1]}'
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def _model(self):
+        return self.model_fn() if self.model_fn else self.model
 
     def __enter__(self):
         self.thread.start()
@@ -3981,6 +3989,174 @@ def test_strata_backend_recovers_from_stale_key_via_cli():
         os.environ['LLMTOP_STRATA_BIN'] = os.path.join(tmp, 'kein-strata')
         stale = llmtop_bench.StrataBackend(mock.url, 'alt-und-falsch')
         assert stale.list_models() == [] and stale.api_key == 'alt-und-falsch'
+
+
+@contextlib.contextmanager
+def _strata_world(running='alpha-128k', download=None):
+    """Fake strata-CLI mit Zustandsdatei plus Mock-Server: Presets `Alpha 128K` und `Beta 64K`."""
+    import re
+    download = download or {}
+    with _bench_environment() as tmp:
+        state = Path(tmp) / 'strata-state.json'
+        state.write_text(json.dumps({'running': running, 'log': []}))
+
+        def current():
+            return json.loads(state.read_text())['running']
+        with _MockStrata(model_fn=lambda: ('served-' + current()) if current() else None) as mock:
+            script = Path(tmp) / 'strata'
+            script.write_text(f"""#!{sys.executable}
+import json, re, sys
+STATE, URL = {str(state)!r}, {mock.url!r}
+PRESETS = ['Alpha 128K', 'Beta 64K', 'Gamma 8K']
+DOWNLOAD = {download!r}
+slug = lambda n: re.sub(r'[^a-z0-9_]+', '-', n.lower()).strip('-')
+args = sys.argv[1:]
+data = json.load(open(STATE))
+if args[:2] == ['launch', '--status']:
+    running = [{{'name': data['running'], 'state': 'ready', 'url': URL}}] if data['running'] else []
+    print(json.dumps({{'schema_version': 1, 'ok': True, 'running': running}}))
+elif args[:2] == ['launch', '--show-key']:
+    print('geheim')
+elif args[:2] == ['launch', '--list-presets']:
+    print(json.dumps({{'schema_version': 1, 'ok': True, 'presets': [
+        {{'name': n, 'model': n.split()[0], 'family': 'qwen4', 'context': 131072, 'port': 8080}} for n in PRESETS]}}))
+elif '--plan' in args:
+    name = args[args.index('--preset') + 1]
+    print(json.dumps({{'ok': True, 'plan': {{'download': {{'gb': DOWNLOAD.get(name, 0)}}}}}}))
+elif '--restart' in args:
+    name = args[args.index('--preset') + 1]
+    data['running'] = slug(name)
+    data['log'].append(name)
+    json.dump(data, open(STATE, 'w'))
+    print(json.dumps({{'ok': True}}))
+elif '--stop' in args:
+    data['running'] = None
+    json.dump(data, open(STATE, 'w'))
+else:
+    sys.exit(2)
+""")
+            script.chmod(0o755)
+            os.environ['LLMTOP_STRATA_BIN'] = str(script)
+            os.environ.pop('LLMTOP_STRATA_URL', None)
+            yield {'mock': mock, 'tmp': Path(tmp), 'running': current,
+                   'log': lambda: json.loads(state.read_text())['log']}
+
+
+def test_strata_control_lists_presets_and_switches_models():
+    with _strata_world(download={'Gamma 8K': 5.0}) as world:
+        control = llmtop_strata.StrataControl()
+        assert control.managed and control.api_key == 'geheim' and control.key_source == 'automatisch'
+        models = {m['id']: m for m in control.models()}
+        assert list(models) == ['alpha-128k', 'beta-64k', 'gamma-8k']
+        assert models['alpha-128k']['running'] and not models['beta-64k']['running']
+        assert control.ensure('alpha-128k') == 'served-alpha-128k' and world['log']() == []
+        assert control.ensure('beta-64k') == 'served-beta-64k'
+        assert world['running']() == 'beta-64k' and world['log']() == ['Beta 64K']
+        try:
+            control.ensure('gamma-8k')
+        except llmtop_strata.StrataError as exc:
+            assert 'heruntergeladen' in str(exc) and '5.0' in str(exc)
+        else:
+            raise AssertionError('Download darf nie still nachgeladen werden')
+        try:
+            control.ensure('gibt-es-nicht')
+        except llmtop_strata.StrataError as exc:
+            assert 'Unbekannt' in str(exc)
+        assert world['running']() == 'beta-64k'
+        assert 'wieder auf alpha-128k' in control.restore()
+        assert world['running']() == 'alpha-128k' and control.restore() is None
+
+
+def test_bench_runner_runs_every_strata_preset_and_restores_the_original():
+    with _strata_world(download={'Gamma 8K': 5.0}) as world:
+        backend = llmtop_bench.StrataBackend()
+        assert [m['name'] for m in backend.list_models()] == ['alpha-128k', 'beta-64k', 'gamma-8k']
+        info = backend.model_info(backend.list_models()[0])
+        assert info['family'] == 'qwen4' and info['context_length'] == 131072 and info['quant'] == 'Alpha'
+        events = []
+        runner = llmtop_bench.BenchRunner(
+            'http://127.0.0.1:9', ['alpha-128k', 'beta-64k', 'gamma-8k'],
+            llmtop_bench.select_tasks('quick', ['rechnen']), use_nvidia=False, baseline_s=0,
+            sampler_interval=0.2, backend=backend, on_event=events.append)
+        session = runner.run()
+        by_model = {m['model']: m for m in session['models']}
+        assert list(by_model) == ['alpha-128k', 'beta-64k', 'gamma-8k']
+        assert by_model['alpha-128k']['status'] == 'completed' and by_model['beta-64k']['status'] == 'completed'
+        assert by_model['alpha-128k']['scores']['quality'] == 100.0 == by_model['beta-64k']['scores']['quality']
+        assert by_model['gamma-8k']['status'] == 'failed' and 'heruntergeladen' in by_model['gamma-8k']['cold']['error']
+        sent = [body['model'] for path, body in world['mock'].requests]
+        assert 'served-alpha-128k' in sent and 'served-beta-64k' in sent and 'alpha-128k' not in sent
+        assert world['log']() == ['Beta 64K', 'Alpha 128K']  # Wechsel auf Beta, am Ende zurück auf Alpha
+        assert world['running']() == 'alpha-128k'
+        assert any('wieder auf alpha-128k' in w for w in session['warnings'])
+        assert any('gamma-8k' in w for w in session['warnings'])
+        kinds = [e['type'] for e in events]
+        assert kinds.count('model_loading') == 3 and kinds.count('restore') == 1 and kinds[-1] == 'done'
+
+
+def _gateway(control, key='gw-key'):
+    gateway = llmtop_strata.Gateway(control)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), llmtop_strata.make_gateway_handler(gateway, key))
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return gateway, server, f'http://127.0.0.1:{server.server_address[1]}'
+
+
+def _http(url, body=None, key='gw-key'):
+    import urllib.error
+    import urllib.request
+    headers = {'Content-Type': 'application/json'}
+    if key:
+        headers['Authorization'] = 'Bearer ' + key
+    request = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
+                                     headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, response.read().decode()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode()
+
+
+def test_strata_gateway_lists_presets_and_switches_per_request():
+    with _strata_world(download={'Gamma 8K': 5.0}) as world:
+        control = llmtop_strata.StrataControl()
+        gateway, server, base = _gateway(control)
+        try:
+            assert _http(base + '/health', key=None)[0] == 200
+            assert _http(base + '/v1/models', key=None)[0] == 401 and _http(base + '/v1/models', key='x')[0] == 401
+            status, text = _http(base + '/v1/models')
+            listed = {m['id']: m for m in json.loads(text)['data']}
+            assert status == 200 and list(listed) == ['alpha-128k', 'beta-64k', 'gamma-8k']
+            assert listed['alpha-128k']['status']['value'] == 'loaded' and listed['beta-64k']['status']['value'] == 'unloaded'
+            assert listed['beta-64k']['context_length'] == 131072
+            chat = {'messages': [{'role': 'user', 'content': 'Hallo'}], 'stream': True}
+            status, text = _http(base + '/v1/chat/completions', dict(chat, model='beta-64k'))
+            assert status == 200 and 'data: [DONE]' in text and world['running']() == 'beta-64k'
+            assert world['mock'].requests[-1][1]['model'] == 'served-beta-64k'
+            status, text = _http(base + '/v1/chat/completions', dict(chat, model='alpha-128k', stream=False))
+            assert status == 200 and world['running']() == 'alpha-128k'
+            assert world['mock'].requests[-1][1]['model'] == 'served-alpha-128k'
+            assert world['log']() == ['Beta 64K', 'Alpha 128K']
+            assert _http(base + '/v1/chat/completions', dict(chat, model='gibt-es-nicht'))[0] == 404
+            status, text = _http(base + '/v1/chat/completions', dict(chat, model='gamma-8k', stream=False))
+            assert status == 503 and 'heruntergeladen' in text and world['running']() == 'alpha-128k'
+            assert _http(base + '/v1/chat/completions', {'messages': []})[0] == 400
+            assert _http(base + '/v1/embeddings', {'model': 'alpha-128k'})[0] == 404
+            assert gateway.active == 0 and not gateway.switching
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_strata_gateway_key_is_stable_and_private():
+    with _bench_environment() as tmp:
+        os.environ['LLMTOP_HISTORY_FILE'] = str(tmp / 'state' / 'history.jsonl')
+        first = llmtop_strata.gateway_key()
+        assert first.startswith('llmtop-') and llmtop_strata.gateway_key() == first
+        path = Path(llmtop_strata.gateway_key_path())
+        assert path.read_text().strip() == first and oct(path.stat().st_mode)[-3:] == '600'
+        os.environ['LLMTOP_GATEWAY_KEY'] = 'fest'
+        assert llmtop_strata.gateway_key() == 'fest'
 
 
 def test_bench_cli_strata_without_key_does_not_start_and_ollama_session_has_no_backend():

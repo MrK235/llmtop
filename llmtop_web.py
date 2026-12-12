@@ -435,6 +435,12 @@ class WebBench:
                          capabilities=info.get("capabilities"), family=info.get("family"),
                          digest=info.get("digest"), backend=engine.name,
                          key=(STRATA_PREFIX if strata else "") + entry["model"])
+            if strata:
+                item = (tags.get(entry["model"]) or {}).get("_strata") or {}
+                entry["quant"] = entry["quant"] or item.get("model") or ""
+                entry["hint"] = ("läuft gerade" if item.get("running") else
+                                 "wird beim Lauf gestartet (Modellwechsel dauert Minuten)"
+                                 if item.get("display") else "läuft nur, solange der Start besteht")
         return installed
 
     def options(self):
@@ -609,6 +615,11 @@ class WebBench:
                 state["phase"] = "model"
                 state["progress"] = {"model": event.get("model"), "task_id": "Kaltstart",
                                      "number": 0, "total": None}
+            elif kind == "model_loading":
+                state["progress"] = dict(state["progress"], task_id="Modell wird geladen")
+            elif kind == "restore":
+                state["phase"] = "restore"
+                state["progress"] = {"model": "Strata", "task_id": "Start wiederherstellen", "number": 0, "total": None}
             elif kind == "task_start":
                 state["phase"] = "task"
                 state["progress"] = {key: event.get(key) for key in
@@ -2722,7 +2733,7 @@ function showTask(m, t) {
     <div class="answer">${t.answer ? esc(t.answer) : '<span class="c-dim">keine Antwort gespeichert</span>'}</div>`);
 }
 
-const PHASE = {start: "Start", baseline: "Leerlauf-Messung", model: "Kaltstart", task: "Aufgaben", judge: "Judge-Bewertung", cancelling: "Abbruch angefordert …", done: "beendet"};
+const PHASE = {start: "Start", baseline: "Leerlauf-Messung", model: "Kaltstart", task: "Aufgaben", judge: "Judge-Bewertung", restore: "Strata wird zurückgestellt", cancelling: "Abbruch angefordert …", done: "beendet"};
 function renderRun(b, st) {
   const side = $("#side-run");
   side.classList.toggle("hidden", !b.running);
