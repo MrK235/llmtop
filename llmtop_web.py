@@ -394,7 +394,7 @@ def session_detail(session, sessions):
     return {"session": session,
             "previous": session_summary(previous) if previous else None,
             "deltas": llmtop_bench.compare_deltas(session, previous),
-            "catalog": tasks, "ceiling": llmtop_bench.ceiling_note(session)}
+            "catalog": tasks, "ceiling": llmtop_bench.result_note(session)}
 
 
 class WebBench:
@@ -1788,7 +1788,7 @@ tr.click:focus-visible td,.srow:focus-visible,th.sort:focus-visible{outline:2px 
      <section>
       <h3>Aufgaben</h3>
       <div class="field"><span>Profil</span><div class="seg" id="bench-profile">
-       <button data-v="quick" aria-pressed="true" title="Kernaufgaben je Kategorie">quick</button><button data-v="full" aria-pressed="false" title="alle Grundaufgaben">full</button><button data-v="hard" aria-pressed="false" title="schwere Aufgaben mit Teilpunkten, eigene Suite">hard</button></div></div>
+       <button data-v="quick" aria-pressed="true" title="je Kategorie eine schwere Aufgabe (9)">quick</button><button data-v="full" aria-pressed="false" title="zwei schwere Aufgaben je Kategorie (19)">full</button><button data-v="hard" aria-pressed="false" title="alle Aufgaben bis zu den schwersten (30)">hard</button></div></div>
       <div class="cats" id="bench-cats"></div>
      </section>
      <section>
@@ -2648,7 +2648,7 @@ function settingsText(op) {
     ["think", op.think === true ? "an" : op.think === false ? "aus" : null]];
   return parts.filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => `${k} ${v}`).join(" · ");
 }
-const BCOLS = [["model", "Modell"], ["quality", "Qualität", 1], ["judge", "Judge", 1], ["tps", "Tok/s", 1], ["ttft", "TTFT", 1], ["prefill", "Prefill/s", 1],
+const BCOLS = [["model", "Modell"], ["quality", "Qualität", 1], ["sd", "±", 1], ["judge", "Judge", 1], ["tps", "Tok/s", 1], ["ttft", "TTFT", 1], ["voll", "Voll %", 1], ["prefill", "Prefill/s", 1],
   ["load", "Laden", 1], ["j1k", "J/1k", 1], ["power", "Watt", 1], ["temp", "°C", 1], ["vram", "VRAM", 1], ["gpu", "GPU %", 1], ["qwh", "Q/Wh", 1]];
 const pick = (a, b) => isNum(a) ? a : isNum(b) ? b : null;
 function sensorTip(s, kind) {
@@ -2669,9 +2669,10 @@ function sumOf(m) {  // ältere Sitzungen: Leistung/Temperatur aus den Aufgabenm
   return Object.assign({}, s, {gpu_power_med_w: med(vals("gpu_power_mean_w")), cpu_power_med_w: med(vals("cpu_power_mean_w")),
     gpu_temp_max_c: max(vals("temp_max_c")), cpu_temp_max_c: max(vals("cpu_temp_max_c"))});
 }
+function fullPct(s) { return isNum(s.tasks_scored) && s.tasks_scored > 0 && isNum(s.tasks_perfect) ? 100 * s.tasks_perfect / s.tasks_scored : null; }
 function bval(m, k) {
   const s = sumOf(m);
-  return {model: m.model, quality: s.quality, judge: s.judge, tps: s.decode_tps_med, ttft: s.ttft_med_s, prefill: s.prefill_tps_med,
+  return {model: m.model, quality: s.quality, sd: s.quality_sd, voll: fullPct(s), judge: s.judge, tps: s.decode_tps_med, ttft: s.ttft_med_s, prefill: s.prefill_tps_med,
     load: (m.cold || {}).load_s, j1k: s.j_per_1k_out_med, power: pick(s.gpu_power_med_w, s.cpu_power_med_w), temp: pick(s.gpu_temp_max_c, s.cpu_temp_max_c), vram: m.vram_peak_mb, gpu: m.offload_gpu_pct, qwh: s.quality_per_wh}[k];
 }
 function renderResult() {
@@ -2679,7 +2680,8 @@ function renderResult() {
   const s = D.session, models = (s.models || []).filter(m => m && typeof m === "object");
   const hw = s.hardware || {}, suite = s.suite || {}, opt = s.options || {};
   const hasJudge = models.some(m => isNum((m.summary || {}).judge) || (m.tasks || []).some(t => t.judge_error));
-  const cols = BCOLS.filter(c => c[0] !== "judge" || hasJudge);
+  const hasSd = models.some(m => isNum((m.summary || {}).quality_sd));
+  const cols = BCOLS.filter(c => (c[0] !== "judge" || hasJudge) && (c[0] !== "sd" || hasSd));
   const {col, desc} = S.bench.sort;
   const has = models.filter(m => bval(m, col) != null), miss = models.filter(m => bval(m, col) == null);
   has.sort((a, b) => { const x = bval(a, col), y = bval(b, col); const c = isNum(x) && isNum(y) ? x - y : String(x).localeCompare(String(y), "de"); return desc ? -c : c; });
@@ -2691,7 +2693,7 @@ function renderResult() {
     const dt = isNum(d.decode_tps) ? ` <span class="${d.decode_tps >= 0 ? "c-green" : "c-red"}">${d.decode_tps >= 0 ? "+" : ""}${d.decode_tps.toFixed(1)}</span>` : "";
     const out = {model: `<span class="mono">${esc(m.model)}</span>${m.backend === "strata" ? ' <span class="pill c-cyan" title="Strata-Server">Strata</span>' : ""}${m.status && m.status !== "completed" ? ` <span class="pill c-${BSTATUS_CLS[m.status] || "dim"}">${esc(BSTATUS[m.status] || m.status)}</span>` : ""}<div class="hint mono">${esc([m.params, m.quant].filter(Boolean).join(" · "))}</div>`,
       quality: `<span class="c-${qualCls(s.quality)}">${fx(s.quality, 1)}</span><span class="mini"><span class="bg-${qualCls(s.quality)}" style="width:${s.quality || 0}%"></span></span>${dq}`,
-      judge: fx(s.judge, 1), tps: `<span class="c-${rateCls(s.decode_tps_med)}">${fx(s.decode_tps_med, 1)}</span>${dt}`, ttft: secs(s.ttft_med_s),
+      sd: fx(s.quality_sd, 1), voll: fx(fullPct(s), 0), judge: fx(s.judge, 1), tps: `<span class="c-${rateCls(s.decode_tps_med)}">${fx(s.decode_tps_med, 1)}</span>${dt}`, ttft: secs(s.ttft_med_s),
       prefill: isNum(s.prefill_tps_med) ? tok(s.prefill_tps_med) : "–", load: secs((m.cold || {}).load_s), j1k: fx(s.j_per_1k_out_med, 0),
       power: `<span title="${esc(sensorTip(s, "power"))}">${fx(pick(s.gpu_power_med_w, s.cpu_power_med_w), 0)}</span>`,
       temp: `<span class="c-${tempCls(pick(s.gpu_temp_max_c, s.cpu_temp_max_c))}" title="${esc(sensorTip(s, "temp"))}">${fx(pick(s.gpu_temp_max_c, s.cpu_temp_max_c), 0)}</span>`,

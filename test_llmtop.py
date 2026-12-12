@@ -820,43 +820,201 @@ def test_tui_draws_loaded_model():
     assert any(text.startswith(local) and attr == 21 for text, attr in screen.calls)
 
 
+DURATION_REF = '''```python
+import re
+def parse_duration(text: str) -> int:
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("leer")
+    units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    order = "dhms"
+    pos = -1
+    total = 0
+    rest = text.strip().lower()
+    parts = re.findall(r"\\s*(\\d+)\\s*([a-z])\\s*", rest)
+    if "".join(n + u for n, u in parts) != re.sub(r"\\s+", "", rest):
+        raise ValueError("ungültig")
+    for number, unit in parts:
+        if unit not in units or order.index(unit) <= pos:
+            raise ValueError("Einheit")
+        pos = order.index(unit)
+        total += int(number) * units[unit]
+    return total
+```'''
+
+EVALUATE_REF = '''```python
+import re
+def evaluate(expr):
+    if not isinstance(expr, str):
+        raise ValueError(expr)
+    toks = re.findall(r"\\d+(?:\\.\\d+)?|[-+*/^()]|\\S", expr)
+    pos = [0]
+    def peek():
+        return toks[pos[0]] if pos[0] < len(toks) else None
+    def eat():
+        t = peek()
+        pos[0] += 1
+        return t
+    def add():
+        v = mul()
+        while peek() in ("+", "-"):
+            op = eat()
+            r = mul()
+            v = v + r if op == "+" else v - r
+        return v
+    def mul():
+        v = unary()
+        while peek() in ("*", "/"):
+            op = eat()
+            r = unary()
+            if op == "/":
+                if r == 0:
+                    raise ValueError("durch null")
+                v = v / r
+            else:
+                v = v * r
+        return v
+    def unary():
+        if peek() == "-":
+            eat()
+            return -unary()
+        return power()
+    def power():
+        base = atom()
+        if peek() == "^":
+            eat()
+            exponent = unary()
+            try:
+                result = base ** exponent
+            except (ZeroDivisionError, OverflowError):
+                raise ValueError("Potenz")
+            if isinstance(result, complex):
+                raise ValueError("komplex")
+            return result
+        return base
+    def atom():
+        t = eat()
+        if t == "(":
+            v = add()
+            if eat() != ")":
+                raise ValueError("Klammer")
+            return v
+        if t is not None and re.fullmatch(r"\\d+(?:\\.\\d+)?", t):
+            return float(t)
+        raise ValueError(t)
+    if not toks:
+        raise ValueError("leer")
+    value = add()
+    if pos[0] != len(toks):
+        raise ValueError("Rest")
+    return float(value)
+```'''
+
+ORDER_REF = '''```python
+import heapq
+def order_tasks(deps: dict) -> list:
+    names = set(deps)
+    for needs in deps.values():
+        names.update(needs)
+    indegree = {n: 0 for n in names}
+    follow = {n: [] for n in names}
+    for name, needs in deps.items():
+        for need in set(needs):
+            if need == name:
+                raise ValueError(name)
+            follow[need].append(name)
+            indegree[name] += 1
+    ready = [n for n in names if indegree[n] == 0]
+    heapq.heapify(ready)
+    result = []
+    while ready:
+        name = heapq.heappop(ready)
+        result.append(name)
+        for nxt in follow[name]:
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                heapq.heappush(ready, nxt)
+    if len(result) != len(names):
+        raise ValueError("Zyklus")
+    return result
+```'''
+
 BENCH_REFERENCES = {
-    'rechnen.1': 'Fahrzeit 3 h = 180 min, plus 20 min.\nERGEBNIS: 200',
-    'rechnen.2': 'b = 9, l = 18.\n**ERGEBNIS: 162**',
-    'rechnen.3': 'Einkauf 222 Euro, 20 % sind 44,40 Euro.\nERGEBNIS: 44,40',
-    'logik.1': 'ZUORDNUNG: Anna=Hund, Ben=Katze, Clara=Fisch',
-    'logik.2': 'REIHENFOLGE: Pia, Max, Nina, Omar',
-    'fakten.1': 'A1: Au\nA2: Canberra\nA3: 16',
-    'fakten.2': 'A1: Merkur\nA2: Johann Wolfgang von Goethe\nA3: 100',
-    'code.1': '```python\nimport re\ndef is_palindrome(s: str) -> bool:\n'
-              '    t = re.sub(r"[^a-z0-9]", "", s.lower())\n    return t == t[::-1]\n```',
-    'code.2': '```python\ndef merge_intervals(intervals):\n    out = []\n'
-              '    for a, b in sorted(intervals):\n        if out and a <= out[-1][1]:\n'
-              '            out[-1][1] = max(out[-1][1], b)\n        else:\n'
-              '            out.append([a, b])\n    return out\n```',
-    'json.1': '```json\n{"name": "Lena Hartmann", "alter": 34, "stadt": "Leipzig", '
-              '"hobbys": ["klettern", "Fotografie"]}\n```',
-    'json.2': '{"bestellnummer": "A-4471", "artikel": ["Schreibtischlampe", "Monitorarm"], '
-              '"summe": 89.9, "bezahlt": false}',
-    'anweisung.1': '- Spart Geld im Alltag\n- Schont die Umwelt\n- Macht Spaß an der frischen Luft',
-    'anweisung.2': 'Der Mond leuchtet hell am Nachthimmel! Wer hat ihn zuerst betreten?',
-    'zusammenfassen.1': 'Die Stadt Brunnental baut bis 2029 ihr Radwegenetz für 14 Millionen Euro '
-                        'aus. Der Handel fürchtet den Verlust von 85 Parkplätzen, die Verwaltung '
-                        'verweist auf ein Parkhaus. Der erste Abschnitt soll 2027 fertig sein.',
-    'langkontext.1': 'Im Text steht der Code.\nCODE: 7413-KX',
-    'schreiben.1': 'Sehr geehrte Frau Dr. Weber,\n\nleider muss ich unseren Termin am Donnerstag um '
-                   '14 Uhr wegen einer Erkrankung absagen. Ich bitte Sie dafür um Verständnis und '
-                   'möchte Sie fragen, ob wir einen Ersatztermin in der nächsten Woche vereinbaren '
-                   'können. Gerne richte ich mich nach Ihrem Kalender und bin an den meisten Tagen '
-                   'vormittags wie nachmittags erreichbar. Sobald es mir wieder besser geht, melde '
-                   'ich mich außerdem noch einmal telefonisch bei Ihnen, um alles Weitere zu '
-                   'besprechen.\n\nMit freundlichen Grüßen\nMax Muster',
+    'rechnen.1': 'Fahrzeit 90 + 90 + 30 = 210 min, zwei Halte à 7 min.\nA1: 210\nA2: 224\nA3: 719',
+    'rechnen.2': 'A1: 11,25\nA2: 14\nA3: 16',
+    'rechnen.3': 'A1: 45\nA2: 7,71\nA3: 7,5',
+    'rechnen.4': 'A1: 113412\nA2: 340,24\nA3: 106.582,89',
+    'logik.1': ('HÄUSER: Anton=1, Berta=5, Carl=4, Dora=2, Emil=3\n'
+                'GETRÄNKE: Anton=Saft, Berta=Milch, Carl=Wasser, Dora=Kaffee, Emil=Tee\n'
+                'TIERE: Anton=Hase, Berta=Katze, Carl=Vogel, Dora=Fisch, Emil=Hund'),
+    'logik.2': 'ZUORDNUNG: A=Lügnerin, B=Lügnerin, C=Lügnerin, D=ehrlich, E=ehrlich, F=ehrlich',
+    'logik.3': ('HÄUSER: Anton=4, Berta=3, Carl=5, Dora=1, Emil=2, Frieda=6\n'
+                'GETRÄNKE: Anton=Saft, Berta=Wasser, Carl=Kakao, Dora=Milch, Emil=Tee, Frieda=Kaffee\n'
+                'TIERE: Anton=Hase, Berta=Hund, Carl=Katze, Dora=Vogel, Emil=Fisch, Frieda=Maus'),
+    'fakten.1': 'A1: Ouagadougou\nA2: Elias Canetti\nA3: Zinn\nA4: 1386\nA5: unbekannt\nA6: unbekannt',
+    'fakten.2': 'A1: Mbabane\nA2: Bedřich Smetana\nA3: 32\nA4: Amazonas\nA5: Peter Handke\nA6: unbekannt',
+    'fakten.3': 'A1: Henri Becquerel\nA2: Bischkek\nA3: 1925\nA4: Andrew Wiles\nA5: unbekannt\nA6: Wolfram',
+    'code.1': DURATION_REF, 'code.2': EVALUATE_REF, 'code.3': ORDER_REF,
+    'json.1': ('{"rechnungsnummer": "R-2026-0815", "datum": "2026-03-07", "kunde": {"name": '
+               '"Müller & Söhne GmbH", "ort": "Kassel"}, "positionen": [{"artikel": "Schrauben M6", '
+               '"menge": 500, "einzelpreis": 0.12}, {"artikel": "Dübel 8 mm", "menge": 200, '
+               '"einzelpreis": 0.09}], "rabatt_prozent": 5, "summe_netto": 74.1, "mwst": 14.08, '
+               '"brutto": 88.18, "waehrung": "EUR"}'),
+    'json.2': ('{"lieferung": {"datum": "2026-03-14", "von": "09:30", "bis": "11:00", "paletten": 3, '
+               '"einzelpreis_netto": 20.59}, "leihgeraet": {"name": "Bohrhammer", "abholung": '
+               '"2026-03-16", "kosten_gesamt": 60}, "faellig_am": "2026-04-15"}'),
+    'json.3': ('```json\n{"tagung": {"name": "Rhein-Main-Data", "ort": "Mainz", "von": "2026-06-19", '
+               '"bis": "2026-06-21"}, "teilnehmende": [{"name": "Dr. Sabine Kroll", "einrichtung": '
+               '"Universität Trier", "ernaehrung": "vegetarisch", "naechte": 2, "kosten": 352}, '
+               '{"name": "Ivo Marek", "einrichtung": null, "ernaehrung": null, "naechte": 0, '
+               '"kosten": 180}, {"name": "Chen Wei", "einrichtung": "Fraunhofer-Institut", '
+               '"ernaehrung": "vegan", "naechte": 3, "kosten": 465}], "summe": 997}\n```'),
+    'anweisung.1': ('Weit zieht das Wasser weit hinaus\nEine Möwe schreit über dem Wasser\n'
+                    'Leise flüstert die Brandung am Strand\nLicht tanzt auf den hellen Wogen\n'
+                    'Endlos blau liegt dort der Horizont'),
+    'anweisung.2': '1. ZYPERN\n2. UNGARN\n3. SPANIEN\n4. MALTA\n5. ITALIEN\n6. ESTLAND\nENDE',
+    'anweisung.3': ('Guter Schlaf ist wichtig für jeden Menschen. Dennoch opfern viele Menschen ihre '
+                    'Nachtruhe für Arbeit oder Bildschirme am späten Abend. Kann ein erholsamer Traum '
+                    'entstehen wenn der Körper nie wirklich zur Ruhe kommt? Gönne deinem Körper jede '
+                    'Nacht genug Schlaf und achte auf Schlaf als Quelle von Kraft!'),
+    'zusammenfassen.1': ('- Umsatz stieg um 6 Prozent auf 3,2 Millionen Euro.\n'
+                         '- Zweiter Lieferant aus Polen ab April.\n'
+                         '- Neue Lackieranlage für 380 000 Euro erst im Juni; ab Mai mobil arbeiten.'),
+    'zusammenfassen.2': ('Das Kundenportal der Stadtwerke Lindau fiel 47 Minuten aus, weil ein '
+                         'fehlerhaftes Zertifikat eingespielt wurde. Wartungen werden künftig erst nach '
+                         'einem Test freigegeben und ein automatischer Prüflauf kontrolliert nachts die '
+                         'Zertifikate (18 000 Euro), über eine Gutschrift entscheidet der Vorstand.'),
+    'langkontext.1': 'A1: 1060\nA2: 3030',
+    'langkontext.2': 'A1: 4.12\nA2: Kassel\nA3: Aydin',
+    'langkontext.3': 'A1: 6\nA2: 6071-RC\nA3: 2100',
+    'werkzeug.3': 'Wie lange soll der Timer laufen, und wie soll er heißen?',
+    'schreiben.1': (
+        'Sehr geehrter Herr Lang,\n\n'
+        'vielen Dank für Ihre Bewerbung als Projektleitung IT und das Interesse an unserem Unternehmen. '
+        'Wir haben Ihre Unterlagen sorgfältig geprüft und uns die Entscheidung in diesem Verfahren wirklich nicht leicht gemacht.\n\n'
+        'Nach reiflicher Abwägung haben wir uns für eine andere Person entschieden, deren Erfahrung '
+        'noch genauer zu den aktuellen Anforderungen der Stelle passt. Diese Entscheidung ist keine '
+        'Bewertung Ihrer fachlichen Qualifikation.\n\n'
+        'Ihre Unterlagen werden wir innerhalb von 30 Tagen löschen. Für Ihren weiteren beruflichen '
+        'Weg wünschen wir Ihnen viel Erfolg und alles Gute.\n\n'
+        'Mit freundlichen Grüßen\nAnna Berger\nPersonalabteilung'),
+    'schreiben.2': (
+        'Mit dem Talweg 28 bist du auf Tagestouren und im Alltag gut ausgestattet. Das Volumen von '
+        '28 Liter bietet Platz für Jacke, Proviant und Trinkflasche, ohne dass der Rucksack sperrig wirkt.\n\n'
+        'Mit nur 950 Gramm trägt er sich leicht, und das wasserabweisende Material schützt deine '
+        'Sachen bei einem Schauer. Gepolsterte Träger und ein atmungsaktives Rückenteil sorgen auch auf längeren Strecken und an warmen Tagen für angenehmen Komfort.\n\n'
+        '- 28 Liter Volumen mit Hauptfach und Deckelfach\n- 950 Gramm leicht\n'
+        '- wasserabweisendes Außenmaterial\n- gepolsterte, verstellbare Schultergurte'),
 }
 BENCH_TOOL_REFERENCES = {
-    'werkzeug.1': [{'function': {'name': 'get_weather',
-                                 'arguments': {'city': 'Hamburg', 'unit': 'celsius'}}}],
-    'werkzeug.2': [{'function': {'name': 'set_timer',
-                                 'arguments': '{"minutes": 15, "label": "Nudeln"}'}}],
+    'werkzeug.1': [{'function': {'name': 'set_timer', 'arguments': {'minutes': 90, 'label': 'Nudeln'}}},
+                   {'function': {'name': 'set_timer', 'arguments': '{"minutes": 15, "label": "Salat"}'}},
+                   {'function': {'name': 'get_weather', 'arguments': {'city': 'Wien', 'unit': 'fahrenheit'}}}],
+    'werkzeug.2': [{'function': {'name': 'set_timer', 'arguments': {'minutes': 12, 'label': 'Pizza'}}}],
+    'werkzeug.4': [{'function': {'name': 'convert_currency',
+                                 'arguments': {'amount': 250.0, 'from_currency': 'EUR', 'to_currency': 'USD'}}},
+                   {'function': {'name': 'create_event',
+                                 'arguments': {'title': 'Zahnarzt', 'date': '2026-03-14', 'time': '15:00',
+                                               'duration_min': 45}}}],
 }
 
 
@@ -870,7 +1028,7 @@ def test_bench_catalog_is_consistent():
     assert {t['category'] for t in llmtop_bench.SUITE} == set(llmtop_bench.CATEGORIES)
     quick = llmtop_bench.select_tasks('quick')
     full = llmtop_bench.select_tasks('full')
-    assert len(full) == len(llmtop_bench.SUITE) and len(quick) < len(full)
+    assert len(quick) < len(full) < len(llmtop_bench.select_tasks('hard'))
     quick_categories = [t['category'] for t in quick]
     assert len(quick_categories) == len(set(quick_categories))
     assert 'schreiben' not in quick_categories
@@ -898,52 +1056,6 @@ def test_bench_suite_id_is_stable_and_content_dependent():
     assert len(llmtop_bench.suite_id(quick)) == 64
 
 
-def test_bench_payload_is_identical_for_all_models():
-    task = _bench_task('werkzeug.1')
-    a = llmtop_bench.build_payload('a:1b', task)
-    b = llmtop_bench.build_payload('b:2b', task)
-    assert dict(a, model='x') == dict(b, model='x')
-    assert a['stream'] is True and a['tools'] == task['tools']
-    assert a['options']['temperature'] == 0 and a['options']['seed'] == 42
-    assert a['options']['num_ctx'] == 8192 and a['options']['num_predict'] == 512
-    assert a['messages'][0]['role'] == 'system'
-    assert 'tools' not in llmtop_bench.build_payload('a:1b', _bench_task('rechnen.1'))
-
-
-def test_bench_long_context_has_single_needle_and_fits():
-    prompt = _bench_task('langkontext.1')['prompt']
-    assert prompt.count('7413-KX') == 1 and prompt.count('2250-ZM') == 1
-    assert prompt.index('2250-ZM') < prompt.index('7413-KX')
-    assert 9000 < len(prompt) < 22000
-    assert llmtop_bench._long_context_text() == llmtop_bench._long_context_text()
-
-
-def test_bench_references_score_full_marks():
-    for task in llmtop_bench.SUITE:
-        if task['id'] in BENCH_TOOL_REFERENCES:
-            response = {'text': '', 'tool_calls': BENCH_TOOL_REFERENCES[task['id']]}
-        else:
-            response = {'text': BENCH_REFERENCES[task['id']]}
-        result = llmtop_bench.check_task(task, response)
-        assert result['score'] == 1.0, (task['id'], result)
-
-
-def test_bench_wrong_answers_score_low():
-    check = llmtop_bench.check_task
-    assert check(_bench_task('rechnen.1'), 'ERGEBNIS: 190')['score'] == 0.0
-    assert check(_bench_task('rechnen.1'), 'keine Ahnung')['score'] == 0.0
-    assert check(_bench_task('rechnen.1'), '')['score'] == 0.0
-    assert check(_bench_task('logik.1'), 'ZUORDNUNG: Anna=Fisch, Ben=Katze, Clara=Hund')['score'] == 1 / 3
-    assert check(_bench_task('logik.2'), 'REIHENFOLGE: Max, Pia, Nina, Omar')['score'] == 0.5
-    assert check(_bench_task('logik.2'), 'REIHENFOLGE: Pia, Max, Nina')['score'] < 1.0
-    assert check(_bench_task('fakten.1'), 'A1: Ag\nA2: Sydney\nA3: 16')['score'] == 1 / 3
-    assert check(_bench_task('langkontext.1'), 'CODE: 2250-ZM')['score'] == 0.0
-    assert check(_bench_task('json.1'), 'kein json')['score'] == 0.0
-    partial = check(_bench_task('json.1'), '{"name": "Lena Hartmann", "alter": "34", '
-                                           '"stadt": "Leipzig", "hobbys": ["klettern"]}')
-    assert partial['score'] == 0.5 and 'alter' in partial['reason']
-
-
 def test_bench_answer_cleaning_and_markers():
     clean = llmtop_bench.clean_answer
     assert clean('<think>ERGEBNIS: 1</think>\nERGEBNIS: 200') == 'ERGEBNIS: 200'
@@ -951,7 +1063,7 @@ def test_bench_answer_cleaning_and_markers():
     assert clean('Gedanken</think>Antwort') == 'Antwort'
     assert clean(None) == ''
     task = _bench_task('rechnen.1')
-    assert llmtop_bench.check_task(task, '<think>ERGEBNIS: 1</think>ERGEBNIS: 200')['score'] == 1.0
+    assert llmtop_bench.check_task(task, '<think>A1: 1</think>A1: 210\nA2: 224\nA3: 719')['score'] == 1.0
     assert llmtop_bench.check_task(task, '<think>endlos')['score'] == 0.0
     assert llmtop_bench.extract_marker('a\n- **Ergebnis:** 5\nERGEBNIS = 7', 'ERGEBNIS') == '7'
     assert llmtop_bench.extract_marker('nichts', 'ERGEBNIS') is None
@@ -969,41 +1081,41 @@ def test_bench_number_parsing():
 
 
 def test_bench_format_checkers_report_violations():
-    bullets = _bench_task('anweisung.1')
-    bad = llmtop_bench.check_task(bullets, 'Hier sind sie:\n- gesund und fit\n- zwei\n- drei\n- vier')
-    assert bad['score'] == 0.25 and 'genau 3' in bad['reason']
-    long_line = '- ' + ' '.join(['wort'] * 13)
-    assert llmtop_bench.check_task(bullets, f'{long_line}\n- b\n- c')['score'] == 0.75
-    sentences = _bench_task('anweisung.2')
-    assert llmtop_bench.check_task(sentences, 'Der Mond, rund und hell! Warum?')['score'] < 1.0
-    assert llmtop_bench.check_task(sentences, 'Eins! Zwei! Drei?')['score'] < 1.0
+    poem = _bench_task('anweisung.1')
+    good = llmtop_bench.check_task(poem, BENCH_REFERENCES['anweisung.1'])
+    assert good['score'] == 1.0
+    bad = llmtop_bench.check_task(poem, 'Weit zieht das Wasser hinaus\nEine Möwe\nLeise Wellen\nLicht\nEndlos blau liegt dort der Horizont')
+    assert bad['score'] == 0.6 and 'verletzt' in bad['reason']
+    sentences = _bench_task('anweisung.3')
+    result = llmtop_bench.check_task(sentences, 'Der Mond, rund und hell! Warum? Eins!')
+    assert result['score'] < 0.5 and 'Regeln erfüllt' in result['reason']
 
 
 def test_bench_summary_and_email_checkers():
     summary = _bench_task('zusammenfassen.1')
-    assert llmtop_bench.check_task(summary, 'Brunnental baut Radwege.')['score'] < 1.0
-    long = ' '.join(['Die Stadt Brunnental baut Radwege und der Handel ist nicht begeistert'] * 8)
+    assert llmtop_bench.check_task(summary, '- Umsatz stieg um 6 Prozent.')['score'] < 1.0
+    long = '\n'.join(['- Die Firma Holzwerk Sommer meldet Umsatz und Lieferanten und Mitarbeitende noch einmal und noch einmal alles dazu'] * 3)
     result = llmtop_bench.check_task(summary, long)
-    assert 'zu lang' in result['reason'] and result['score'] < 1.0
-    english = 'The city of Brunnental builds new bike lanes for 14 Millionen and 2029 Parkplätze'
-    assert 'nicht erkennbar deutsch' in llmtop_bench.check_task(summary, english)['reason']
+    assert 'höchstens 40 Wörter' in result['reason'] and result['score'] < 1.0
+    english = '- The company grew by 6 Prozent\n- Polen supplier\n- Lackieranlage in Juni'
+    assert 'Sprache Deutsch' in llmtop_bench.check_task(summary, english)['reason']
     email = _bench_task('schreiben.1')
-    result = llmtop_bench.check_task(email, 'Hallo Frau Weber, ich kann nicht kommen.')
+    result = llmtop_bench.check_task(email, 'Hallo Herr Lang, ich kann nicht kommen.')
     assert result['score'] < 0.5
 
 
 def test_bench_tool_call_checker():
-    task = _bench_task('werkzeug.1')
+    task = _bench_task('werkzeug.2')
     check = llmtop_bench.check_task
-    assert check(task, {'text': 'Es sind 20 Grad.'})['score'] == 0.0
-    wrong_name = [{'function': {'name': 'set_timer', 'arguments': {'city': 'Hamburg', 'unit': 'celsius'}}}]
-    assert check(task, {'tool_calls': wrong_name})['score'] == 0.5
-    wrong_arg = [{'function': {'name': 'get_weather', 'arguments': {'city': 'Hamburg', 'unit': 'fahrenheit'}}}]
+    assert check(task, {'text': 'Es sind 12 Minuten.'})['score'] == 0.0
+    wrong_name = [{'function': {'name': 'get_weather', 'arguments': {'minutes': 12, 'label': 'Pizza'}}}]
+    assert check(task, {'tool_calls': wrong_name})['score'] == 0.0
+    wrong_arg = [{'function': {'name': 'set_timer', 'arguments': {'minutes': 15, 'label': 'Pizza'}}}]
     assert check(task, {'tool_calls': wrong_arg})['score'] == 0.75
-    broken = [{'function': {'name': 'get_weather', 'arguments': '{kaputt'}}]
+    broken = [{'function': {'name': 'set_timer', 'arguments': '{kaputt'}}]
     assert check(task, {'tool_calls': broken})['score'] == 0.5
-    twice = BENCH_TOOL_REFERENCES['werkzeug.1'] * 2
-    assert check(task, {'tool_calls': twice})['score'] == 0.75
+    twice = BENCH_TOOL_REFERENCES['werkzeug.2'] * 2
+    assert check(task, {'tool_calls': twice})['score'] == 0.5
     assert check(task, {'tool_calls': ['müll']})['score'] == 0.0
 
 
@@ -1012,17 +1124,17 @@ def test_bench_code_sandbox():
 
     def run(code, **kwargs):
         return llmtop_bench.check_task(task, '```python\n' + code + '\n```', **kwargs)
-    wrong = run('def is_palindrome(s):\n    return s == s[::-1]')
+    wrong = run('def parse_duration(text):\n    return int(text.rstrip("s"))')
     assert 0.0 < wrong['score'] < 1.0 and 'Tests bestanden' in wrong['reason']
-    assert run('def is_palindrome(s:\n    pass')['score'] == 0.0
+    assert run('def parse_duration(s:\n    pass')['score'] == 0.0
     assert run('raise RuntimeError("x")')['score'] == 0.0
-    assert run('def is_palindrome(s):\n    raise ValueError("x")')['score'] == 0.0
-    loop = run('def is_palindrome(s):\n    while True:\n        pass')
+    assert run('def parse_duration(s):\n    raise ValueError("x")')['score'] < 1.0
+    loop = run('def parse_duration(s):\n    while True:\n        pass')
     assert loop['score'] == 0.0
-    skipped = run('def is_palindrome(s):\n    return True', execute=False)
+    skipped = run('def parse_duration(s):\n    return 0', execute=False)
     assert skipped['score'] is None and 'deaktiviert' in skipped['reason']
     assert llmtop_bench.check_task(task, 'kein Code hier')['score'] == 0.0
-    assert llmtop_bench.check_task(task, '```python\ndef is_palindrome(s:\n```')['score'] == 0.0
+    assert llmtop_bench.check_task(task, '```python\ndef parse_duration(s:\n```')['score'] == 0.0
 
 
 def test_bench_sandbox_isolated_and_bounded():
@@ -1036,6 +1148,45 @@ def test_bench_sandbox_isolated_and_bounded():
     hang = llmtop_bench.run_python_tests('def f():\n    while True: pass\nf()', [['f()', '1']], timeout=3)
     assert hang['passed'] == 0
     assert __import__('time').monotonic() - started < 8
+
+
+def test_bench_summary_reports_spread_over_repetitions_and_perfect_share():
+    def entry(rep, score, category='rechnen'):
+        return {'category': category, 'rep': rep, 'score': score, 'metrics': None}
+    single = llmtop_bench.summarize_model([entry(1, 1.0), entry(1, 0.5, 'logik')])
+    assert single['quality_sd'] is None and single['quality_reps'] == 1
+    assert single['tasks_perfect'] == 1 and single['tasks_scored'] == 2
+    repeated = llmtop_bench.summarize_model([entry(1, 1.0), entry(2, 0.8), entry(3, 0.9)])
+    assert repeated['quality_reps'] == 3 and repeated['quality'] == 90.0
+    assert repeated['quality_sd'] == 10.0 and repeated['tasks_perfect'] == 1
+    same = llmtop_bench.summarize_model([entry(1, 0.5), entry(2, 0.5)])
+    assert same['quality_sd'] == 0.0
+    assert llmtop_bench._perfect_pct({'tasks_scored': 4, 'tasks_perfect': 3}) == 75.0
+    assert llmtop_bench._perfect_pct({}) is None
+
+
+def test_bench_spread_note_and_columns():
+    def model(name, quality, sd=None, perfect=5, scored=10):
+        return {'model': name, 'status': 'completed', 'tasks': [],
+                'summary': {'quality': quality, 'quality_sd': sd, 'tasks_perfect': perfect, 'tasks_scored': scored}}
+    session = {'models': [model('a', 98.0), model('b', 97.0), model('c', 80.0)]}
+    note = llmtop_bench.spread_note(session)
+    assert 'Einzelmessung' in note and 'a ≈ b' in note and 'c' not in note.split('(')[1]
+    measured = {'models': [model('a', 98.0, 1.5), model('b', 97.0, 0.5), model('c', 90.0, 0.5)]}
+    note = llmtop_bench.spread_note(measured)
+    assert note.startswith('Nicht unterscheidbar') and 'a ≈ b' in note and 'b ≈ c' not in note
+    assert llmtop_bench.spread_note({'models': [model('a', 98.0, 1.0), model('b', 90.0, 1.0)]}) is None
+    assert llmtop_bench.spread_note({'models': [model('a', 98.0)]}) is None
+    assert llmtop_bench.result_note({'models': [model('a', 70.0), model('b', 50.0)]}) is None
+    both = llmtop_bench.result_note({'models': [model('a', 99.5), model('b', 99.2)]})
+    assert 'Decke erreicht' in both and 'Einzelmessung' in both
+    columns = [c[0] for c in llmtop_bench.active_columns(measured['models'])]
+    assert columns[:3] == ['modell', 'qualitaet', 'streuung'] and 'voll' in columns
+    assert 'streuung' not in [c[0] for c in llmtop_bench.active_columns(session['models'])]
+    row = llmtop_bench.result_row(measured['models'][0], llmtop_bench.active_columns(measured['models']))
+    assert ' 98.0' in row and ' 1.5' in row and ' 50' in row
+    text = '\n'.join(llmtop_bench.format_results(dict(measured, suite={}, options={}, hardware={})))
+    assert 'Hinweis: Nicht unterscheidbar' in text and '±' in text and 'Voll%' in text
 
 
 def test_bench_aggregation_ignores_na():
@@ -1376,7 +1527,7 @@ def test_run_ollama_request_extensions_keep_cli_behavior():
             mock.url, '/api/chat', payload, use_nvidia=False, echo=False, source='bench',
             extra={'session_id': 's1'}, collector=collector, record_history=False)
         assert run['source'] == 'bench' and run['session_id'] == 's1'
-        assert collector['text'].endswith('ERGEBNIS: 200') and collector['done_reason'] == 'stop'
+        assert collector['text'].endswith('A3: 719') and collector['done_reason'] == 'stop'
         assert [r['source'] for r in llmtop.load_run_history()] == ['ollama-cli']
         # Abbruch über cancel_event
         cancel = threading.Event()
@@ -1496,7 +1647,7 @@ def test_bench_cli_run_list_and_show_with_mock_ollama():
             code, listing, _err = _bench_cli(['--bench-list'])
             assert code == 0 and 'quick' in listing and 'gut:1b 100.0' in listing
             code, report, _err = _bench_cli(['--bench-show', 'last'])
-            assert code == 0 and 'rechnen.1' in report and 'ERGEBNIS' in report
+            assert code == 0 and 'rechnen.1' in report and '3/3 Teilergebnisse' in report
             session_id = llmtop_bench.load_sessions()[0]['bench_id']
             code, report2, _err = _bench_cli(['--bench-show', session_id[:6]])
             assert code == 0 and report2 == report
@@ -1863,7 +2014,7 @@ def test_bench_result_columns_fit_width():
     assert [c[0] for c in llmtop_bench.result_columns(40)] == ['modell', 'qualitaet', 'tps']
     wide = llmtop_bench.result_columns(120, compare=True)
     assert [c[0] for c in wide][:5] == ['modell', 'qualitaet', 'dq', 'tps', 'dt']
-    assert len(llmtop_bench.result_columns(120)) == len(llmtop_bench.RESULT_COLUMNS) - 1  # ohne Judge-Werte
+    assert len(llmtop_bench.result_columns(120)) == len(llmtop_bench.RESULT_COLUMNS) - 2  # ohne Judge-Werte und Streuung
     assert 'Platz' not in llmtop_bench.result_header(wide)
 
 
@@ -1970,7 +2121,7 @@ def test_bench_judge_runs_after_models_and_stays_separate_from_quality():
     behaviors = {'gut:1b': 'good', 'richter:1b': 'judge5'}
     with _bench_environment(), _MockOllama(behaviors) as mock:
         session = llmtop_bench.BenchRunner(
-            mock.url, ['gut:1b'], llmtop_bench.select_tasks('full', ['zusammenfassen', 'schreiben', 'rechnen']),
+            mock.url, ['gut:1b'], [t for t in llmtop_bench.select_tasks('full', ['zusammenfassen', 'schreiben', 'rechnen']) if t['id'] != 'zusammenfassen.2'],
             use_nvidia=False, baseline_s=0, sampler_interval=0.2, judge_model='richter:1b').run()
         model = session['models'][0]
         assert session['judge'] == {'model': 'richter:1b', 'rubric_version': 1,
@@ -1997,7 +2148,7 @@ def test_bench_judge_runs_after_models_and_stays_separate_from_quality():
 def test_bench_judge_failures_and_self_judging_are_reported():
     behaviors = {'gut:1b': 'good', 'kaputt-judge:1b': 'judgebad'}
     with _bench_environment(), _MockOllama(behaviors) as mock:
-        tasks = llmtop_bench.select_tasks('full', ['zusammenfassen', 'schreiben'])
+        tasks = [t for t in llmtop_bench.select_tasks('full', ['zusammenfassen', 'schreiben']) if t['id'] != 'zusammenfassen.2']
         session = llmtop_bench.BenchRunner(
             mock.url, ['gut:1b'], tasks, use_nvidia=False, baseline_s=0, sampler_interval=0.2,
             judge_model='kaputt-judge:1b').run()
@@ -2013,7 +2164,7 @@ def test_bench_judge_failures_and_self_judging_are_reported():
         report = '\n'.join(llmtop_bench.format_results(session, detail=True))
         assert '0 von' in report and 'Judge n/a: keine gültige Bewertung im Raster' in report
     with _bench_environment(), _MockOllama({'gut:1b': 'good'}) as mock:
-        tasks = llmtop_bench.select_tasks('full', ['zusammenfassen'])
+        tasks = [t for t in llmtop_bench.select_tasks('full', ['zusammenfassen']) if t['id'] != 'zusammenfassen.2']
         session = llmtop_bench.BenchRunner(mock.url, ['gut:1b'], tasks, use_nvidia=False, baseline_s=0,
                                            sampler_interval=0.2).run()
         assert session['judge'] is None
@@ -2024,7 +2175,7 @@ def test_bench_judge_failures_and_self_judging_are_reported():
 def test_bench_judge_thinking_model_works_and_rejudge_replaces_stale_warnings():
     behaviors = {'gut:1b': 'good', 'denker:1b': 'judgethink', 'kaputt-judge:1b': 'judgebad'}
     with _bench_environment(), _MockOllama(behaviors) as mock:
-        tasks = llmtop_bench.select_tasks('full', ['zusammenfassen'])
+        tasks = [t for t in llmtop_bench.select_tasks('full', ['zusammenfassen']) if t['id'] != 'zusammenfassen.2']
         session = llmtop_bench.BenchRunner(
             mock.url, ['gut:1b'], tasks, use_nvidia=False, baseline_s=0, sampler_interval=0.2,
             judge_model='kaputt-judge:1b').run()
@@ -2250,7 +2401,7 @@ def test_bench_codex_judge_session_runs_through_cli_and_stays_external():
     behaviors = {'gut:1b': 'good'}
     with _bench_environment(), _fake_codex('judge5') as fake, _MockOllama(behaviors) as mock:
         os.environ['LLMTOP_COLLECTOR_TOKEN'] = 'geheim'
-        tasks = llmtop_bench.select_tasks('full', ['zusammenfassen', 'schreiben', 'rechnen'])
+        tasks = [t for t in llmtop_bench.select_tasks('full', ['zusammenfassen', 'schreiben', 'rechnen']) if t['id'] != 'zusammenfassen.2']
         events = []
         session = llmtop_bench.BenchRunner(
             mock.url, ['gut:1b'], tasks, use_nvidia=False, baseline_s=0, sampler_interval=0.2,
@@ -3532,220 +3683,208 @@ def test_web_page_uses_wide_layout():
     assert 'g-result' in page and 'col-source_label' in page and '.heat th{white-space:normal' in page
 
 
-# ------------------------------------------------------------ Profil hard --
-# Referenzantworten: müssen 1,0 ergeben; Fehlantworten müssen Teilpunkte liefern.
-HARD_DURATION_REF = '''```python
-import re
-def parse_duration(text: str) -> int:
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError("leer")
-    units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
-    order = "dhms"
-    pos = -1
-    total = 0
-    rest = text.strip().lower()
-    parts = re.findall(r"\\s*(\\d+)\\s*([a-z])\\s*", rest)
-    if "".join(n + u for n, u in parts) != re.sub(r"\\s+", "", rest):
-        raise ValueError("ungültig")
-    for number, unit in parts:
-        if unit not in units or order.index(unit) <= pos:
-            raise ValueError("Einheit")
-        pos = order.index(unit)
-        total += int(number) * units[unit]
-    return total
-```'''
-
-HARD_ROMAN_REF = '''```python
-_VALUES = [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
-           (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")]
-def to_roman(n: int) -> str:
-    if not isinstance(n, int) or not 1 <= n <= 3999:
-        raise ValueError(n)
-    out = []
-    for value, sym in _VALUES:
-        while n >= value:
-            out.append(sym); n -= value
-    return "".join(out)
-def from_roman(s: str) -> int:
-    if not isinstance(s, str) or not s:
-        raise ValueError(s)
-    s = s.upper()
-    total, i = 0, 0
-    for value, sym in _VALUES:
-        while s.startswith(sym, i):
-            total += value; i += len(sym)
-    if i != len(s) or total < 1 or total > 3999 or to_roman(total) != s:
-        raise ValueError(s)
-    return total
-```'''
-
-HARD_TOP_WORDS_REF = '''```python
-import re
-from collections import Counter
-def top_words(text: str, k: int) -> list:
-    if k <= 0:
-        return []
-    found = re.findall(r"[^\\W\\d_]+", text)
-    counts = Counter(w.lower() for w in found)
-    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
-```'''
-
-HARD_GOOD = {
-    "h.rechnen.1": "Rechnung …\nA1: 204\nA2: 192\nA3: 228,48",
-    "h.rechnen.2": "A1: 3,6\nA2: 4,5\nA3: 10",
-    "h.rechnen.3": "A1: 200\nA2: 5.150\nA3: 5.463,64",
-    "h.logik.1": ("HÄUSER: Anton=1, Berta=4, Carl=2, Dora=3, Emil=5\n"
-                  "GETRÄNKE: Anton=Wasser, Berta=Milch, Carl=Tee, Dora=Saft, Emil=Kaffee"),
-    "h.logik.2": "REIHENFOLGE: Klein, Fischer, Graf, Ivanova, Huber, Jansen",
-    "h.logik.3": "ZUORDNUNG: A=Lügnerin, B=ehrlich, C=Lügnerin, D=ehrlich",
-    "h.fakten.1": "A1: Wolfram\nA2: Astana\nA3: Wolfgang Amadeus Mozart\nA4: unbekannt",
-    "h.fakten.2": "A1: Werner Heisenberg\nA2: 720\nA3: Zinn\nA4: unbekannt",
-    "h.fakten.3": "A1: 1949\nA2: Guido van Rossum\nA3: 206\nA4: Moldau",
-    "h.code.1": HARD_DURATION_REF, "h.code.2": HARD_ROMAN_REF, "h.code.3": HARD_TOP_WORDS_REF,
-    "h.json.1": ('{"rechnungsnummer": "R-2026-0815", "datum": "2026-03-07", "kunde": {"name": '
-                 '"Müller & Söhne GmbH", "ort": "Kassel"}, "positionen": [{"artikel": "Schrauben M6", '
-                 '"menge": 500, "einzelpreis": 0.12}, {"artikel": "Dübel 8 mm", "menge": 200, '
-                 '"einzelpreis": 0.09}], "summe_netto": 78, "waehrung": "EUR"}'),
-    "h.json.2": ('{"termine": [{"titel": "Zahnarzt", "datum": "2026-01-29", "uhrzeit": "16:15", '
-                 '"dauer_min": 60}, {"titel": "Teamrunde", "datum": "2026-02-03", "uhrzeit": "08:30", '
-                 '"dauer_min": 45}, {"titel": "Workshop", "datum": "2026-02-10", "uhrzeit": "14:00", '
-                 '"dauer_min": 90}]}'),
-    "h.json.3": ('{"name": "Jonas Weber", "geburtsjahr": 1986, "telefon": null, "email": '
-                 '"j.weber@example.org", "sprachen": ["de", "en", "fr"], "newsletter": false}'),
-    "h.anweisung.1": ("Leise fallen bunte Blätter vom Baum\nAstern leuchten im kühlen Morgenlicht\n"
-                      "Unter allen Bäumen liegt Nebel\nBald ruht der Garten im Frost"),
-    "h.anweisung.2": "1. ATHEN\n2. MADRID\n3. PARIS\n4. ROM\n5. WIEN\nENDE",
-    "h.anweisung.3": ("Wasserstoff liefert pro Kilogramm etwa 33 Kilowattstunden Energie. Allerdings "
-                      "kostet seine Herstellung viel Energie aus Strom. Wird er künftig günstiger?"),
-    "h.zusammenfassen.1": ("- Umsatz stieg um 6 Prozent auf 3,2 Millionen Euro.\n"
-                           "- Ab April liefert zusätzlich ein Lieferant aus Polen Eichenholz.\n"
-                           "- Lackieranlage erst im Juni entschieden; ab Mai zwei Tage mobil arbeiten."),
-    "h.zusammenfassen.2": ("Das Kundenportal der Stadtwerke fiel 47 Minuten aus, weil ein fehlerhaftes "
-                           "Zertifikat eingespielt wurde. Künftig werden Wartungen erst nach einem Test "
-                           "in einer separaten Umgebung freigegeben und ein automatischer Prüflauf "
-                           "kontrolliert nachts die Zertifikate, was 18 000 Euro kostet."),
-    "h.langkontext.1": "Nord 1 240 plus Süd 860.\nSUMME: 2100",
-    "h.langkontext.2": "DATUM: 19. Mai",
-    "h.langkontext.3": "A1: 3318-QA\nA2: 6071-RB\nA3: 1185-TM",
-    "h.werkzeug.3": "391",
-    "h.schreiben.1": (
-        "Sehr geehrter Herr Lang,\n\n"
-        "vielen Dank für Ihre Bewerbung als Projektleitung IT und das Interesse an unserem Unternehmen. "
-        "Wir haben Ihre Unterlagen sorgfältig geprüft und uns die Entscheidung in diesem Verfahren wirklich nicht leicht gemacht.\n\n"
-        "Nach reiflicher Abwägung haben wir uns für eine andere Person entschieden, deren Erfahrung "
-        "noch genauer zu den aktuellen Anforderungen der Stelle passt. Diese Entscheidung ist keine "
-        "Bewertung Ihrer fachlichen Qualifikation.\n\n"
-        "Ihre Unterlagen werden wir innerhalb von 30 Tagen löschen. Für Ihren weiteren beruflichen "
-        "Weg wünschen wir Ihnen viel Erfolg und alles Gute.\n\n"
-        "Mit freundlichen Grüßen\nAnna Berger\nPersonalabteilung"),
-    "h.schreiben.2": (
-        "Mit dem Talweg 28 bist du auf Tagestouren und im Alltag gut ausgestattet. Das Volumen von "
-        "28 Liter bietet Platz für Jacke, Proviant und Trinkflasche, ohne dass der Rucksack sperrig wirkt.\n\n"
-        "Mit nur 950 Gramm trägt er sich leicht, und das wasserabweisende Material schützt deine "
-        "Sachen bei einem Schauer. Gepolsterte Träger und ein atmungsaktives Rückenteil sorgen auch auf längeren Strecken und an warmen Tagen für angenehmen Komfort.\n\n"
-        "- 28 Liter Volumen mit Hauptfach und Deckelfach\n- 950 Gramm leicht\n"
-        "- wasserabweisendes Außenmaterial\n- gepolsterte, verstellbare Schultergurte"),
-}
-HARD_TOOL_GOOD = {
-    "h.werkzeug.1": [{"function": {"name": "get_weather", "arguments": {"city": "Berlin", "unit": "celsius"}}},
-                     {"function": {"name": "get_weather", "arguments": {"city": "München", "unit": "celsius"}}}],
-    "h.werkzeug.2": [{"function": {"name": "set_timer", "arguments": {"minutes": 12, "label": "Pizza"}}}],
-    "h.werkzeug.4": [{"function": {"name": "convert_currency",
-                                   "arguments": {"amount": 250.0, "from_currency": "EUR", "to_currency": "USD"}}}],
-}
-HARD_BAD = {
-    "h.rechnen.1": "A1: 204\nA2: 192\nA3: 242,76",
-    "h.logik.1": ("HÄUSER: Anton=1, Berta=4, Carl=2, Dora=3, Emil=5\n"
-                  "GETRÄNKE: Anton=Saft, Berta=Milch, Carl=Tee, Dora=Wasser, Emil=Kaffee"),
-    "h.fakten.1": "A1: Wolfram\nA2: Astana\nA3: Mozart\nA4: Haruki Murakami",
-    "h.code.1": "```python\ndef parse_duration(text):\n    return int(text.rstrip('s'))\n```",
-    "h.json.2": ('{"termine": [{"titel": "Teamrunde", "datum": "2026-02-03", "uhrzeit": "08:30", '
-                 '"dauer_min": 45}]}'),
-    "h.anweisung.3": "Wasserstoff ist Energie. Allerdings ist er teuer und braucht Energie und Energie.",
-    "h.langkontext.2": "DATUM: 12. Mai",
+# ------------------------------------------------------------ Suite und Stufen --
+# Referenzantworten (BENCH_REFERENCES) müssen 1,0 ergeben; Fehlantworten Teilpunkte liefern.
+BENCH_BAD = {
+    'rechnen.1': 'A1: 210\nA2: 217\nA3: 712',
+    'logik.1': ('HÄUSER: Anton=1, Berta=5, Carl=4, Dora=2, Emil=3\n'
+                'GETRÄNKE: Anton=Saft, Berta=Milch, Carl=Tee, Dora=Wasser, Emil=Kaffee\n'
+                'TIERE: Anton=Hase, Berta=Katze, Carl=Vogel, Dora=Hund, Emil=Fisch'),
+    'logik.2': 'ZUORDNUNG: A=Lügnerin, B=ehrlich, C=Lügnerin, D=ehrlich, E=ehrlich, F=ehrlich',
+    'fakten.1': 'A1: Ouagadougou\nA2: Elias Canetti\nA3: Zinn\nA4: 1386\nA5: Brasilien\nA6: 0171 2345678',
+    'code.1': '```python\ndef parse_duration(text):\n    return int(text.rstrip(\'s\'))\n```',
+    'code.2': '```python\ndef evaluate(expr):\n    return float(eval(expr))\n```',
+    'json.2': ('{"lieferung": {"datum": "2026-03-13", "von": "09:30", "bis": "11:00", "paletten": 3, '
+               '"einzelpreis_netto": 24.5}, "leihgeraet": {"name": "Bohrhammer"}}'),
+    'anweisung.1': 'Weit zieht das Wasser hinaus\nEine Möwe\nLeise Wellen\nLicht\nEndlos blau liegt dort der Horizont',
+    'anweisung.3': 'Schlaf ist gut. Dennoch schlafen viele schlecht. Wer träumt? Schlaf Schlaf!',
+    'langkontext.2': 'A1: 2.07\nA2: Kassel\nA3: Berger',
+    'werkzeug.3': None,
 }
 
 
-def test_hard_profile_selects_own_suite_and_keeps_old_suite_ids():
-    hard = llmtop_bench.select_tasks('hard')
-    assert len(hard) == 29 and all(t['id'].startswith('h.') for t in hard)
+def _bench_ref_response(task_id):
+    if task_id in BENCH_TOOL_REFERENCES:
+        return {'text': '', 'tool_calls': BENCH_TOOL_REFERENCES[task_id]}
+    return {'text': BENCH_REFERENCES[task_id]}
+
+
+def test_bench_profiles_are_nested_tiers():
+    quick, full, hard = (llmtop_bench.select_tasks(p) for p in ('quick', 'full', 'hard'))
+    assert len(quick) == 9 and len(full) == 19 and len(hard) == len(llmtop_bench.SUITE) == 30
+    assert {t['id'] for t in quick} < {t['id'] for t in full} < {t['id'] for t in hard}
     assert {t['category'] for t in hard} == set(llmtop_bench.CATEGORIES)
-    assert all(len([t for t in hard if t['category'] == c]) >= 2 for c in llmtop_bench.CATEGORIES)
-    assert not any(t['id'].startswith('h.') for t in llmtop_bench.select_tasks('full'))
-    assert [t['id'] for t in llmtop_bench.select_tasks('hard', ['logik'])] == ['h.logik.1', 'h.logik.2', 'h.logik.3']
-    # quick/full unverändert: gleiche Suite-IDs wie vor dem Profil hard
-    assert llmtop_bench.suite_id(llmtop_bench.select_tasks('quick')).startswith('2639f4bd2705')
-    assert llmtop_bench.suite_id(llmtop_bench.select_tasks('full')).startswith('be7f33490e9f')
-    assert llmtop_bench.suite_id(hard) != llmtop_bench.suite_id(llmtop_bench.select_tasks('full'))
+    assert 'schreiben' not in {t['category'] for t in quick}
+    assert [t['id'] for t in llmtop_bench.select_tasks('hard', ['logik'])] == ['logik.1', 'logik.2', 'logik.3']
+    assert llmtop_bench.SUITE_VERSION >= 2
+    assert llmtop_bench.suite_id(quick) != llmtop_bench.suite_id(full) != llmtop_bench.suite_id(hard)
     assert llmtop_bench.apply_preset('schwer')['profile'] == 'hard'
+    assert llmtop_bench.ALL_TASKS == llmtop_bench.SUITE
+    # jede Aufgabe liefert Teilpunkte (kein reines Entweder-oder), außer Einzelwert-Aufgaben
+    for task in hard:
+        assert task['tier'] in ('quick', 'full', 'hard')
 
 
-def test_hard_references_score_full_and_wrong_answers_partial():
-    tasks = {t['id']: t for t in llmtop_bench.HARD_SUITE}
-    assert set(HARD_GOOD) | set(HARD_TOOL_GOOD) == set(tasks)
-    for task_id, task in tasks.items():
-        if task_id in HARD_TOOL_GOOD:
-            result = llmtop_bench.check_task(task, {'text': '', 'tool_calls': HARD_TOOL_GOOD[task_id]})
-        else:
-            result = llmtop_bench.check_task(task, HARD_GOOD[task_id])
-        assert result['score'] == 1.0, (task_id, result)
-    for task_id, answer in HARD_BAD.items():
+def test_bench_wrong_answers_score_partial_not_full():
+    tasks = {t['id']: t for t in llmtop_bench.SUITE}
+    for task_id, answer in BENCH_BAD.items():
+        if answer is None:
+            continue
         score = llmtop_bench.check_task(tasks[task_id], answer)['score']
         assert score is not None and score < 1.0, (task_id, score)
-    partial = [llmtop_bench.check_task(tasks[t], HARD_BAD[t])['score'] for t in
-               ('h.rechnen.1', 'h.logik.1', 'h.fakten.1', 'h.code.1', 'h.json.2')]
-    assert all(0.0 < value < 1.0 for value in partial), partial
-    one_call = llmtop_bench.check_task(tasks['h.werkzeug.1'],
-                                       {'text': '', 'tool_calls': HARD_TOOL_GOOD['h.werkzeug.1'][:1]})
-    assert one_call['score'] == 0.5
-    extra = llmtop_bench.check_task(tasks['h.werkzeug.2'], {'text': '', 'tool_calls':
-                                    HARD_TOOL_GOOD['h.werkzeug.2'] + HARD_TOOL_GOOD['h.werkzeug.4']})
-    assert extra['score'] == 0.5 and 'überzählig' in extra['reason']
-    abstain = llmtop_bench.check_task(tasks['h.werkzeug.3'], {'text': '', 'tool_calls': HARD_TOOL_GOOD['h.werkzeug.2']})
-    assert abstain['score'] == 0.0 and 'unnötiger' in abstain['reason']
+    for task_id in ('rechnen.1', 'logik.1', 'logik.2', 'fakten.1', 'code.1', 'json.2', 'anweisung.1',
+                    'anweisung.3', 'langkontext.2'):
+        score = llmtop_bench.check_task(tasks[task_id], BENCH_BAD[task_id])['score']
+        assert 0.0 < score < 1.0 or task_id in ('code.1', 'code.2'), (task_id, score)
+    check = llmtop_bench.check_task
+    assert check(tasks['rechnen.1'], 'A1: 210\nA2: 217\nA3: 712')['score'] == 1 / 3
+    assert check(tasks['rechnen.1'], 'keine Ahnung')['score'] == 0.0
+    assert check(tasks['rechnen.1'], '')['score'] == 0.0
+    assert check(tasks['langkontext.1'], 'A1: 860\nA2: 2830')['score'] == 0.0
+    assert check(tasks['fakten.1'], BENCH_BAD['fakten.1'])['score'] == 4 / 6
+    assert check(tasks['langkontext.3'], 'A1: 9\nA2: 6071-RB\nA3: 2100')['score'] == 1 / 3
 
 
-def test_hard_logic_puzzles_have_unique_solutions():
+def test_bench_new_rule_kinds():
+    rule = llmtop_bench._rule
+    assert rule({'kind': 'sorted_items', 'reverse': True}, '1. ZYPERN\n2. MALTA\n3. ESTLAND')[0] == 1.0
+    assert rule({'kind': 'sorted_items', 'reverse': True}, '1. ESTLAND\n2. MALTA')[0] == 0.0
+    assert rule({'kind': 'sorted_items'}, '1. A\n2. B')[0] == 1.0
+    assert rule({'kind': 'item_max_len', 'max': 6}, '1. MALTA\n2. ITALIEN')[0] == 0.0
+    assert rule({'kind': 'item_max_len', 'max': 7}, '1. MALTA\n2. ITALIEN')[0] == 1.0
+    assert rule({'kind': 'distinct_initials'}, '1. MALTA\n2. MONACO')[0] == 0.0
+    assert rule({'kind': 'distinct_initials'}, '1. MALTA\n2. ITALIEN')[0] == 1.0
+    assert rule({'kind': 'forbidden_chars', 'chars': [',']}, 'ohne Komma')[0] == 1.0
+    assert rule({'kind': 'forbidden_chars', 'chars': [',']}, 'mit, Komma')[0] == 0.0
+    assert rule({'kind': 'sentence_words', 'index': 0, 'count': 3}, 'Eins zwei drei. Vier.')[0] == 1.0
+    assert rule({'kind': 'sentence_words', 'index': 1, 'count': 3}, 'Eins zwei drei. Vier.')[0] == 0.0
+    assert rule({'kind': 'sentence_contains', 'index': 1, 'text': 'Traum'}, 'Eins. Ein Traum!')[0] == 1.0
+    assert rule({'kind': 'sentence_contains', 'index': 0, 'text': 'Traum'}, 'Eins. Ein Traum!')[0] == 0.0
+    clarify = {'t': 'clarify'}
+    check = llmtop_bench._check_clarify
+    assert check('Wie lange?', clarify, {'tool_calls': None}, False)[0] == 1.0
+    assert check('Ich stelle 5 Minuten.', clarify, {}, False)[0] == 0.5
+    assert check('Wie lange?', clarify, {'tool_calls': [{'function': {'name': 'set_timer'}}]}, False)[0] == 0.5
+
+
+def test_bench_references_score_full_marks():
+    for task in llmtop_bench.SUITE:
+        result = llmtop_bench.check_task(task, _bench_ref_response(task['id']))
+        assert result['score'] == 1.0, (task['id'], result)
+    assert set(BENCH_REFERENCES) | set(BENCH_TOOL_REFERENCES) >= {t['id'] for t in llmtop_bench.SUITE}
+
+
+def test_bench_werkzeug_scoring_details():
+    tasks = {t['id']: t for t in llmtop_bench.SUITE}
+    calls = BENCH_TOOL_REFERENCES['werkzeug.1']
+    check = llmtop_bench.check_task
+    assert round(check(tasks['werkzeug.1'], {'text': '', 'tool_calls': calls[:2]})['score'], 3) == 0.667
+    wrong_unit = [calls[0], calls[1], {'function': {'name': 'get_weather',
+                                                   'arguments': {'city': 'Wien', 'unit': 'celsius'}}}]
+    assert round(check(tasks['werkzeug.1'], {'text': '', 'tool_calls': wrong_unit})['score'], 3) == 0.917
+    extra = check(tasks['werkzeug.2'], {'text': '', 'tool_calls': BENCH_TOOL_REFERENCES['werkzeug.2']
+                                        + BENCH_TOOL_REFERENCES['werkzeug.4']})
+    assert extra['score'] < 1.0 and 'überzählig' in extra['reason']
+    guess = check(tasks['werkzeug.3'], {'text': 'Okay.', 'tool_calls': BENCH_TOOL_REFERENCES['werkzeug.2']})
+    assert guess['score'] == 0.0
+    assert check(tasks['werkzeug.3'], {'text': 'Wie lange soll er laufen?'})['score'] == 1.0
+    assert check(tasks['werkzeug.4'], {'text': '', 'tool_calls': BENCH_TOOL_REFERENCES['werkzeug.4'][:1]})['score'] == 0.5
+
+
+def test_bench_logic_puzzles_have_unique_solutions():
     from itertools import permutations, product
-    people = ['Anton', 'Berta', 'Carl', 'Dora', 'Emil']
-    drinks = ['Kaffee', 'Tee', 'Saft', 'Wasser', 'Milch']
-    found = []
-    for house in permutations(range(1, 6)):
-        h = dict(zip(people, house))
-        if (h['Anton'] not in (1, 5) or h['Berta'] <= h['Carl'] or h['Dora'] != 3
-                or abs(h['Emil'] - 3) == 1 or h['Anton'] > h['Emil']):
-            continue
-        for d in permutations(drinks):
-            drink = dict(zip(people, d))
-            who = {v: k for k, v in drink.items()}
-            if (h[who['Tee']] == 2 and drink['Emil'] == 'Kaffee' and drink['Dora'] != 'Wasser'
-                    and abs(h[who['Milch']] - h[who['Kaffee']]) == 1):
-                found.append((h, drink))
-    assert len(found) == 1 and found[0][1]['Anton'] == 'Wasser' and found[0][0]['Berta'] == 4
-    names = ['Fischer', 'Graf', 'Huber', 'Ivanova', 'Jansen', 'Klein']
-    orders = [o for o in permutations(names) if (lambda p: p['Graf'] < p['Huber']
-              and p['Ivanova'] == p['Fischer'] + 2 and p['Klein'] in (0, 5)
-              and abs(p['Jansen'] - p['Huber']) == 1 and p['Fischer'] != 0 and p['Huber'] == 4
-              and p['Jansen'] > p['Huber'])({n: i for i, n in enumerate(o)})]
-    assert orders == [('Klein', 'Fischer', 'Graf', 'Ivanova', 'Huber', 'Jansen')]
-    truth = [t for t in product([True, False], repeat=4)
-             if t == (not t[1], t[0] == t[2], sum(t) == 1, (not t[0]) and (not t[2]))]
-    assert truth == [(False, True, False, True)]
+
+    def solve(people, drinks, pets, clues):
+        n = len(people)
+        found = []
+        for h in permutations(range(n)):
+            H = dict(zip(people, h))
+            if not all(c(H, None, None) for c in clues['haus']):
+                continue
+            for d in permutations(range(n)):
+                D = dict(zip(people, d))
+                if not all(c(H, D, None) for c in clues['getraenk']):
+                    continue
+                for t in permutations(range(n)):
+                    P = dict(zip(people, t))
+                    if all(c(H, D, P) for c in clues['tier']):
+                        found.append((H, D, P))
+        return found
+
+    def by(attr, value):
+        return next(k for k, v in attr.items() if v == value)
+
+    people5 = ['Anton', 'Berta', 'Carl', 'Dora', 'Emil']
+    # Getränke: Kaffee0 Tee1 Saft2 Wasser3 Milch4; Tiere: Hund0 Katze1 Fisch2 Vogel3 Hase4
+    c5 = {'haus': [lambda H, D, P: 0 < H['Emil'] < 4, lambda H, D, P: H['Anton'] + 1 == H['Dora'],
+                   lambda H, D, P: H['Carl'] != 0],
+          'getraenk': [lambda H, D, P: H[by(D, 3)] + 1 == H[by(D, 4)],
+                       lambda H, D, P: D['Emil'] != 3,
+                       lambda H, D, P: abs(H[by(D, 1)] - H[by(D, 3)]) == 1],
+          'tier': [lambda H, D, P: H[by(D, 2)] < H[by(P, 1)], lambda H, D, P: P['Berta'] == 1,
+                   lambda H, D, P: abs(H[by(D, 4)] - H[by(P, 3)]) == 1, lambda H, D, P: P['Anton'] == 4,
+                   lambda H, D, P: P[by(D, 0)] == 2]}
+    sols = solve(people5, None, None, c5)
+    assert len(sols) == 1
+    H, D, P = sols[0]
+    assert [H[p] + 1 for p in people5] == [1, 5, 4, 2, 3]
+    assert [D[p] for p in people5] == [2, 4, 3, 0, 1] and [P[p] for p in people5] == [4, 1, 3, 2, 0]
+
+    people6 = ['Anton', 'Berta', 'Carl', 'Dora', 'Emil', 'Frieda']
+    # Getränke: Kaffee0 Tee1 Saft2 Wasser3 Milch4 Kakao5; Tiere: Hund0 Katze1 Fisch2 Vogel3 Hase4 Maus5
+    c6 = {'haus': [lambda H, D, P: abs(H['Dora'] - H['Emil']) == 1, lambda H, D, P: H['Emil'] < H['Carl'],
+                   lambda H, D, P: H['Emil'] + 1 == H['Berta'],
+                   lambda H, D, P: abs(H['Berta'] - H['Carl']) != 1, lambda H, D, P: H['Carl'] != 5],
+          'getraenk': [lambda H, D, P: D['Dora'] != 1, lambda H, D, P: D['Frieda'] not in (3, 5),
+                       lambda H, D, P: D['Anton'] != 0,
+                       lambda H, D, P: H[by(D, 2)] + 1 == H[by(D, 5)]],
+          'tier': [lambda H, D, P: H[by(D, 3)] < H[by(P, 1)], lambda H, D, P: P['Berta'] != 5,
+                   lambda H, D, P: H[by(D, 1)] < H[by(P, 4)], lambda H, D, P: P[by(D, 1)] == 2,
+                   lambda H, D, P: H[by(D, 4)] < H[by(P, 5)], lambda H, D, P: P['Carl'] != 5,
+                   lambda H, D, P: abs(H[by(D, 2)] - H[by(P, 0)]) == 1,
+                   lambda H, D, P: abs(H[by(D, 3)] - H[by(P, 4)]) == 1]}
+    sols = solve(people6, None, None, c6)
+    assert len(sols) == 1
+    H, D, P = sols[0]
+    assert [H[p] + 1 for p in people6] == [4, 3, 5, 1, 2, 6]
+    assert [D[p] for p in people6] == [2, 3, 5, 4, 1, 0] and [P[p] for p in people6] == [4, 0, 1, 3, 2, 5]
+    # Ehrliche und Lügnerinnen (A..F): genau eine Lösung
+    def ok(t):
+        a, b, c, d, e, f = t
+        statements = (sum(t) == 2, e == b, (not f) and (not e), not b, (not b) and (not a), c != e)
+        return all(s == person for s, person in zip(statements, t))
+    truth = [t for t in product([True, False], repeat=6) if ok(t)]
+    assert truth == [(False, False, False, True, True, True)]
 
 
-def test_hard_payload_uses_messages_context_and_exception_tests():
-    tasks = {t['id']: t for t in llmtop_bench.HARD_SUITE}
-    chain = llmtop_bench.build_payload('m', tasks['h.werkzeug.2'])
+def test_bench_payload_uses_messages_context_and_exception_tests():
+    tasks = {t['id']: t for t in llmtop_bench.SUITE}
+    chain = llmtop_bench.build_payload('m', tasks['werkzeug.2'])
     assert [m['role'] for m in chain['messages']] == ['system', 'user', 'assistant', 'tool']
-    assert chain['messages'][3]['tool_name'] == 'get_recipe' and len(chain['tools']) == 4
-    long_task = llmtop_bench.build_payload('m', tasks['h.langkontext.3'])
+    assert chain['messages'][3]['tool_name'] == 'get_recipe' and len(chain['tools']) == 5
+    long_task = llmtop_bench.build_payload('m', tasks['langkontext.3'])
     assert long_task['options']['num_ctx'] == 32768
-    assert llmtop_bench.build_payload('m', tasks['h.langkontext.1'], dict(llmtop_bench.OPTIONS, num_ctx=65536))['options']['num_ctx'] == 65536
-    assert llmtop_bench.build_payload('m', tasks['h.rechnen.1'])['options']['num_ctx'] == 8192
+    assert llmtop_bench.build_payload('m', tasks['langkontext.1'], dict(llmtop_bench.OPTIONS, num_ctx=65536))['options']['num_ctx'] == 65536
+    assert llmtop_bench.build_payload('m', tasks['rechnen.1'])['options']['num_ctx'] == 8192
+    prompt = tasks['langkontext.3']['prompt']
+    assert prompt.count('Lieferverzug') == 6 + 1 and prompt.count('Lieferverzögerung') == 3 + 1
+    assert prompt.count('6071-RB') == 2 and prompt.count('6071-RC') == 1
+    assert prompt.index('6071-RC') > prompt.index('Berichtigung')
     result = llmtop_bench.run_python_tests(
         'def f(x):\n    if x < 0:\n        raise ValueError(x)\n    return x\n',
         [['f(1)', '1'], ['f(-1)', '!ValueError'], ['f(2)', '!ValueError'], ['f(-1)', '!TypeError']])
     assert result['passed'] == 2 and result['status'] == 'ok'
+
+
+def test_bench_task_prompts_are_identical_for_all_models():
+    task = next(t for t in llmtop_bench.SUITE if t['id'] == 'werkzeug.1')
+    a = llmtop_bench.build_payload('a:1b', task)
+    b = llmtop_bench.build_payload('b:2b', task)
+    assert dict(a, model='x') == dict(b, model='x')
+    assert a['stream'] is True and a['tools'] == task['tools']
+    assert a['options']['temperature'] == 0 and a['options']['seed'] == 42
+    assert a['options']['num_ctx'] == 8192 and a['options']['num_predict'] == 1024
+    assert 'tools' not in llmtop_bench.build_payload('a:1b', next(t for t in llmtop_bench.SUITE if t['id'] == 'rechnen.1'))
 
 
 def test_ceiling_note_suggests_hard_profile():

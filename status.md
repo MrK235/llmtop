@@ -21,8 +21,7 @@ Oberfläche wurde gegen einen Mock-Ollama mit Chromium geprüft (hell, dunkel,
 390 px Breite); ein Lauf mit echten Modellen steht noch aus.
 
 `llmtop --bench` führt einen festen, versionierten Aufgabenkatalog (10 Kategorien,
-`quick` 9 und `full` 18 Aufgaben, dazu das eigenständige Profil `hard` mit 29 schweren
-Aufgaben und Teilpunkten) sequenziell gegen ausgewählte lokale Ollama-
+`quick` 9, `full` 19 und `hard` 30 schwere Aufgaben mit Teilpunkten; Suite v2) sequenziell gegen ausgewählte lokale Ollama-
 Modelle aus. Alle Modelle erhalten dieselben Anfragen und Optionen; die
 `suite_id` hält fest, welche Ergebnisse vergleichbar sind. Erfasst werden
 Kaltstart, TTFT, Prefill- und Decode-Rate, Energie je Quelle, VRAM-Anteil und
@@ -119,8 +118,10 @@ Detail-Overlay stehen auch dort zur Verfügung.
 
 - Strata-Erkennung: Adresse und Key kommen vom `strata`-CLI (`launch --status`/`--show-key`); ändert Strata diese Aufrufe, greift nur noch die manuelle Einstellung. Läuft der Server noch im Zustand „starting“, ist die Modellliste leer (Hinweis in der Weboberfläche, danach „neu einlesen“). Strata hält ein Modell je Start; Benchmark (Strata-Backend) und Gateway wechseln es über gespeicherte Presets (`launch --preset … --restart`), was Minuten dauert und das GPU-Modell des Nutzers kurzzeitig ersetzt (der Benchmark stellt den vorherigen Start danach wieder her, das Gateway nicht). Ein Start ohne Preset lässt sich nicht wiederherstellen. Das Gateway bedient Chat- und Completion-Anfragen (keine Embeddings, keine Bilder) und beendet vor einem Wechsel laufende Anfragen; sehr lange Wechsel können Client-Zeitlimits (Open WebUI) überschreiten.
 - Benchmark-Backend Strata (`--bench-backend strata`): Textmodus, Bench-TUI (`--bench --bench-backend strata`) und Weboberfläche (Modelle beider Quellen in einer Liste, Quelle als Filter, gemischte Läufe möglich; Adresse und Key kommen aus `LLMTOP_STRATA_URL`/`LLMTOP_STRATA_KEY`). Gemischte Läufe: Strata hält sein Modell dauerhaft im VRAM, Ollama-Modelle laufen daneben eventuell teilweise auf der CPU (Sitzungswarnung); gleichnamige Modelle beider Quellen werden in den Ergebnisansichten nicht getrennt. CLI und TUI laufen weiterhin mit genau einem Backend. Die Ergebnisansicht kennzeichnet das Backend noch nicht gesondert (die Sitzung speichert `backend`). Strata hat ein Modell je Server; der Benchmark lädt nichts, daher fehlen Ladezeit und VRAM-Anteil. Die Denkeinstellung (`think`) wird nicht gesendet; Denkmodelle brauchen bei Bedarf `--bench-num-predict`. Fähigkeiten (Werkzeuge) sind unbekannt und werden nicht vorab geprüft. Die Zeiten stammen aus dem `timings`-Feld des Servers; fehlt es, bleiben Tok/s `n/a`.
-- Profil `hard`: Die Aufgaben sind deutlich schwerer, aber weiterhin ein kleiner,
-  deutschsprachiger Katalog; Kontamination ist nicht ausschließbar. Langkontext bis
+- Schwierigkeit (Suite v2): Die Aufgaben sind deutlich schwerer, aber weiterhin ein kleiner,
+  deutschsprachiger Katalog; die Trennschärfe gegenüber den bisherigen Modellen ist noch
+  nicht mit echten Läufen über viele Modelle abgesichert. Ohne Wiederholungen (`--bench-repeat`)
+  sind Abstände bis 2 Punkte nicht belastbar (Hinweis in der Ergebnisansicht); Kontamination ist nicht ausschließbar. Langkontext bis
   32k Token braucht genug Speicher für das größere Kontextfenster und kann auf
   langsamen Systemen das (verlängerte) Zeitlimit erreichen. Die Werkzeugkette
   übergibt ein Werkzeugergebnis mit `role: tool` und `tool_name`; ältere

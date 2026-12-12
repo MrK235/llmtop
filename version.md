@@ -17,6 +17,11 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.34 — 12.12.2026
+
+- Benchmark verschärft (Suite v2, alte Sitzungen nicht mehr vergleichbar): Statt einer leichten Grund- und einer schweren Zusatzsuite gibt es einen gemeinsamen Katalog aus 30 schweren Aufgaben mit Teilpunkten; `quick` (9), `full` (19) und `hard` (30) wählen aufsteigende Stufen. Neu bzw. verschärft: Rechnen mit Fallstricken (Halt-Zählung, Salzlösung, Annuität), Logikrätsel mit drei Merkmalen, Fakten mit mehreren unbeantwortbaren Fragen, `evaluate`- und `order_tasks`-Codeaufgaben, JSON mit berechneten Feldern und relativen Daten, Anweisungen mit bis zu zehn Regeln, Langkontext mit Korrektur, Zählen und mehrstufigem Verweis, Werkzeugaufgaben mit Umrechnung, Kalendertermin und Nachfrage statt Raten.
+- Neue Prüfregeln: absteigende Sortierung, maximale Eintragslänge, verschiedene Anfangsbuchstaben, verbotene Zeichen, Wortzahl und Pflichtwort je Satz, Prüfung `clarify` (Nachfrage statt Werkzeugaufruf).
+- Streuung und Aussagekraft: Zusammenfassung je Modell mit `quality_sd` (Standardabweichung über Wiederholungen), `quality_reps` und `tasks_perfect`; Spalten `±` (nur mit Wiederholungen) und `Voll%` in Text, TUI, Weboberfläche und Export; Hinweise „Nicht unterscheidbar“ bzw. „Einzelmessung“ neben „Decke erreicht“. Preset `streuung` nutzt 3 statt 5 Wiederholungen.
 ### 2.5.33 — 12.12.2026
 
 - Benchmark-Export: `llmtop --bench-export ID|last [--bench-format csv|json] [--bench-detail] [--bench-answers] [--bench-out DATEI]`. JSON ist die vollständige gespeicherte Sitzung (inkl. der auf 2 000 Zeichen gekürzten Antworten); CSV hat eine Zeile je Modell (Kennzahlen, Kategorien), mit `--bench-detail` je Aufgabe, mit `--bench-answers` zusätzlich die Antwort als Spalte. Texte mit `=`, `+`, `-`, `@` am Anfang werden gegen Formelauswertung geschützt.

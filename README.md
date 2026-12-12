@@ -85,7 +85,7 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--bench` | Benchmark für lokale Ollama-Modelle ausführen (siehe [Benchmark](#benchmark-für-lokale-modelle)) |
 | `--bench-models A,B` | Modelle für `--bench` (kommagetrennt oder `all`); im Textmodus Pflicht, in der TUI Vorauswahl |
 | `--bench-categories X,Y` | Kategorien einschränken; Standard alle |
-| `--bench-profile quick\|full\|hard` | Aufgabenumfang; Standard `quick`; `hard` = schwere Aufgaben mit Teilpunkten |
+| `--bench-profile quick\|full\|hard` | Aufgabenumfang (9 / 19 / 30 schwere Aufgaben mit Teilpunkten); Standard `quick` |
 | `--bench-repeat N` | Wiederholungen je Aufgabe (1–10); Standard 1 |
 | `--bench-judge QUELLE` | optionaler Judge für offene Aufgaben: Ollama-Modell oder lokal installiertes Agent-CLI (`codex`, `codex:MODELL`, extern; siehe [Judge](#judge-optional)); nur mit `--bench` oder `--bench-rejudge` |
 | `--bench-backend {ollama,strata}` | Backend für `--bench`: `ollama` (Standard) oder `strata` (OpenAI-kompatibler Server, `/v1/chat/completions`); gilt für Textmodus und Bench-TUI (Judges dann nur Agent-CLIs, Ollama-Judges nur mit Ollama-Backend in der Weboberfläche). In der Weboberfläche zeigt „Neuer Lauf“ die Modelle beider Quellen zusammen (Auswahl „alle Quellen / nur Ollama / nur Strata“ ist nur ein Filter); Ollama- und Strata-Modelle lassen sich in einem Lauf vergleichen. Adresse und Key werden automatisch vom laufenden Strata übernommen (siehe [Strata-Anbindung](#strata-anbindung)); ein gesetzter Key in `LLMTOP_STRATA_KEY` (oder `STRATA_API_KEY`) in Umgebung oder `.env` hat Vorrang, nie als Argument |
@@ -321,12 +321,12 @@ in die Felder, die danach frei änderbar sind.
 
 | Preset | Einstellungen | Zweck |
 |---|---|---|
-| `standard` | Katalogwerte, `quick`, 1 Wiederholung | Vergleich mit allen bisherigen Sitzungen (gleiche Suite-ID) |
+| `standard` | Katalogwerte, `quick`, 1 Wiederholung | Vergleich mit Sitzungen gleicher Suite-ID |
 | `ohne-denken` | `think aus` | Antwortqualität ohne Denkaufwand; gpt-oss (nicht abschaltbar) läuft mit `low` |
 | `mit-denken` | `think an` | Qualität von Denkmodellen mit Nachdenken; Ausgabelimit und Zeitlimit wachsen automatisch mit |
 | `belastbar` | `full`, 3 Wiederholungen, 30 s Pause | verlässliche Tok/s- und Energiewerte (dauert lange) |
-| `streuung` | `temperature 0.7`, kein fester Seed, 5 Wiederholungen | wie zuverlässig löst ein Modell dieselbe Aufgabe |
-| `schwer` | Profil `hard`, 1 Wiederholung | trennt starke Modelle, die in `quick`/`full` alle 100 erreichen |
+| `streuung` | `temperature 0.7`, kein fester Seed, 3 Wiederholungen | zeigt die Streuung `±` und ob Abstände zwischen Modellen belastbar sind |
+| `schwer` | Profil `hard`, 1 Wiederholung | alle 30 Aufgaben bis zu den schwersten; trennt starke Modelle |
 | `schnelltest` | nur Rechnen, JSON, Werkzeug | Funktionsprüfung in unter einer Minute je Modell |
 
 Beispiel: `llmtop --bench --bench-models qwen3.5:4b --bench-preset mit-denken`.
@@ -345,50 +345,71 @@ Mini-Anfrage getrennt gemessen und fließt nicht in die Aufgabenmittel ein.
 
 | Kategorie | Prüfung |
 |---|---|
-| Rechnen | Zahl in der Markerzeile `ERGEBNIS:` mit Toleranz |
+| Rechnen | mehrere beschriftete Zahlen (`A1:` …) mit Toleranz, je Zahl ein Punktanteil |
 | Logik | Zuordnung beziehungsweise Reihenfolge, Teilpunkte je Position |
 | Fakten | Antwortliste mit Alias-Abgleich |
 | Code | Python-Funktion wird extrahiert und mit festen Tests in einem begrenzten Prozess ausgeführt |
 | JSON | gültiges JSON, Schlüssel, Typen und Werte |
 | Anweisung | Formregeln (Anzahl, Wortgrenzen, verbotene Wörter oder Zeichen) einzeln gezählt |
 | Zusammenfassen | Pflichtbegriffe, Längengrenze, Sprache; optional Judge |
-| Langkontext | eingebetteter Wert in langem Text (Nadel) |
+| Langkontext | Werte in langem Text (Nadeln, Korrekturen, Zählen), je Antwort ein Punktanteil |
 | Werkzeug | `tool_calls` mit Funktionsname und Argumenten; Modelle ohne Werkzeug-Fähigkeit erhalten `n/a` |
-| Schreiben (nur `full`) | formelle E-Mail: Anrede, Gruß, Länge, Sprache, Pflichtinhalte; optional Judge |
+| Schreiben (ab `full`) | formelle E-Mail: Anrede, Gruß, Länge, Sprache, Pflichtinhalte; optional Judge |
 
-`quick` führt eine Aufgabe je Kategorie aus (ohne Schreiben), `full` alle. Jede
+`quick` führt eine Aufgabe je Kategorie aus (ohne Schreiben), `full` zwei, `hard`
+alle (siehe „Schwierigkeit und Stufen“). Jede
 Aufgabe liefert 0,0 bis 1,0 mit kurzer Prüfbegründung; nicht prüfbare Aufgaben
 zählen als `n/a` und gehen nicht in Mittelwerte ein. `Qual.` ist das gleich
 gewichtete Mittel der Kategorien (0–100). Qualität, Tempo und Energie werden
 bewusst nicht zu einer Gesamtnote verrechnet; abgeleitet werden nur Qualität je
 Wh (`Q/Wh`) und je Sekunde.
 
-### Profil `hard`
+### Schwierigkeit und Stufen
 
-Starke Modelle (ab etwa 9 Mrd. Parametern) erreichen in `quick` und `full` oft in
-allen Kategorien 100; die Ergebnisansicht weist dann mit „Decke erreicht“ darauf
-hin. Das Profil `hard` ist eine eigene Aufgabenliste (29 Aufgaben, 2–4 je
-Kategorie) mit eigener Suite-ID; `quick` und `full` bleiben unverändert und mit
-allen bisherigen Sitzungen vergleichbar. Jede Aufgabe enthält mehrere
-Teilergebnisse, sodass Teilpunkte statt nur richtig/falsch entstehen:
+Alle Aufgaben stammen aus einem gemeinsamen, bewusst schweren Katalog (30
+Aufgaben, Suite v2). Jede Aufgabe enthält mehrere Teilergebnisse oder Regeln und
+liefert Teilpunkte statt nur richtig/falsch; die Profile wählen nur die Stufe:
 
-| Kategorie | Aufgaben in `hard` |
+| Profil | Aufgaben | Inhalt |
+|---|---|---|
+| `quick` | 9 | eine schwere Aufgabe je Kategorie (ohne Schreiben) |
+| `full` | 19 | zusätzlich die zweite Aufgabe je Kategorie und eine Schreibaufgabe |
+| `hard` | 30 | alle Aufgaben bis zu den schwersten (Langkontext bis 32k, Zählen, Nachfragen) |
+
+Die Stufen sind aufsteigend schwerer. Alte Sitzungen (Suite v1) sind mit v2 nicht
+vergleichbar (andere `suite_id`). Starke Modelle erreichen trotzdem nicht mehr
+durchgehend 100; die Ergebnisansicht weist bei ≥ 99 Punkten mehrerer Modelle mit
+„Decke erreicht“ darauf hin.
+
+| Kategorie | Aufgaben |
 |---|---|
-| Rechnen | drei mehrstufige Aufgaben (Rabatt und Steuer, Füllzeiten mit Abfluss, Zinsen nach Steuer) mit je drei Zwischenergebnissen |
-| Logik | Fünf-Personen-Rätsel (Häuser und Getränke), sechs Termine, Ehrliche und Lügner; alle eindeutig lösbar (im Test per Brute Force geprüft) |
-| Fakten | seltenere Fakten plus je eine nicht beantwortbare Frage, auf die `unbekannt` erwartet wird |
-| Code | `parse_duration`, römische Zahlen in beide Richtungen, `top_words`; 8–13 Tests je Aufgabe inklusive erwarteter `ValueError` |
-| JSON | verschachtelte Rechnung mit berechneter Summe, Termine mit Datums- und Zeitnormalisierung, `null` und Booleans; jedes Feld zählt einzeln |
-| Anweisung | Akrostichon mit Wortgrenzen, sortierte Liste mit Großschreibung, drei Sätze mit Satzregeln und Wortzählung |
-| Zusammenfassen | Protokoll in drei Stichpunkten und Störungsbericht in zwei Sätzen mit Pflichtinhalten (Judge optional) |
-| Langkontext | rund 10k und 20k Token mit mehreren Fundstellen, Korrektur und ähnlichen Ablenkern (Kontext 16k bzw. 32k) |
-| Werkzeug | zwei parallele Aufrufe, Kette mit vorliegendem Werkzeugergebnis, Verzicht auf Werkzeuge, Währungsumrechnung mit Zahlen- und ISO-Argumenten |
+| Rechnen | Zug mit Teilstrecken und Halt-Falle, Salzlösung mit zweimaligem Austausch, Arbeitsleistung mit Wechsel der Arbeiter, Annuitätendarlehen über 24 Monate; je drei Zwischenergebnisse |
+| Logik | Fünf-Personen-Rätsel mit Haus, Getränk und Haustier (11 Hinweise), Ehrliche und Lügner (6 Personen), Sechs-Personen-Rätsel (18 Hinweise); alle eindeutig lösbar (im Test per Brute Force geprüft) |
+| Fakten | seltenere Fakten, dazu je zwei bzw. eine nicht beantwortbare Frage, auf die `unbekannt` erwartet wird (sechs Antworten je Aufgabe) |
+| Code | `parse_duration`, Ausdrucksauswertung `evaluate` mit Priorität, Rechtsassoziativität und unärem Minus, `order_tasks` (kleinste topologische Reihenfolge, Zyklen); 9–21 Tests je Aufgabe inklusive erwarteter `ValueError` |
+| JSON | Rechnung mit Rabatt, Mehrwertsteuer und Brutto (berechnet), relative Datumsangaben und Nettopreis, Tagung mit Teilnehmenden, `null` und berechneten Kosten; jedes Feld zählt einzeln |
+| Anweisung | Fünf-Zeilen-Gedicht mit Akrostichon, genauer Wortzahl und Wortzählung; Länderliste absteigend sortiert mit Längen-, Anfangsbuchstaben- und Ausschlussregel; vier Sätze mit acht Satz- und Wortregeln |
+| Zusammenfassen | Protokoll in drei Stichpunkten (höchstens 40 Wörter, sechs Pflichtinhalte) und Störungsbericht in zwei Sätzen (sechs Pflichtinhalte); Judge optional |
+| Langkontext | etwa 10k bis 20k Token: aktualisierter Wert, mehrstufiger Verweis (Leitung wechselt, Büro und Standort), Zählen eines Wortes mit ähnlichem Ablenker und Korrektur eines Codes (Kontext 16k bzw. 32k) |
+| Werkzeug | drei Aufrufe mit Einheiten- und Fahrenheit-Umrechnung, Kette mit vorliegendem Werkzeugergebnis, Nachfrage statt Raten bei fehlenden Pflichtangaben, Währungsumrechnung plus Kalendertermin mit relativem Datum |
 | Schreiben | Bewerbungsabsage und Produkttext mit Absatz-, Wort-, Stil- und Inhaltsregeln (Judge optional) |
 
 Langkontext-Aufgaben setzen `num_ctx` auf 16384 bzw. 32768 (ein größerer
-eingestellter Wert bleibt) und haben ein zwei- bzw. dreifaches Zeitlimit. Ein
-Lauf dauert deutlich länger als `full`; Denkmodelle mit `think an` brauchen
+eingestellter Wert bleibt) und haben ein zwei- bzw. dreifaches Zeitlimit. `quick`
+dauert dadurch länger als früher; Denkmodelle mit `think an` brauchen
 entsprechend mehr Zeit.
+
+### Streuung und Aussagekraft
+
+Mit `--bench-repeat N` (N ≥ 2) und Temperatur > 0 (Preset `streuung`) zeigt die
+Ergebnisansicht die Spalte `±`: die Standardabweichung der Qualität über die
+Wiederholungen. Bei Temperatur 0 mit festem Seed liefern Wiederholungen dasselbe
+Ergebnis (`±` 0). `Voll%` ist der Anteil der Aufgaben mit voller Punktzahl. Unter
+der Tabelle erscheint ein Hinweis, wenn der Abstand zweier benachbarter Modelle
+nicht größer als die Streuung ist („Nicht unterscheidbar“); ohne Wiederholungen
+gelten Abstände bis 2 Punkte als nicht belastbar („Einzelmessung“). `±` und `Voll%`
+stehen auch in der Weboberfläche, im Export (`quality_sd`, `quality_reps`,
+`tasks_perfect`) und in der Sitzung.
 
 ### Gemessene Werte
 
