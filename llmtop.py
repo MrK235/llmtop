@@ -10,7 +10,7 @@ import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.5.26"  # Single Source of Truth; History in version.md
+VERSION = "2.5.27"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -302,8 +302,7 @@ def main(argv=None):
                   or args.bench or args.bench_list or args.bench_show or args.bench_rejudge
                   or args.bench_judges or args.web
                   or args.setup or args.discover or args.reset_setup)
-    bench_interactive = bool(args.bench and not args.once and args.bench_backend != "strata"
-                             and sys.stdin.isatty() and sys.stdout.isatty())
+    bench_interactive = bool(args.bench and not args.once and sys.stdin.isatty() and sys.stdout.isatty())
     is_tui = is_tui or bench_interactive
     try:
         configure_logging(args.debug, args.log_file, tui=is_tui)
@@ -431,8 +430,10 @@ def main(argv=None):
                           "profile": plan["profile"], "repeat": plan["repeat"],
                           "execute": not args.bench_no_exec, "cooldown": plan["cooldown"],
                           "judge": args.bench_judge, "settings": plan["settings"]}
+                engine = (llmtop_bench.make_backend("strata", args.strata_url)
+                          if args.bench_backend == "strata" else None)
                 return llmtop_bench.run_tui(host, preset, use_nvidia=not args.no_nvidia,
-                                            rapl_reader=rapl_reader, version=VERSION)
+                                            rapl_reader=rapl_reader, version=VERSION, backend=engine)
             return llmtop_bench.cli_run(
                 host, args.bench_models, plan["categories"], plan["profile"],
                 plan["repeat"], not args.bench_no_exec, plan["cooldown"],

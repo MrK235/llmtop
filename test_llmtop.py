@@ -3902,6 +3902,52 @@ def test_bench_cli_strata_without_key_does_not_start_and_ollama_session_has_no_b
         assert 'backend' not in session
 
 
+def test_web_bench_strata_backend_options_and_run():
+    with _bench_environment(), _MockOllama({'judge:1b': 'good'}) as ollama, _MockStrata() as strata, \
+            _web_server(ollama.url) as web:
+        call = web['call']
+        os.environ['LLMTOP_STRATA_URL'] = strata.url
+        os.environ['LLMTOP_STRATA_KEY'] = 'falsch'
+        status, options = call('/api/bench/options?backend=strata')
+        assert status == 200 and options['backend'] == 'strata' and options['models'] == []
+        assert 'Strata' in options['notice'] and call('/api/bench/start', {'backend': 'strata', 'models': ['strata-test']})[0] == 400
+        os.environ['LLMTOP_STRATA_KEY'] = 'geheim'
+        status, options = call('/api/bench/options?backend=strata')
+        assert [m['model'] for m in options['models']] == ['strata-test'] and options['notice'] is None
+        assert options['models'][0]['family'] == 'qwen4' and options['models'][0]['context_length'] == 131072
+        assert [m['model'] for m in options['judge_models']] == ['judge:1b']  # Ollama-Judges über Ollama
+        assert [m['model'] for m in call('/api/bench/options')[1]['models']] == ['judge:1b']
+        assert call('/api/bench/start', {'backend': 'xyz', 'models': ['strata-test']})[0] == 400
+        status, body = call('/api/bench/start', {'backend': 'strata', 'models': ['strata-test'],
+                                                 'categories': ['rechnen']})
+        assert status == 202 and body['config']['backend'] == 'strata'
+        deadline = time.time() + 30
+        state = {}
+        while time.time() < deadline:
+            state = call('/api/bench/state')[1]
+            if not state['running']:
+                break
+            time.sleep(0.1)
+        assert state['error'] is None and state['session_status'] == 'completed'
+        assert strata.requests and not [r for r in ollama.requests if r[0] == '/api/chat']
+        sessions = call('/api/bench/sessions')[1]['sessions']
+        assert sessions[0]['best_model'] == 'strata-test'
+
+
+def test_bench_tui_state_with_strata_backend_offers_only_cli_judges():
+    with _MockStrata() as strata:
+        backend = llmtop_bench.StrataBackend(strata.url, 'geheim')
+        installed = llmtop_bench.scan_models('http://127.0.0.1:9', False, backend)
+        assert [m['model'] for m in installed] == ['strata-test']
+        judges = [{'id': 'codex', 'available': True, 'label': 'Codex'}]
+        state = llmtop_bench.new_state('http://127.0.0.1:9', False, {'models': 'all', 'judge': 'strata-test'},
+                                       installed, '2.5.26', judges=judges, backend=backend)
+        assert state['selected'] == {'strata-test'} and state['judge'] is None
+        assert llmtop_bench.judge_choices(state) == [None, 'codex']
+        plain = llmtop_bench.new_state('http://127.0.0.1:9', False, None, installed, '2.5.26', judges=judges)
+        assert llmtop_bench.judge_choices(plain)[1] == llmtop_bench.ollama_judge_spec('strata-test')
+
+
 def run_all():
     """Führt alle test_*-Funktionen ohne pytest aus (nur Standardbibliothek)."""
     failed = 0

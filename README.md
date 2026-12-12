@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.26** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.27** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.26_all.deb
+sudo apt install ./llmtop_2.5.27_all.deb
 llmtop --version
 ```
 
@@ -88,7 +88,7 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--bench-profile quick\|full\|hard` | Aufgabenumfang; Standard `quick`; `hard` = schwere Aufgaben mit Teilpunkten |
 | `--bench-repeat N` | Wiederholungen je Aufgabe (1–10); Standard 1 |
 | `--bench-judge QUELLE` | optionaler Judge für offene Aufgaben: Ollama-Modell oder lokal installiertes Agent-CLI (`codex`, `codex:MODELL`, extern; siehe [Judge](#judge-optional)); nur mit `--bench` oder `--bench-rejudge` |
-| `--bench-backend {ollama,strata}` | Backend für `--bench`: `ollama` (Standard) oder `strata` (OpenAI-kompatibler Server, `/v1/chat/completions`); mit `strata` läuft nur der Textmodus. Key in `LLMTOP_STRATA_KEY` (oder `STRATA_API_KEY`) in Umgebung oder `.env`, nie als Argument |
+| `--bench-backend {ollama,strata}` | Backend für `--bench`: `ollama` (Standard) oder `strata` (OpenAI-kompatibler Server, `/v1/chat/completions`); gilt für Textmodus und Bench-TUI (Judges dann nur Agent-CLIs, Ollama-Judges nur mit Ollama-Backend in der Weboberfläche). In der Weboberfläche wählt man das Backend im Reiter „Neuer Lauf“. Key in `LLMTOP_STRATA_KEY` (oder `STRATA_API_KEY`) in Umgebung oder `.env`, nie als Argument |
 | `--strata-url URL` | Strata-Adresse; Standard `LLMTOP_STRATA_URL` oder `http://127.0.0.1:8080`; nur mit `--bench-backend strata` |
 | `--bench-judges` | verfügbare Judge-Quellen mit Status anzeigen (Ollama-Modelle, Agent-CLIs) |
 | `--bench-no-exec` | Code-Aufgaben nicht ausführen, nur Syntax prüfen |

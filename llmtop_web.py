@@ -409,13 +409,20 @@ class WebBench:
                 "tasks_done": 0, "tasks_total": None, "per_model": None, "_model_tasks": 0,
                 "model_stats": {}}
 
-    def options(self):
+    def _engine(self, name=None):
+        """Backend der Anfrage: Ollama (Standard) oder Strata (Adresse und Key aus Umgebung/.env)."""
+        name = name or "ollama"
+        return llmtop_bench.make_backend(name, None if name == "strata" else self.host)
+
+    def options(self, backend=None):
         """Modelle, Kategorien und Profile für das Auswahlformular."""
-        installed = llmtop_bench.scan_models(self.host, self.use_nvidia)
-        tags = {t["name"]: t for t in llmtop_bench.list_models(self.host)}
+        engine = self._engine(backend)
+        strata = engine.name == "strata"
+        installed = llmtop_bench.scan_models(self.host, self.use_nvidia, engine if strata else None)
+        tags = {t["name"]: t for t in engine.list_models()}
         names = [m["model"] for m in installed if m["model"] in tags]
         with ThreadPoolExecutor(max_workers=4) as pool:
-            details = dict(zip(names, pool.map(lambda n: llmtop_bench.model_info(self.host, tags[n]), names)))
+            details = dict(zip(names, pool.map(lambda n: engine.model_info(tags[n]), names)))
         for entry in installed:
             info = details.get(entry["model"]) or {}
             entry.update(context_length=info.get("context_length"),
@@ -432,7 +439,16 @@ class WebBench:
                  for t in m.get("tasks", []) if (t.get("metrics") or {}).get("wall_s")]
         per_task = (sorted(walls)[len(walls) // 2] if walls
                     else llmtop_bench.DEFAULT_SECONDS_PER_TASK)
-        return {"models": installed, "judges": judge_sources_view(), "answer_limit": llmtop_bench.ANSWER_LIMIT,
+        notice = None
+        if strata and not installed:
+            notice = ("Keine Strata-Modelle gefunden. Läuft Strata (" + engine.host + ")? "
+                      + ("LLMTOP_STRATA_KEY fehlt." if not engine.api_key else "Key und Adresse prüfen."))
+        # Ollama-Judges bewerten über den Ollama-Host, nicht über Strata.
+        judge_models = ([{"model": t["name"]} for t in llmtop_bench.list_models(self.host)]
+                        if strata else None)
+        return {"backend": engine.name, "backends": list(llmtop_bench.BACKENDS), "notice": notice,
+                "judge_models": judge_models,
+                "models": installed, "judges": judge_sources_view(), "answer_limit": llmtop_bench.ANSWER_LIMIT,
                 "categories": llmtop_bench.CATEGORIES, "profiles": profiles,
                 "seconds_per_task": per_task,
                 "seconds_per_model": llmtop_bench.SECONDS_PER_MODEL_OVERHEAD,
@@ -455,9 +471,12 @@ class WebBench:
         tasks = llmtop_bench.select_tasks(profile, categories)
         if not tasks:
             raise ValueError("Keine Aufgaben für die gewählten Kategorien")
-        installed = [m["name"] for m in llmtop_bench.list_models(self.host)]
+        engine = self._engine(config.get("backend"))
+        tags = engine.list_models()
+        installed = [m["name"] for m in tags]
         if not installed:
-            raise ValueError("Keine Modelle installiert oder Ollama nicht erreichbar")
+            raise ValueError("Keine Modelle installiert oder Server nicht erreichbar"
+                             + (" (Strata: LLMTOP_STRATA_KEY und Adresse prüfen)" if engine.name == "strata" else ""))
         wanted = config.get("models")
         if wanted is not None and not isinstance(wanted, list):
             raise ValueError("Modelle müssen als Liste angegeben werden")
@@ -466,7 +485,7 @@ class WebBench:
         unknown = [m for m in wanted if m not in installed]
         if unknown:
             raise ValueError("Unbekannte Modelle: " + ", ".join(map(str, unknown)))
-        embedding = [m["name"] for m in llmtop_bench.list_models(self.host)
+        embedding = [m["name"] for m in tags
                       if m["name"] in wanted and isinstance(m.get("capabilities"), list)
                       and "completion" not in m["capabilities"] and "embedding" in m["capabilities"]]
         if embedding:
@@ -489,8 +508,10 @@ class WebBench:
         if judge is not None:
             if not isinstance(judge, str):
                 raise ValueError("Judge muss ein Text sein")
-            judge = llmtop_bench.resolve_judge(judge, installed, refresh=True)
-        normalized = {"models": models, "profile": profile,
+            judge_names = ([m["name"] for m in llmtop_bench.list_models(self.host)]
+                           if engine.name == "strata" else installed)
+            judge = llmtop_bench.resolve_judge(judge, judge_names, refresh=True)
+        normalized = {"backend": engine.name, "models": models, "profile": profile,
                       "categories": categories or list(llmtop_bench.CATEGORIES),
                       "repeat": repeat, "cooldown": cooldown,
                       "execute": bool(config.get("execute", True)), "judge": judge,
@@ -520,7 +541,8 @@ class WebBench:
                 execute=normalized["execute"], cooldown=normalized["cooldown"],
                 baseline_s=self.baseline_s, cancel_event=self.cancel, on_event=self._on_event,
                 store_path=self.store_path, profile=normalized["profile"],
-                judge_model=normalized["judge"], settings=config.get("settings") or {})
+                judge_model=normalized["judge"], settings=config.get("settings") or {},
+                backend=self._engine(normalized["backend"]), judge_host=self.host)
             self.thread = threading.Thread(target=self._run, name="llmtop-web-bench", daemon=True)
             self.thread.start()
         return normalized
@@ -1130,7 +1152,7 @@ def make_handler(app):
                 elif path == "/api/ollama/config":
                     self._json(200, app.admin.config(cached=(query.get("refresh") or ["0"])[0] != "1"))
                 elif path == "/api/bench/options":
-                    self._json(200, app.bench.options())
+                    self._json(200, app.bench.options((query.get("backend") or [None])[0]))
                 elif path == "/api/bench/state":
                     self._json(200, app.bench.snapshot())
                 elif path == "/api/bench/sessions":
@@ -1681,6 +1703,7 @@ tr.click:focus-visible td,.srow:focus-visible,th.sort:focus-visible{outline:2px 
    <div class="panel hidden" id="view-new">
     <div class="ph"><h2>Neuer Lauf</h2><span class="sub" id="model-hint">Modelle</span>
      <span class="right"><button class="iconbtn" id="sel-all">alle</button><button class="iconbtn" id="sel-none">keine</button>
+      <select id="bench-backend" class="iconbtn" title="Modellquelle: Ollama oder Strata (OpenAI-kompatibel, Key in LLMTOP_STRATA_KEY)"><option value="ollama">Ollama</option><option value="strata">Strata</option></select>
       <button class="iconbtn" id="bench-rescan" title="Modelle neu einlesen">neu einlesen</button></span></div>
     <div class="tbl-wrap mtable" id="bench-models"><div class="empty">Lade Modelle …</div></div>
     <div class="cfg">
@@ -2349,7 +2372,7 @@ function renderModelTable() {
     const c = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), "de", {numeric: true});
     return (sort.desc ? -c : c) || String(a.model).localeCompare(String(b.model), "de", {numeric: true});
   });
-  if (!ms.length) { $("#bench-models").morphHTML = `<div class="empty">Keine Modelle gefunden. Läuft Ollama?</div>`; return; }
+  if (!ms.length) { $("#bench-models").morphHTML = `<div class="empty">${esc((S.bench.options || {}).notice || "Keine Modelle gefunden. Läuft Ollama?")}</div>`; return; }
   const caps = m => (m.capabilities || []).filter(c => c !== "completion").map(c => `<span class="cap">${esc(c)}</span>`).join("") || `<span class="c-dim">–</span>`;
   $("#bench-models").morphHTML = `<table><thead><tr><th style="width:30px"></th>${MODEL_COLS.map(([k, l, c]) => `<th tabindex="0" class="sort${c ? " " + c : ""}${sort.col === k ? " active" : ""}" data-k="${k}" aria-sort="${sort.col === k ? (sort.desc ? "descending" : "ascending") : "none"}">${l}${sort.col === k ? (sort.desc ? " ↓" : " ↑") : ""}</th>`).join("")}</tr></thead><tbody>` +
     ms.map((m, i) => `<tr tabindex="0" class="click${S.bench.selected.has(m.model) ? " sel" : " off"}" data-i="${i}"${m.embedding_only ? ' aria-disabled="true" title="reines Embedding-Modell – nicht testbar"' : ""}><td><input type="checkbox" aria-label="${esc(m.model)} auswählen" ${S.bench.selected.has(m.model) ? "checked" : ""}${m.embedding_only ? " disabled" : ""}></td>
@@ -2400,10 +2423,10 @@ function renderJudge() {
   const o = S.bench.options; if (!o) return;
   const sel = $("#bench-judge"), jv = S.bench.judge ?? sel.value, srcs = judgeSources();
   const spec = n => srcs.some(s => s.id === n.split(":")[0].toLowerCase()) ? "ollama:" + n : n;
-  sel.innerHTML = `<option value="">ohne</option><optgroup label="Ollama · lokal">${o.models.map(m => `<option value="${esc(spec(m.model))}">${esc(m.model)}${S.bench.selected.has(m.model) ? " (bewertet sich selbst)" : ""}</option>`).join("")}</optgroup>`
+  sel.innerHTML = `<option value="">ohne</option><optgroup label="Ollama · lokal">${(o.judge_models || o.models).map(m => `<option value="${esc(spec(m.model))}">${esc(m.model)}${S.bench.selected.has(m.model) ? " (bewertet sich selbst)" : ""}</option>`).join("")}</optgroup>`
     + (srcs.length ? `<optgroup label="Agent-CLI · extern">${srcs.map(s => `<option value="${esc(s.id)}"${s.available ? "" : " disabled"}>${esc(s.label)} · ${esc(JUDGE_ST[s.status] || s.status)}</option>`).join("")}</optgroup>` : "");
   sel.value = [...sel.options].some(x => x.value === jv && !x.disabled) ? jv : "";
-  const cli = srcs.find(s => s.id === sel.value), n = o.models.length;
+  const cli = srcs.find(s => s.id === sel.value), n = (o.judge_models || o.models).length;
   $("#judge-model-field").classList.toggle("hidden", !cli);
   $("#judge-info").innerHTML = !sel.value ? "" : cli
     ? `<span class="c-amber">extern</span> · Aufgabe und Antwort (je höchstens ${(o.answer_limit || 2000).toLocaleString("de-DE")} Zeichen) gehen an ${esc(cli.service)}; der Verbrauch steht im Ergebnis.`
@@ -2440,16 +2463,17 @@ $("#bench-judge").onchange = e => { S.bench.judge = e.target.value; renderJudge(
 $("#sel-all").onclick = () => { (S.bench.options?.models || []).filter(m => !m.embedding_only).forEach(m => S.bench.selected.add(m.model)); renderBenchForm(); };
 $("#sel-none").onclick = () => { S.bench.selected.clear(); renderBenchForm(); };
 $("#bench-rescan").onclick = () => loadBenchOptions();
+$("#bench-backend").onchange = e => { S.bench.backend = e.target.value; S.bench.selected.clear(); S.bench.judge = null; loadBenchOptions(); };
 async function loadBenchOptions() {
   $("#bench-models").innerHTML = `<div class="empty">Lade Modelle und Modelldetails …</div>`;
-  try { S.bench.options = await api("/api/bench/options"); } catch (e) { $("#bench-models").innerHTML = `<div class="empty c-red">${esc(e.message)}</div>`; return; }
+  try { S.bench.options = await api("/api/bench/options" + (S.bench.backend ? "?backend=" + encodeURIComponent(S.bench.backend) : "")); } catch (e) { $("#bench-models").innerHTML = `<div class="empty c-red">${esc(e.message)}</div>`; return; }
   const names = new Set(S.bench.options.models.map(m => m.model));
   S.bench.selected = new Set([...S.bench.selected].filter(m => names.has(m)));
   renderBenchForm();
 }
 $("#bench-start").onclick = async () => {
   $("#bench-error").textContent = "";
-  const body = {models: [...S.bench.selected], profile: S.bench.profile, categories: catList(),
+  const body = {backend: S.bench.backend || "ollama", models: [...S.bench.selected], profile: S.bench.profile, categories: catList(),
     repeat: +$("#bench-repeat").value || 1, cooldown: +$("#bench-cooldown").value || 0,
     judge: judgeSpec(), execute: $("#bench-exec").checked, settings: paramPayload()};
   try { await api("/api/bench/start", {body}); S.bench.current = null; setView("run"); pollBench(); }

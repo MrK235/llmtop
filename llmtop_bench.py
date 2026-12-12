@@ -3334,11 +3334,11 @@ def _total_vram_mb(use_nvidia):
     return sum(totals) or None
 
 
-def scan_models(host, use_nvidia):
+def scan_models(host, use_nvidia, backend=None):
     """Installierte Modelle samt Größe, Quantisierung und VRAM-Hinweis für die Auswahl."""
     vram = _total_vram_mb(use_nvidia)
     entries = []
-    for tag in list_models(host):
+    for tag in (backend.list_models() if backend is not None else list_models(host)):
         details = tag.get("details") if isinstance(tag.get("details"), dict) else {}
         size = tag.get("size") if isinstance(tag.get("size"), (int, float)) else None
         caps = tag.get("capabilities") if isinstance(tag.get("capabilities"), list) else None
@@ -3368,7 +3368,9 @@ def _preset_judge(spec, names, judges):
 
 def judge_choices(state):
     """Reihenfolge der Taste j: ohne, Ollama-Modelle, dann verfügbare Agent-CLIs (extern)."""
-    choices = [None] + [ollama_judge_spec(m["model"]) for m in state["installed"]]
+    # Mit Strata-Backend sind die Modelle der Liste keine Ollama-Modelle: nur CLI-Judges.
+    choices = [None] + ([] if state.get("backend") is not None
+                        else [ollama_judge_spec(m["model"]) for m in state["installed"]])
     for source in state.get("judges") or []:
         if source.get("available"):
             choices.append(source["id"])
@@ -3393,7 +3395,8 @@ def judge_sources_segments(state):
     return segments
 
 
-def new_state(host, use_nvidia=True, preset=None, installed=None, version=None, judges=None):
+def new_state(host, use_nvidia=True, preset=None, installed=None, version=None, judges=None,
+              backend=None):
     """Startzustand der Bench-Ansicht; `preset` übernimmt die Kommandozeilenoptionen."""
     preset = preset or {}
     installed = installed if installed is not None else []
@@ -3414,7 +3417,9 @@ def new_state(host, use_nvidia=True, preset=None, installed=None, version=None, 
         "categories": [c for c in CATEGORIES if c in categories],
         "profile": preset.get("profile") or "quick", "repeat": preset.get("repeat") or 1,
         "execute": preset.get("execute", True), "cooldown": preset.get("cooldown") or 0.0,
-        "judges": judges, "judge": _preset_judge(preset.get("judge"), names, judges),
+        "backend": backend,
+        "judges": judges,
+        "judge": _preset_judge(preset.get("judge"), [] if backend is not None else names, judges),
         "settings": dict(preset.get("settings") or {}),
         "message": "", "sessions": [], "session": None, "runner": None, "thread": None,
         "progress": {}, "last_entry": None, "started_mono": None, "cancelling": False,
@@ -3780,7 +3785,8 @@ def draw_select(scr, state, colors):
     tasks = selected_tasks(state)
     add(scr, 0, 0, f"llmtop bench · Suite v{SUITE_VERSION} {state['profile']} ({len(tasks)} Aufgaben)",
         colors["structure"])
-    status = "● Ollama" if state["installed"] else "● keine Modelle"
+    status = (("● Strata" if state.get("backend") is not None else "● Ollama")
+              if state["installed"] else "● keine Modelle")
     add(scr, 0, max(0, w - len(status) - 3), status,
         colors["status_green"] if state["installed"] else colors["error"])
     # Kategoriezeilen vorab packen, um die Höhe der Modellliste zu bestimmen
@@ -4133,7 +4139,8 @@ def _start_run(state, rapl_reader, cooldown, lock):
                          use_nvidia=state["use_nvidia"], rapl_reader=rapl_reader,
                          execute=state["execute"], cooldown=cooldown, on_event=handler,
                          profile=state["profile"], baseline_s=BASELINE_SECONDS,
-                         judge_model=state["judge"], settings=state.get("settings"))
+                         judge_model=state["judge"], settings=state.get("settings"),
+                         backend=state.get("backend"), judge_host=state["host"])
     state.update(runner=runner, phase="run", progress={}, last_entry=None, session=None,
                  started_mono=time.monotonic(), cancelling=False, message="", confirm_cancel=False,
                  done_view=[], tasks_done=0, help=False,
@@ -4230,11 +4237,16 @@ def ui_loop(scr, state, colors, rapl_reader=None, cooldown=0.0, rescan=None, jud
                 _open_sessions(state, "result")
 
 
-def run_tui(host, preset=None, use_nvidia=True, rapl_reader=None, version=None):
-    """Startet die curses-Bench-Ansicht; Rückgabe ist der Exit-Code."""
+def run_tui(host, preset=None, use_nvidia=True, rapl_reader=None, version=None, backend=None):
+    """Startet die curses-Bench-Ansicht; Rückgabe ist der Exit-Code.
+
+    `backend` (z. B. `StrataBackend`) ersetzt Ollama als Modell- und Antwortquelle;
+    `host` bleibt die Ollama-Adresse für Ollama-Judges.
+    """
     host = llmtop_sources.normalize_host(host)
-    installed = scan_models(host, use_nvidia)
-    state = new_state(host, use_nvidia, preset, installed, version, judges=judge_sources())
+    installed = scan_models(host, use_nvidia, backend)
+    state = new_state(host, use_nvidia, preset, installed, version, judges=judge_sources(),
+                      backend=backend)
     state["sessions"] = load_sessions()
     cooldown = float((preset or {}).get("cooldown") or 0.0)
 
@@ -4245,7 +4257,7 @@ def run_tui(host, preset=None, use_nvidia=True, rapl_reader=None, version=None):
             curses.set_escdelay(25)
         colors = _tui()._init_colors()
         return ui_loop(scr, state, colors, rapl_reader, cooldown,
-                       rescan=lambda: scan_models(host, use_nvidia),
+                       rescan=lambda: scan_models(host, use_nvidia, backend),
                        judge_scan=lambda: judge_sources(refresh=True))
     try:
         return curses.wrapper(session)

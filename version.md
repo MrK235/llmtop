@@ -17,6 +17,11 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.27 — 12.12.2026
+
+- Strata-Backend jetzt auch in der Bench-TUI (`--bench --bench-backend strata` ohne Textmodus-Zwang; Kopfzeile „● Strata“) und in der Weboberfläche (Auswahl Ollama/Strata im Reiter „Neuer Lauf“, `GET /api/bench/options?backend=strata`, `backend` im Startauftrag).
+- Judges: Mit Strata bietet die TUI nur Agent-CLIs an; die Weboberfläche listet weiterhin die Ollama-Modelle als Judges und bewertet sie über den Ollama-Host. Ein fehlender Key oder eine nicht erreichbare Strata-Adresse erscheint als Hinweis statt leerer Liste.
+
 ### 2.5.26 — 12.12.2026
 
 - Benchmark-Backend Strata: `--bench --bench-backend strata [--strata-url URL]` führt dieselben Aufgaben und Prüfer gegen einen lokalen Strata-Server (OpenAI-kompatibel, `/v1/chat/completions`, SSE) aus. Der Key kommt aus `LLMTOP_STRATA_KEY` oder `STRATA_API_KEY` (Umgebung oder `.env`), nie aus einem Argument und nie in der Sitzung.
