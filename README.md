@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.29** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.30** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.29_all.deb
+sudo apt install ./llmtop_2.5.30_all.deb
 llmtop --version
 ```
 
@@ -88,7 +88,7 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--bench-profile quick\|full\|hard` | Aufgabenumfang; Standard `quick`; `hard` = schwere Aufgaben mit Teilpunkten |
 | `--bench-repeat N` | Wiederholungen je Aufgabe (1–10); Standard 1 |
 | `--bench-judge QUELLE` | optionaler Judge für offene Aufgaben: Ollama-Modell oder lokal installiertes Agent-CLI (`codex`, `codex:MODELL`, extern; siehe [Judge](#judge-optional)); nur mit `--bench` oder `--bench-rejudge` |
-| `--bench-backend {ollama,strata}` | Backend für `--bench`: `ollama` (Standard) oder `strata` (OpenAI-kompatibler Server, `/v1/chat/completions`); gilt für Textmodus und Bench-TUI (Judges dann nur Agent-CLIs, Ollama-Judges nur mit Ollama-Backend in der Weboberfläche). In der Weboberfläche zeigt „Neuer Lauf“ die Modelle beider Quellen zusammen (Auswahl „alle Quellen / nur Ollama / nur Strata“ ist nur ein Filter); Ollama- und Strata-Modelle lassen sich in einem Lauf vergleichen. Key in `LLMTOP_STRATA_KEY` (oder `STRATA_API_KEY`) in Umgebung oder `.env`, nie als Argument |
+| `--bench-backend {ollama,strata}` | Backend für `--bench`: `ollama` (Standard) oder `strata` (OpenAI-kompatibler Server, `/v1/chat/completions`); gilt für Textmodus und Bench-TUI (Judges dann nur Agent-CLIs, Ollama-Judges nur mit Ollama-Backend in der Weboberfläche). In der Weboberfläche zeigt „Neuer Lauf“ die Modelle beider Quellen zusammen (Auswahl „alle Quellen / nur Ollama / nur Strata“ ist nur ein Filter); Ollama- und Strata-Modelle lassen sich in einem Lauf vergleichen. Adresse und Key werden automatisch vom laufenden Strata übernommen (siehe [Strata-Anbindung](#strata-anbindung)); ein gesetzter Key in `LLMTOP_STRATA_KEY` (oder `STRATA_API_KEY`) in Umgebung oder `.env` hat Vorrang, nie als Argument |
 | `--strata-url URL` | Strata-Adresse; Standard `LLMTOP_STRATA_URL` oder `http://127.0.0.1:8080`; nur mit `--bench-backend strata` |
 | `--bench-judges` | verfügbare Judge-Quellen mit Status anzeigen (Ollama-Modelle, Agent-CLIs) |
 | `--bench-no-exec` | Code-Aufgaben nicht ausführen, nur Syntax prüfen |
@@ -471,6 +471,19 @@ Die Ergebniskennung erhält der Prüfprozess über stdin, und die gemeldete Zahl
 bestandener Tests wird auf die Testanzahl begrenzt. Das ist keine vollständige
 Isolation; `--bench-no-exec` prüft Code nur auf Syntax.
 
+## Strata-Anbindung
+
+Strata ist ein lokaler OpenAI-kompatibler Inferenzserver (ein Modell je laufendem Start, Key-geschützt).
+llmtop braucht dafür keine Pflege von Adresse oder Key:
+
+1. Ausdrücklich gesetzte Werte gewinnen: `--strata-url`, `LLMTOP_STRATA_URL`, `LLMTOP_STRATA_KEY` (Umgebung, `./.env`, `~/.config/llmtop/.env`).
+2. Fehlt etwas, fragt llmtop das offizielle `strata`-CLI (`strata launch --status --output json`, `strata launch --show-key --preset NAME`; 5 s Zeitlimit, 20 s im Speicher zwischengespeichert). So folgen Adresse und Key jedem Neustart. Wird ein gesetzter Key abgelehnt (etwa nach einem Neustart mit neuem Key), holt llmtop den aktuellen automatisch.
+3. Läuft nichts oder fehlt das CLI, zeigt die Oberfläche einen Hinweis („Strata lädt noch das Modell“, „Kein Strata-Key …“, „nicht erreichbar“).
+
+Der Key wird nie gespeichert oder geloggt. Strata hält nur dann einen festen Key, wenn der Start über ein gespeichertes Preset
+(`strata launch --preset NAME`) oder mit `--api-key`/`--api-key-env` erfolgt; ein Start ohne Preset erzeugt jedes Mal einen neuen Key.
+Für Open WebUI (Docker) trägt man unter Verbindungen → OpenAI-API `http://host.docker.internal:8080/v1` und diesen festen Key ein.
+
 ## Weboberfläche
 
 ```bash
@@ -724,6 +737,8 @@ kommen aus `.env` oder der Umgebung:
 | `LLMTOP_RUN_HISTORY_FILE` | Run-History-Datei überschreiben |
 | `LLMTOP_BENCH_FILE` | Benchmark-Datei überschreiben |
 | `LLMTOP_CODEX_BIN` | Pfad oder Name des Codex-CLI für den Judge (`--bench-judge codex`); gesetzt zählt nur dieser Eintrag, sonst PATH und übliche Orte |
+| `LLMTOP_STRATA_URL`, `LLMTOP_STRATA_KEY` | optional: Adresse und Key des Strata-Servers; ohne sie übernimmt llmtop beides vom laufenden `strata launch` |
+| `LLMTOP_STRATA_BIN` | Pfad oder Name des `strata`-CLI; gesetzt zählt nur dieser Eintrag, sonst PATH und übliche Orte |
 | `LLMTOP_OPEN_WEBUI_DB` | optionaler lesender Open-WebUI-Datenbank-Fallback |
 | `XDG_STATE_HOME` | Basisverzeichnis für llmtop-Zustandsdaten |
 | `OPEN_WEBUI_URL` | Open-WebUI-Adresse; wird beim Onboarding automatisch ermittelt |

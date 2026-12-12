@@ -457,11 +457,18 @@ class WebBench:
                     else llmtop_bench.DEFAULT_SECONDS_PER_TASK)
         notice = None
         if not strata_models:
-            notice = ("Keine Strata-Modelle gefunden. Läuft Strata (" + strata.host + ")? "
-                      + ("LLMTOP_STRATA_KEY fehlt." if not strata.api_key else "Key und Adresse prüfen."))
+            if strata.server_name and strata.server_ready is False:
+                notice = f"Strata lädt noch das Modell ({strata.server_name}); danach „neu einlesen“."
+            elif not strata.api_key:
+                notice = ("Kein Strata-Key: weder LLMTOP_STRATA_KEY gesetzt noch ein laufendes "
+                          "`strata launch` gefunden.")
+            else:
+                notice = f"Strata ({strata.host}) nicht erreichbar oder Key abgelehnt."
         # Ollama-Judges bewerten über den Ollama-Host, nicht über Strata.
         return {"backends": {"ollama": {"count": len(ollama_models), "notice": None},
-                             "strata": {"count": len(strata_models), "notice": notice}},
+                             "strata": {"count": len(strata_models), "notice": notice,
+                                        "key_source": strata.key_source,
+                                        "server": strata.server_name}},
                 "judge_models": [{"model": m["model"]} for m in ollama_models],
                 "models": installed, "judges": judge_sources_view(), "answer_limit": llmtop_bench.ANSWER_LIMIT,
                 "categories": llmtop_bench.CATEGORIES, "profiles": profiles,
@@ -503,7 +510,7 @@ class WebBench:
             tags[backend] = self._engine(backend).list_models()
             if not tags[backend]:
                 raise ValueError("Keine Modelle installiert oder Server nicht erreichbar"
-                                 + (" (Strata: LLMTOP_STRATA_KEY und Adresse prüfen)"
+                                 + (" (Strata: läuft `strata launch`? sonst LLMTOP_STRATA_KEY setzen)"
                                     if backend == "strata" else ""))
             known = [m["name"] for m in tags[backend]]
             unknown = [n for n in names if n not in known]

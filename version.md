@@ -17,6 +17,12 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.30 — 12.12.2026
+
+- Strata-Adresse und -Key werden automatisch erkannt: `strata launch --status --output json` und `strata launch --show-key --preset NAME` (Zeitlimit 5 s, 20 s Zwischenspeicher, `LLMTOP_STRATA_BIN`, PATH und übliche Orte). Ausdrücklich gesetzte Werte (`--strata-url`, `LLMTOP_STRATA_URL/KEY`, `.env`) behalten Vorrang; wird ein gesetzter Key abgelehnt, holt llmtop den aktuellen. Der Key bleibt nur im Arbeitsspeicher.
+- Weboberfläche: Hinweise bei leerer Strata-Liste unterscheiden „lädt noch“, „kein Key/kein laufendes Strata“ und „nicht erreichbar oder Key abgelehnt“; `GET /api/bench/options` nennt `key_source` und `server`.
+- Tests: kein echtes `strata`-CLI, keine echte `.env` (Tests laufen in einem leeren Arbeitsordner).
+
 ### 2.5.29 — 12.12.2026
 
 - Weboberfläche: Ollama- und Strata-Modelle stehen in einer Liste und lassen sich in einem Benchmark vergleichen. Die Quelle ist ein Filter („alle Quellen“, „nur Ollama“, „nur Strata“); die Auswahl bleibt beim Filterwechsel erhalten. Strata-Modelle tragen ein Kennzeichen in Modellliste, Ergebnistabelle und Sitzungsliste; `GET /api/bench/options` liefert `backends` (Anzahl, Hinweis) und je Modell `backend` und `key` (`strata::NAME`), `POST /api/bench/start` nimmt diese Schlüssel (reine Namen bleiben Ollama).

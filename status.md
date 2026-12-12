@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.29** · Stand 12.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.30** · Stand 12.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -115,6 +115,7 @@ Detail-Overlay stehen auch dort zur Verfügung.
 
 ## Weiterhin bekannte Grenzen
 
+- Strata-Erkennung: Adresse und Key kommen vom `strata`-CLI (`launch --status`/`--show-key`); ändert Strata diese Aufrufe, greift nur noch die manuelle Einstellung. Läuft der Server noch im Zustand „starting“, ist die Modellliste leer (Hinweis in der Weboberfläche, danach „neu einlesen“). Strata hält ein Modell je Start; ein Modellwechsel (`strata launch --preset … --restart`) bleibt Sache des Nutzers, llmtop startet oder stoppt Strata nicht.
 - Benchmark-Backend Strata (`--bench-backend strata`): Textmodus, Bench-TUI (`--bench --bench-backend strata`) und Weboberfläche (Modelle beider Quellen in einer Liste, Quelle als Filter, gemischte Läufe möglich; Adresse und Key kommen aus `LLMTOP_STRATA_URL`/`LLMTOP_STRATA_KEY`). Gemischte Läufe: Strata hält sein Modell dauerhaft im VRAM, Ollama-Modelle laufen daneben eventuell teilweise auf der CPU (Sitzungswarnung); gleichnamige Modelle beider Quellen werden in den Ergebnisansichten nicht getrennt. CLI und TUI laufen weiterhin mit genau einem Backend. Die Ergebnisansicht kennzeichnet das Backend noch nicht gesondert (die Sitzung speichert `backend`). Strata hat ein Modell je Server; der Benchmark lädt nichts, daher fehlen Ladezeit und VRAM-Anteil. Die Denkeinstellung (`think`) wird nicht gesendet; Denkmodelle brauchen bei Bedarf `--bench-num-predict`. Fähigkeiten (Werkzeuge) sind unbekannt und werden nicht vorab geprüft. Die Zeiten stammen aus dem `timings`-Feld des Servers; fehlt es, bleiben Tok/s `n/a`.
 - Profil `hard`: Die Aufgaben sind deutlich schwerer, aber weiterhin ein kleiner,
   deutschsprachiger Katalog; Kontamination ist nicht ausschließbar. Langkontext bis

@@ -1212,7 +1212,7 @@ class _MockOllama:
 def _bench_environment():
     names = ('LLMTOP_HISTORY_FILE', 'LLMTOP_RUN_FILE', 'LLMTOP_RUN_HISTORY_FILE', 'LLMTOP_BENCH_FILE',
              'LLMTOP_CODEX_BIN', 'LLMTOP_STRATA_URL', 'LLMTOP_STRATA_KEY', 'STRATA_API_KEY',
-             'XDG_CONFIG_HOME')
+             'XDG_CONFIG_HOME', 'LLMTOP_STRATA_BIN')
     saved = {name: os.environ.get(name) for name in names}
     with tempfile.TemporaryDirectory() as tmp:
         os.environ['LLMTOP_HISTORY_FILE'] = os.path.join(tmp, 'history.jsonl')
@@ -1223,11 +1223,15 @@ def _bench_environment():
         # Kein echter Strata-Server und kein echter Key des Rechners (weder Umgebung noch .env-Orte).
         os.environ['LLMTOP_STRATA_URL'] = 'http://127.0.0.1:9'
         os.environ['XDG_CONFIG_HOME'] = os.path.join(tmp, 'config')
+        os.environ['LLMTOP_STRATA_BIN'] = os.path.join(tmp, 'kein-strata')  # nie das echte strata-CLI
         os.environ.pop('LLMTOP_STRATA_KEY', None)
         os.environ.pop('STRATA_API_KEY', None)
+        previous_cwd = os.getcwd()
+        os.chdir(tmp)  # die echte .env des Projektstamms darf nicht mitgelesen werden
         try:
             yield Path(tmp)
         finally:
+            os.chdir(previous_cwd)
             for name, value in saved.items():
                 if value is None:
                     os.environ.pop(name, None)
@@ -3914,6 +3918,71 @@ def test_strata_settings_read_key_from_config_dotenv():
             os.chdir(old)
 
 
+def _fake_strata(directory, url, key='geheim', state='ready', name='modell-a'):
+    """Schreibt ein kleines `strata`-Skript, das `launch --status/--show-key` wie das echte beantwortet."""
+    path = Path(directory) / 'strata'
+    path.write_text(f"""#!{sys.executable}
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ['launch', '--status']:
+    print(json.dumps({{'schema_version': 1, 'ok': True, 'running': [
+        {{'name': {name!r}, 'state': {state!r}, 'url': {url!r}}}]}}))
+    print({name!r} + ': ' + {state!r} + ' at ' + {url!r})
+elif args[:2] == ['launch', '--show-key']:
+    if '--preset' in args and args[args.index('--preset') + 1] != {name!r}:
+        print('strata: There is no API key for that launch.', file=sys.stderr)
+        sys.exit(1)
+    print({key!r})
+else:
+    sys.exit(2)
+""")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_strata_discovery_reads_running_launch_through_cli():
+    with _bench_environment() as tmp:
+        assert llmtop_bench.discover_strata(refresh=True) == []  # kein CLI: keine Erkennung, kein Fehler
+        os.environ['LLMTOP_STRATA_BIN'] = _fake_strata(tmp, 'http://127.0.0.1:8123', state='starting')
+        os.environ.pop('LLMTOP_STRATA_URL')
+        found = llmtop_bench.discover_strata(refresh=True)
+        assert found == [{'name': 'modell-a', 'url': 'http://127.0.0.1:8123', 'key': 'geheim', 'ready': False}]
+        connection = llmtop_bench.strata_connection(refresh=True)
+        assert connection['url'] == 'http://127.0.0.1:8123' and connection['key'] == 'geheim'
+        assert connection['source'] == 'automatisch' and connection['server'] == 'modell-a'
+        assert connection['ready'] is False
+
+
+def test_strata_connection_prefers_explicit_settings_and_matches_url():
+    with _bench_environment() as tmp:
+        os.environ['LLMTOP_STRATA_BIN'] = _fake_strata(tmp, 'http://127.0.0.1:8123')
+        os.environ.pop('LLMTOP_STRATA_URL')
+        explicit = llmtop_bench.strata_connection('http://127.0.0.1:9', 'eigen')
+        assert (explicit['url'], explicit['key'], explicit['source']) == ('http://127.0.0.1:9', 'eigen', 'einstellung')
+        assert explicit['server'] is None  # vollständig gesetzt: kein CLI-Aufruf nötig
+        other = llmtop_bench.strata_connection('http://127.0.0.1:9', refresh=False)
+        assert other['key'] is None and other['source'] is None  # anderer Server: Key nicht übertragen
+        same = llmtop_bench.strata_connection('127.0.0.1:8123')
+        assert same['key'] == 'geheim' and same['source'] == 'automatisch'
+        os.environ['LLMTOP_STRATA_KEY'] = 'aus-umgebung'
+        mixed = llmtop_bench.strata_connection()
+        assert mixed['key'] == 'aus-umgebung' and mixed['url'] == 'http://127.0.0.1:8123'
+        assert mixed['source'] == 'einstellung'
+
+
+def test_strata_backend_recovers_from_stale_key_via_cli():
+    with _bench_environment() as tmp, _MockStrata() as mock:
+        os.environ['LLMTOP_STRATA_BIN'] = _fake_strata(tmp, mock.url)
+        os.environ['LLMTOP_STRATA_URL'] = mock.url
+        os.environ['LLMTOP_STRATA_KEY'] = 'alt-und-falsch'  # z. B. Key vor einem Neustart von Strata
+        backend = llmtop_bench.StrataBackend()
+        assert [m['name'] for m in backend.list_models()] == ['strata-test']
+        assert backend.api_key == 'geheim' and backend.key_source == 'automatisch'
+        os.environ['LLMTOP_STRATA_BIN'] = os.path.join(tmp, 'kein-strata')
+        stale = llmtop_bench.StrataBackend(mock.url, 'alt-und-falsch')
+        assert stale.list_models() == [] and stale.api_key == 'alt-und-falsch'
+
+
 def test_bench_cli_strata_without_key_does_not_start_and_ollama_session_has_no_backend():
     with _bench_environment(), _MockStrata() as mock:
         err = io.StringIO()
@@ -3945,7 +4014,8 @@ def test_web_bench_mixes_ollama_and_strata_models_in_one_session():
         strata_entry = by_key['strata::strata-test']
         assert strata_entry['backend'] == 'strata' and strata_entry['model'] == 'strata-test'
         assert strata_entry['family'] == 'qwen4' and strata_entry['context_length'] == 131072
-        assert options['backends']['strata'] == {'count': 1, 'notice': None}
+        assert options['backends']['strata']['count'] == 1 and options['backends']['strata']['notice'] is None
+        assert options['backends']['strata']['key_source'] == 'einstellung'
         assert [m['model'] for m in options['judge_models']] == ['gut:1b', 'judge:1b']
         assert call('/api/bench/start', {'models': ['strata::fehlt']})[0] == 400
         status, body = call('/api/bench/start', {'models': ['strata::strata-test', 'gut:1b'],

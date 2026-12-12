@@ -1951,15 +1951,114 @@ STRATA_DEFAULT_URL = "http://127.0.0.1:8080"
 BACKENDS = ("ollama", "strata")
 
 
-def strata_settings(url=None, key=None):
-    """Adresse und Key des Strata-Servers: Argument, Umgebung, `.env` (Key nie geloggt)."""
+STRATA_PROBE_TIMEOUT = 5.0   # Sekunden je Aufruf des strata-CLI
+STRATA_CACHE_SECONDS = 20.0
+_STRATA_LOCATIONS = ("~/.local/bin/strata", "/usr/local/bin/strata", "/opt/strata/bin/strata",
+                     "~/.strata/bin/strata")
+_strata_cache = {}
+
+
+def find_strata_binary():
+    """Pfad des strata-CLI: `LLMTOP_STRATA_BIN`, PATH, dann übliche Orte; sonst None."""
+    override = (os.environ.get("LLMTOP_STRATA_BIN")
+                or llmtop_metrics.read_dotenv().get("LLMTOP_STRATA_BIN") or "").strip()
+    if override:  # ausdrücklich gesetzt: nur dieser Eintrag zählt
+        path = os.path.expanduser(override) if os.sep in override else shutil.which(override)
+        return path if _executable_file(path) else None
+    found = shutil.which("strata")
+    if found:
+        return found
+    for path in _STRATA_LOCATIONS:
+        path = os.path.expanduser(path)
+        if _executable_file(path):
+            return path
+    return None
+
+
+def _first_json_object(text):
+    """Erstes JSON-Objekt eines Textes (Strata hängt der JSON-Ausgabe teils eine Textzeile an)."""
+    start = (text or "").find("{")
+    if start < 0:
+        return {}
+    try:
+        value, _end = json.JSONDecoder().raw_decode(text[start:])
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def discover_strata(refresh=False):
+    """Laufende Strata-Server samt Key über das offizielle CLI (nichts davon wird gespeichert).
+
+    `strata launch --status --output json` nennt Name und Adresse jedes laufenden Starts,
+    `strata launch --show-key --preset NAME` den zugehörigen Key. Rückgabe: Liste von
+    `{"name", "url", "key"}` (Key None bei Server ohne Key); leer, wenn das CLI fehlt,
+    nichts läuft oder ein Aufruf scheitert. Das Ergebnis wird kurz zwischengespeichert,
+    der Key bleibt nur im Arbeitsspeicher.
+    """
+    binary = find_strata_binary()
+    if not binary:
+        return []
+    hit = _strata_cache.get(binary)
+    if hit and not refresh and time.monotonic() - hit[0] < STRATA_CACHE_SECONDS:
+        return [dict(item) for item in hit[1]]
+
+    def call(*args):
+        try:
+            code, out, _err = _run_process([binary, *args], STRATA_PROBE_TIMEOUT)
+        except (_ProcessAborted, OSError) as exc:
+            log.debug("strata %s fehlgeschlagen: %s", " ".join(args), exc)
+            return None
+        return out if code == 0 else None
+
+    found = []
+    status = _first_json_object(call("launch", "--status", "--output", "json"))
+    running = [r for r in (status.get("running") or []) if isinstance(r, dict) and r.get("url")]
+    for item in running:
+        name = str(item.get("name") or "")
+        key = (call("launch", "--show-key", "--preset", name) if name else None)
+        if key is None and len(running) == 1:
+            key = call("launch", "--show-key")
+        key = (key or "").strip() or None
+        ready = item.get("state") in (None, "ready")
+        found.append({"name": name, "url": str(item["url"]), "key": key, "ready": ready})
+    found.sort(key=lambda r: not r["ready"])
+    _strata_cache[binary] = (time.monotonic(), found)
+    return [dict(item) for item in found]
+
+
+def strata_connection(url=None, key=None, refresh=False):
+    """Adresse, Key und Herkunft: Argument, Umgebung, `.env`, sonst das laufende Strata.
+
+    Ausdrücklich gesetzte Werte gewinnen; fehlt Adresse oder Key, ergänzt das strata-CLI
+    sie (bei gesetzter Adresse nur vom Server mit dieser Adresse). Herkunft des Keys:
+    `einstellung`, `automatisch` oder None. Der Key wird nie geloggt.
+    """
     dotenv = {}
     for path in reversed(llmtop_metrics.dotenv_candidates()):  # ./.env hat Vorrang vor ~/.config/llmtop/.env
         dotenv.update(llmtop_metrics.read_dotenv(path))
-    url = url or os.environ.get("LLMTOP_STRATA_URL") or dotenv.get("LLMTOP_STRATA_URL") or STRATA_DEFAULT_URL
-    key = (key or os.environ.get("LLMTOP_STRATA_KEY") or os.environ.get("STRATA_API_KEY")
-           or dotenv.get("LLMTOP_STRATA_KEY") or dotenv.get("STRATA_API_KEY") or None)
-    return llmtop_sources.normalize_host(url), key
+    set_url = url or os.environ.get("LLMTOP_STRATA_URL") or dotenv.get("LLMTOP_STRATA_URL") or None
+    set_key = (key or os.environ.get("LLMTOP_STRATA_KEY") or os.environ.get("STRATA_API_KEY")
+               or dotenv.get("LLMTOP_STRATA_KEY") or dotenv.get("STRATA_API_KEY") or None)
+    found, source = None, "einstellung" if set_key else None
+    if not (set_url and set_key) or refresh:
+        wanted = llmtop_sources.normalize_host(set_url) if set_url else None
+        for server in discover_strata(refresh):
+            if wanted is None or llmtop_sources.normalize_host(server["url"]) == wanted:
+                found = server
+                break
+    chosen_url = set_url or (found["url"] if found else STRATA_DEFAULT_URL)
+    chosen_key = (found["key"] if found and (refresh or not set_key) and found["key"] else set_key)
+    if found and chosen_key and chosen_key == found["key"] and chosen_key != set_key:
+        source = "automatisch"
+    return {"url": llmtop_sources.normalize_host(chosen_url), "key": chosen_key, "source": source,
+            "server": found["name"] if found else None, "ready": found["ready"] if found else None}
+
+
+def strata_settings(url=None, key=None):
+    """Adresse und Key des Strata-Servers (siehe `strata_connection`)."""
+    connection = strata_connection(url, key)
+    return connection["url"], connection["key"]
 
 
 def _openai_messages(messages):
@@ -2027,16 +2126,35 @@ class StrataBackend:
     api = "openai"
 
     def __init__(self, host=None, api_key=None):
-        self.host, self.api_key = strata_settings(host, api_key)
+        self._given = (host, api_key)
+        connection = strata_connection(host, api_key)
+        self.host, self.api_key = connection["url"], connection["key"]
+        self.key_source, self.server_name = connection["source"], connection["server"]
+        self.server_ready = connection["ready"]
 
-    def _get(self, path):
+    def _get(self, path, retry=True):
         request = urllib.request.Request(
             self.host + path, headers={"Authorization": "Bearer " + self.api_key} if self.api_key else {})
-        with urllib.request.urlopen(request, timeout=5.0) as response:
-            data = json.loads(response.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(request, timeout=5.0) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and retry and self._refresh_key():
+                return self._get(path, retry=False)  # Key hat sich beim Neustart von Strata geändert
+            raise
         if not isinstance(data, dict):
             raise ValueError(f"{path} liefert kein JSON-Objekt")
         return data
+
+    def _refresh_key(self):
+        """Holt nach einem abgelehnten Key den aktuellen vom laufenden Strata; True bei neuem Key."""
+        connection = strata_connection(self._given[0], None, refresh=True)
+        if connection["key"] and connection["key"] != self.api_key:
+            self.host, self.api_key = connection["url"], connection["key"]
+            self.key_source, self.server_name = connection["source"], connection["server"]
+            self.server_ready = connection["ready"]
+            return True
+        return False
 
     def list_models(self):
         try:
@@ -3166,7 +3284,7 @@ def resolve_models(requested, installed):
     names = [m["name"] for m in installed]
     if not names:
         raise ValueError("Keine Modelle installiert oder Server nicht erreichbar "
-                         "(Strata: Adresse und LLMTOP_STRATA_KEY prüfen)")
+                         "(Strata: läuft `strata launch`? sonst LLMTOP_STRATA_KEY setzen)")
     if requested is None or not requested.strip():
         raise ValueError("--bench benötigt --bench-models (z. B. a:1b,b:2b oder all)")
     if requested.strip().lower() == "all":
