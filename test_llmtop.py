@@ -3889,6 +3889,25 @@ def test_bench_runner_with_strata_backend():
         assert 'Bearer' not in json.dumps(session) and 'geheim' not in json.dumps(session)
 
 
+def test_strata_settings_read_key_from_config_dotenv():
+    with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as cwd:
+        config = Path(home) / 'llmtop'
+        config.mkdir()
+        (config / '.env').write_text('LLMTOP_STRATA_KEY=aus-config\nLLMTOP_STRATA_URL=127.0.0.1:9999\n')
+        old = os.getcwd()
+        os.environ['XDG_CONFIG_HOME'] = home
+        os.environ.pop('LLMTOP_STRATA_KEY', None)
+        os.environ.pop('STRATA_API_KEY', None)
+        os.environ.pop('LLMTOP_STRATA_URL', None)
+        try:
+            os.chdir(cwd)
+            assert llmtop_bench.strata_settings() == ('http://127.0.0.1:9999', 'aus-config')
+            Path('.env').write_text('LLMTOP_STRATA_KEY=lokal\n')
+            assert llmtop_bench.strata_settings()[1] == 'lokal'
+        finally:
+            os.chdir(old)
+
+
 def test_bench_cli_strata_without_key_does_not_start_and_ollama_session_has_no_backend():
     with _bench_environment(), _MockStrata() as mock:
         err = io.StringIO()

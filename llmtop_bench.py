@@ -1953,7 +1953,9 @@ BACKENDS = ("ollama", "strata")
 
 def strata_settings(url=None, key=None):
     """Adresse und Key des Strata-Servers: Argument, Umgebung, `.env` (Key nie geloggt)."""
-    dotenv = llmtop_metrics.read_dotenv()
+    dotenv = {}
+    for path in reversed(llmtop_metrics.dotenv_candidates()):  # ./.env hat Vorrang vor ~/.config/llmtop/.env
+        dotenv.update(llmtop_metrics.read_dotenv(path))
     url = url or os.environ.get("LLMTOP_STRATA_URL") or dotenv.get("LLMTOP_STRATA_URL") or STRATA_DEFAULT_URL
     key = (key or os.environ.get("LLMTOP_STRATA_KEY") or os.environ.get("STRATA_API_KEY")
            or dotenv.get("LLMTOP_STRATA_KEY") or dotenv.get("STRATA_API_KEY") or None)

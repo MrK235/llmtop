@@ -17,6 +17,10 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.28 — 12.12.2026
+
+- Strata-Key und -Adresse werden wie die übrigen `.env`-Werte auch aus `~/.config/llmtop/.env` gelesen (`./.env` hat Vorrang), nicht mehr nur aus dem aktuellen Ordner; so findet auch eine installierte Version (`/usr/lib/llmtop`, Start aus beliebigem Ordner) den Key. Eine ältere installierte Version zeigt die Strata-Auswahl nicht: nach dem Update neu starten.
+
 ### 2.5.27 — 12.12.2026
 
 - Strata-Backend jetzt auch in der Bench-TUI (`--bench --bench-backend strata` ohne Textmodus-Zwang; Kopfzeile „● Strata“) und in der Weboberfläche (Auswahl Ollama/Strata im Reiter „Neuer Lauf“, `GET /api/bench/options?backend=strata`, `backend` im Startauftrag).
