@@ -1221,6 +1221,20 @@ def make_handler(app):
                 elif path == "/api/bench/sessions":
                     sessions = llmtop_bench.load_sessions(app.bench.store_path)
                     self._json(200, {"sessions": [session_summary(s) for s in reversed(sessions)]})
+                elif path.startswith("/api/bench/export/"):
+                    ref = urllib.parse.unquote(path.rsplit("/", 1)[1])
+                    fmt = (query.get("format") or ["json"])[0]
+                    detail = (query.get("detail") or ["0"])[0] == "1"
+                    answers = (query.get("answers") or ["0"])[0] == "1"
+                    try:
+                        session = llmtop_bench.find_session(llmtop_bench.load_sessions(app.bench.store_path), ref)
+                        text = llmtop_bench.export_session(session, fmt, detail, answers)
+                    except ValueError as exc:
+                        self._json(404 if "nicht gefunden" in str(exc) else 400, {"error": str(exc)})
+                        return
+                    name = llmtop_bench.export_filename(session, fmt, detail, answers)
+                    self._send(200, text, "text/csv; charset=utf-8" if fmt == "csv" else "application/json; charset=utf-8",
+                               extra_headers={"Content-Disposition": f'attachment; filename="{name}"'})
                 elif path.startswith("/api/bench/sessions/"):
                     ref = urllib.parse.unquote(path.rsplit("/", 1)[1])
                     sessions = llmtop_bench.load_sessions(app.bench.store_path)
@@ -1409,6 +1423,7 @@ nav kbd{font-family:var(--mono);font-size:11px;color:var(--faint);margin-left:6p
 @keyframes pulse{50%{opacity:.35}}
 .iconbtn{background:none;border:1px solid var(--line);border-radius:4px;padding:3px 8px;cursor:pointer;color:var(--dim)}
 .iconbtn:hover{color:var(--text);border-color:var(--line2)}
+a.iconbtn{text-decoration:none;display:inline-block;font-size:12px}
 main{max-width:var(--page-max);margin:0 auto;padding:20px var(--gutter)}
 /* Panels */
 .grid{display:grid;gap:16px}
@@ -2706,7 +2721,7 @@ function renderResult() {
   const custom = (S.bench.sessions.find(x => x.bench_id === s.bench_id) || {}).custom_settings;
   $("#bench-result").innerHTML = `<div class="grid g-result${heat ? " with-heat" : ""}">
    <div class="panel"><div class="ph"><h2>Ergebnis</h2><span class="sub">${esc(String(s.bench_id).slice(0, 8))}</span>
-     <span class="right"><span class="hint">${prev}</span><button class="iconbtn" id="apply-session" title="Modelle, Aufgaben und Parameter in einen neuen Lauf übernehmen">Einstellungen übernehmen</button></span></div>
+     <span class="right"><span class="hint">${prev}</span><span class="exports" role="group" aria-label="Export"><a class="iconbtn" href="/api/bench/export/${encodeURIComponent(s.bench_id)}?format=csv" download title="Eine Zeile je Modell (CSV)">CSV</a> <a class="iconbtn" href="/api/bench/export/${encodeURIComponent(s.bench_id)}?format=csv&detail=1" download title="Eine Zeile je Aufgabe (CSV, ohne Antworten)">CSV Aufgaben</a> <a class="iconbtn" href="/api/bench/export/${encodeURIComponent(s.bench_id)}?format=csv&answers=1" download title="Eine Zeile je Aufgabe mit der gespeicherten (gekürzten) Antwort (CSV)">CSV Antworten</a> <a class="iconbtn" href="/api/bench/export/${encodeURIComponent(s.bench_id)}?format=json" download title="Vollständige Sitzung inkl. gekürzter Antworten (JSON)">JSON</a></span> <button class="iconbtn" id="apply-session" title="Modelle, Aufgaben und Parameter in einen neuen Lauf übernehmen">Einstellungen übernehmen</button></span></div>
     <div class="kpis">${meta.map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v" style="font-size:13px">${esc(v)}</div></div>`).join("")}</div>
     <div class="pb hint mono" style="border-bottom:1px solid var(--line)">Modellparameter: ${esc(settingsText(opt)) || "–"}${custom ? ` <span class="cap" style="color:var(--cyan)">angepasst</span>` : ""}</div>
     ${warn ? `<div class="pb">${warn}</div>` : ""}

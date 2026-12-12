@@ -17,6 +17,11 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.33 — 12.12.2026
+
+- Benchmark-Export: `llmtop --bench-export ID|last [--bench-format csv|json] [--bench-detail] [--bench-answers] [--bench-out DATEI]`. JSON ist die vollständige gespeicherte Sitzung (inkl. der auf 2 000 Zeichen gekürzten Antworten); CSV hat eine Zeile je Modell (Kennzahlen, Kategorien), mit `--bench-detail` je Aufgabe, mit `--bench-answers` zusätzlich die Antwort als Spalte. Texte mit `=`, `+`, `-`, `@` am Anfang werden gegen Formelauswertung geschützt.
+- Bench-TUI: Taste `e` in der Ergebnisansicht schreibt CSV (Modelle, Aufgaben, Antworten) und JSON (Modus 0600) ins Arbeitsverzeichnis. Weboberfläche: Download-Knöpfe „CSV“, „CSV Aufgaben“, „CSV Antworten“, „JSON“ im Ergebnis (`GET /api/bench/export/ID?format=&detail=&answers=`).
+
 ### 2.5.32 — 12.12.2026
 
 - Laufende Strata-Modelle erscheinen wie geladene Ollama-Modelle unter „Geladene Modelle“ in TUI und Weboberfläche: Preset-Name, Familie, Quantisierung, Kontext, KV-Format, RAM und VRAM (neue Funktion `collect_strata()` in `llmtop_strata.py`, eigener Thread, `strata launch --status` höchstens alle 5 s). RAM/VRAM stammen aus dem Prozessbaum des Strata-Ports (`/proc`, `nvidia-smi --query-compute-apps`, ersatzweise DRM-fdinfo); ohne Messung `VRAM n/a`. Die Anzeige funktioniert auch bei nicht erreichbarem Ollama.

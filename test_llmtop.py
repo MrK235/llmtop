@@ -1692,6 +1692,53 @@ def _bench_session():
             'models': [model('a:1b', 60.0, 80.0), model('b:2b', 90.0, 30.0), model('c:3b', None, None)]}
 
 
+def test_bench_export_csv_and_json():
+    import csv as csv_module
+    import io
+    session = _bench_session()
+    session['models'][0]['model'] = '=SUMME(1)'  # Formel-Einschleusung in Tabellenkalkulationen
+    rows = list(csv_module.DictReader(io.StringIO(llmtop_bench.export_session(session, 'csv'))))
+    assert [r['modell'] for r in rows] == ["'=SUMME(1)", 'b:2b', 'c:3b']
+    assert rows[1]['quality'] == '90.0' and rows[1]['decode_tps_med'] == '30.0' and rows[1]['kat_rechnen'] == '90.0'
+    assert rows[2]['quality'] == '' and rows[0]['sitzung'] == 'new-1' and rows[0]['profil'] == 'quick'
+    tasks = list(csv_module.DictReader(io.StringIO(llmtop_bench.export_session(session, 'csv', True))))
+    assert len(tasks) == 3 and tasks[1]['aufgabe'] == 'rechnen.1' and tasks[1]['decode_tps'] == '30.0'
+    assert 'Antwort' not in llmtop_bench.export_session(session, 'csv', True)  # CSV ohne Antworten
+    session['models'][1]['tasks'][0]['answer'] = 'Zeile 1\nZeile 2'
+    with_answers = list(csv_module.DictReader(io.StringIO(llmtop_bench.export_session(session, 'csv', answers=True))))
+    assert len(with_answers) == 3 and with_answers[1]['antwort'] == 'Zeile 1\nZeile 2' and with_answers[0]['antwort'] == 'Antwort'
+    data = json.loads(llmtop_bench.export_session(session, 'json'))
+    assert data['bench_id'] == 'new-1' and data['models'][1]['tasks'][0]['answer'] == 'Zeile 1\nZeile 2'
+    try:
+        llmtop_bench.export_session(session, 'xml')
+        assert False
+    except ValueError:
+        pass
+    with tempfile.TemporaryDirectory() as tmp:
+        path = llmtop_bench.write_export(session, 'csv', True, tmp)
+        assert path.endswith('-aufgaben.csv') and os.stat(path).st_mode & 0o777 == 0o600
+        assert json.loads(Path(llmtop_bench.write_export(session, 'json', False, tmp)).read_text())['bench_id'] == 'new-1'
+
+
+def test_bench_export_cli_and_web():
+    with _bench_environment() as tmp, _MockOllama({'gut:1b': 'good'}) as mock, _web_server(mock.url) as web:
+        llmtop_bench.save_session(_bench_session())
+        out, err = io.StringIO(), io.StringIO()
+        assert llmtop_bench.cli_export('new', 'csv', out=out, err=err) == 0 and out.getvalue().startswith('sitzung,')
+        target = os.path.join(tmp, 'out.json')
+        assert llmtop_bench.cli_export('last', 'json', output=target, err=err) == 0
+        assert json.loads(Path(target).read_text())['bench_id'] == 'new-1'
+        assert llmtop_bench.cli_export('zzz', 'csv', err=err) == 1
+        status, body = web['call']('/api/bench/export/new-1?format=csv&detail=1')
+        assert status == 200 and body.startswith('sitzung,') and 'aufgabe' in body.splitlines()[0]
+        status, body = web['call']('/api/bench/export/new-1?format=csv&answers=1')
+        assert status == 200 and 'antwort' in body.splitlines()[0] and 'Antwort' in body
+        status, body = web['call']('/api/bench/export/new-1?format=json')
+        assert status == 200 and body['bench_id'] == 'new-1'
+        assert web['call']('/api/bench/export/new-1?format=xml')[0] == 400
+        assert web['call']('/api/bench/export/zzz')[0] == 404
+
+
 def test_bench_select_keys_and_validation():
     state = _bench_state(models='a:1b,zzz:9b', categories=['rechnen', 'code'], profile='full', repeat=2)
     assert state['selected'] == {'a:1b'} and state['categories'] == ['rechnen', 'code']

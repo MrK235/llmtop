@@ -6,9 +6,11 @@ abgeschottete Codeausführung und die Score-Aggregation. Es importiert weder
 curses noch Ollama-Zugriffe.
 """
 import ast
+import csv
 import curses
 import glob
 import hashlib
+import io
 import json
 import logging
 import os
@@ -3136,6 +3138,131 @@ def format_results(session, detail=False):
     return lines
 
 
+# ------------------------------------------------------------------ Export --
+# CSV (je Modell oder je Aufgabe) und JSON (vollständige Sitzung) für Tabellenkalkulation
+# und Auswertung. Die Daten stammen unverändert aus bench.jsonl; CSV enthält keine Antworten.
+
+EXPORT_FORMATS = ("csv", "json")
+_SUMMARY_FIELDS = ("quality", "judge", "decode_tps_med", "ttft_med_s", "prefill_tps_med",
+                   "j_per_1k_out_med", "gpu_power_med_w", "cpu_power_med_w", "gpu_temp_max_c",
+                   "cpu_temp_max_c", "energy_wh", "quality_per_wh", "quality_per_s", "wall_s",
+                   "tasks_run", "tasks_scored")
+_TASK_METRICS = ("prompt_tokens", "output_tokens", "decode_tps", "prefill_tps", "first_token_duration_s",
+                 "wall_s", "energy_j", "j_per_1k_out", "cpu_mean_pct", "gpu_util_mean_pct",
+                 "gpu_power_mean_w", "cpu_power_mean_w", "temp_max_c", "cpu_temp_max_c", "vram_peak_mb")
+
+
+def _csv_cell(value, keep_lines=False):
+    """Zelle für CSV: Zahlen unverändert, Texte gegen Formelauswertung in Tabellenkalkulationen geschützt."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "ja" if value else "nein"
+    if isinstance(value, str):
+        value = value.replace("\r", "").strip() if keep_lines else " ".join(value.split())
+        return "'" + value if value[:1] in ("=", "+", "-", "@") else value
+    return value
+
+
+def _model_categories(model):
+    return _summary(model).get("categories") or (model.get("scores") or {}).get("categories") or {}
+
+
+def _session_categories(models):
+    return [c for c in CATEGORIES if any(c in _model_categories(m) for m in models)]
+
+
+def export_session_csv(session, detail=False, answers=False):
+    """CSV einer Sitzung: eine Zeile je Modell, mit `detail` eine Zeile je Aufgabe und Wiederholung.
+
+    `answers` (nur mit `detail`) fügt die gespeicherten, gekürzten Antworten als Spalte `antwort` an.
+    """
+    suite = session.get("suite") or {}
+    models = [m for m in session.get("models", []) if isinstance(m, dict)]
+    base = ["sitzung", "gestartet", "profil"]
+    base_values = [str(session.get("bench_id", ""))[:8], session.get("started_at"), suite.get("profile")]
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    if detail:
+        writer.writerow(base + ["modell", "backend", "aufgabe", "kategorie", "wiederholung", "score",
+                                "judge", "pruefung", "fehler", "tokenlimit"] + list(_TASK_METRICS)
+                        + (["antwort"] if answers else []))
+        for model in models:
+            backend = model.get("backend") or session.get("backend")
+            for task in model.get("tasks", []):
+                metrics = task.get("metrics") or {}
+                judge = task.get("judge") if isinstance(task.get("judge"), dict) else {}
+                writer.writerow([_csv_cell(v) for v in base_values + [
+                    model.get("model"), backend, task.get("task_id"), task.get("category"), task.get("rep", 1),
+                    task.get("score"), judge.get("score"), task.get("check"),
+                    task.get("error") or task.get("judge_error"), task.get("truncated")]
+                    + [metrics.get(key) for key in _TASK_METRICS]]
+                    + ([_csv_cell(task.get("answer"), keep_lines=True)] if answers else []))
+        return out.getvalue()
+    categories = _session_categories(models)
+    writer.writerow(base + ["modell", "backend", "parameter", "quantisierung", "status", "ladezeit_s",
+                            "vram_spitze_mb", "gpu_anteil_pct"] + list(_SUMMARY_FIELDS)
+                    + ["kat_" + c for c in categories])
+    for model in models:
+        summary = _summary(model)
+        cats = _model_categories(model)
+        writer.writerow([_csv_cell(v) for v in base_values + [
+            model.get("model"), model.get("backend") or session.get("backend"), model.get("params"),
+            model.get("quant"), model.get("status"), (model.get("cold") or {}).get("load_s"),
+            model.get("vram_peak_mb"), model.get("offload_gpu_pct")]
+            + [summary.get(key) for key in _SUMMARY_FIELDS]
+            + [None if cats.get(c) is None else round(cats[c] * 100, 1) for c in categories]])
+    return out.getvalue()
+
+
+def export_session(session, fmt="json", detail=False, answers=False):
+    """Sitzung als Text im Format `csv` oder `json`; sonst ValueError (JSON enthält die Antworten immer)."""
+    if fmt == "csv":
+        return export_session_csv(session, detail or answers, answers)
+    if fmt == "json":
+        return json.dumps(session, ensure_ascii=False, indent=2) + "\n"
+    raise ValueError(f"Unbekanntes Exportformat {fmt!r} (csv oder json)")
+
+
+def export_filename(session, fmt, detail=False, answers=False):
+    stamp = re.sub(r"[^0-9]", "", str(session.get("started_at") or ""))[:12]
+    return f"llmtop-bench-{stamp}-{str(session.get('bench_id', ''))[:8]}{'-antworten' if answers and fmt == 'csv' else '-aufgaben' if detail and fmt == 'csv' else ''}.{fmt}"
+
+
+def write_export(session, fmt, detail=False, directory=None, answers=False):
+    """Schreibt den Export (0600) in `directory` (Standard: Arbeitsverzeichnis); Rückgabe: Pfad."""
+    path = os.path.join(directory or os.getcwd(), export_filename(session, fmt, detail, answers))
+    text = export_session(session, fmt, detail, answers)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+        handle.write(text)
+    return path
+
+
+def cli_export(ref, fmt="json", detail=False, output=None, out=None, err=None, answers=False):
+    """`--bench-export`: Sitzung auf stdout oder in eine Datei ausgeben."""
+    try:
+        session = find_session(load_sessions(), ref)
+        text = export_session(session, fmt, detail, answers)
+    except ValueError as exc:
+        print(str(exc), file=err or sys.stderr)
+        return 1
+    if output:
+        try:
+            with open(output, "w", encoding="utf-8", newline="") as handle:
+                handle.write(text)
+        except OSError as exc:
+            print(f"Export nicht schreibbar: {exc}", file=err or sys.stderr)
+            return 1
+        print(f"Exportiert: {output}", file=err or sys.stderr)
+    else:
+        try:
+            (out or sys.stdout).write(text)
+        except BrokenPipeError:  # z. B. `| head`
+            pass
+    return 0
+
+
 def format_session_list(sessions):
     """Eine Zeile je Sitzung, neueste zuerst."""
     if not sessions:
@@ -3721,6 +3848,13 @@ def handle_result_key(state, key):
             state["compare"] = True
         else:
             state["message"] = "Keine frühere Sitzung mit gleicher Suite vorhanden"
+    elif key in (ord("e"), ord("E")):
+        try:
+            paths = [write_export(session, "csv"), write_export(session, "csv", True),
+                     write_export(session, "csv", True, answers=True), write_export(session, "json")]
+            state["message"] = "Exportiert: " + ", ".join(os.path.basename(p) for p in paths) + " (Arbeitsverzeichnis)"
+        except OSError as exc:
+            state["message"] = f"Export fehlgeschlagen: {exc}"
     elif key in KEY_ENTER_CODES and models:
         state["overlay"] = models[state["result_cursor"]]["model"]
         state["overlay_offset"] = 0
@@ -3824,7 +3958,7 @@ SELECT_FOOTER = (("Leertaste", "wählen", 0), ("Enter", "Start", 0), ("q", None,
                  ("Tab", "Bereich", 1), ("p", "Profil", 2), ("+/-", "Wdh.", 2), ("j", "Judge", 2),
                  ("a", "alle", 3), ("e", "Code", 3), ("l", "Sitzungen", 3), ("r", "neu suchen", 4))
 RESULT_FOOTER = (("↑↓", "Modell", 1), ("Enter", "Details", 0), ("Tab/s", "sortieren", 2),
-                 ("v", "Vergleich", 2), ("l", "Sitzungen", 1), ("n", "neu", 1), ("q", None, 0), ("h", "Hilfe", 0))
+                 ("v", "Vergleich", 2), ("e", "Export", 2), ("l", "Sitzungen", 1), ("n", "neu", 1), ("q", None, 0), ("h", "Hilfe", 0))
 HELP_LINES = {
     "select": (("Leertaste", "Modell bzw. Kategorie an/aus"), ("Tab", "zwischen Modellen und Kategorien"),
                ("↑↓ Bild Pos1 Ende", "Cursor bewegen"), ("a", "alle Modelle an/aus"), ("p", "Profil quick/full/hard"),
@@ -3833,7 +3967,8 @@ HELP_LINES = {
                ("r", "Modelle neu einlesen"), ("l", "gespeicherte Sitzungen"), ("Enter", "Benchmark starten"),
                ("q", "zurück bzw. beenden")),
     "result": (("↑↓", "Modell wählen"), ("Enter", "Modell-Details"), ("Tab/Shift-Tab", "Sortierspalte"),
-               ("s", "Sortierrichtung"), ("v", "Vergleich mit voriger Sitzung"), ("l", "gespeicherte Sitzungen"),
+               ("s", "Sortierrichtung"), ("v", "Vergleich mit voriger Sitzung"),
+               ("e", "Export als CSV (Modelle, Aufgaben, Antworten) und JSON ins Arbeitsverzeichnis"), ("l", "gespeicherte Sitzungen"),
                ("n", "neuer Lauf"), ("Esc", "Details schließen"), ("q", "zurück bzw. beenden")),
 }
 

@@ -10,7 +10,7 @@ import subprocess
 import sys
 import urllib.error
 
-VERSION = "2.5.32"  # Single Source of Truth; History in version.md
+VERSION = "2.5.33"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -224,9 +224,19 @@ def main(argv=None):
     request_group.add_argument("--bench", action="store_true", help="Benchmark für lokale Ollama-Modelle ausführen")
     request_group.add_argument("--bench-list", action="store_true", help="gespeicherte Benchmark-Sitzungen auflisten")
     request_group.add_argument("--bench-show", metavar="ID", help="Ergebnisbericht einer Sitzung ('last' oder ID-Präfix)")
+    request_group.add_argument("--bench-export", metavar="ID",
+                               help="Ergebnisse einer Sitzung ('last' oder ID-Präfix) als CSV oder JSON ausgeben")
     request_group.add_argument("--bench-rejudge", metavar="ID", help="gespeicherte Antworten einer Sitzung nachträglich mit --bench-judge bewerten")
     request_group.add_argument("--bench-judges", action="store_true", help="verfügbare Judge-Quellen anzeigen (Ollama-Modelle und Agent-CLIs wie Codex)")
     request_group.add_argument("--web", action="store_true", help="lokale Weboberfläche mit Monitor, Runs, Benchmark und Ollama-Verwaltung starten")
+    ap.add_argument("--bench-format", choices=("csv", "json"), metavar="{csv,json}",
+                    help="Format für --bench-export: json (vollständige Sitzung, Standard) oder csv (je Modell)")
+    ap.add_argument("--bench-detail", action="store_true",
+                    help="mit --bench-export --bench-format csv: eine Zeile je Aufgabe statt je Modell")
+    ap.add_argument("--bench-answers", action="store_true",
+                    help="mit --bench-export --bench-format csv: gespeicherte (gekürzte) Antworten als Spalte je Aufgabe; "
+                         "JSON enthält sie immer")
+    ap.add_argument("--bench-out", metavar="DATEI", help="Ausgabedatei für --bench-export (Standard: stdout)")
     ap.add_argument("--bench-judge", metavar="QUELLE",
                     help="Judge für offene Aufgaben (getrennt von der Qualität): Ollama-Modell oder lokal "
                          "installiertes Agent-CLI, z. B. codex oder codex:MODELL (extern, siehe --bench-judges)")
@@ -285,6 +295,10 @@ def main(argv=None):
     bench_options = (args.bench_models, args.bench_categories, args.bench_profile, args.bench_repeat,
                      args.bench_no_exec or None, args.bench_cooldown, args.bench_think,
                      args.bench_num_predict, args.bench_preset, args.bench_backend, args.strata_url)
+    if (args.bench_format or args.bench_detail or args.bench_answers or args.bench_out) and not args.bench_export:
+        ap.error("--bench-format, --bench-detail, --bench-answers und --bench-out sind nur mit --bench-export möglich")
+    if (args.bench_detail or args.bench_answers) and (args.bench_format or "json") != "csv":
+        ap.error("--bench-detail und --bench-answers gelten nur mit --bench-format csv")
     if args.bench_judge is not None and not (args.bench or args.bench_rejudge):
         ap.error("--bench-judge ist nur mit --bench oder --bench-rejudge möglich")
     if any(option is not None for option in bench_options) and not args.bench:
@@ -308,7 +322,7 @@ def main(argv=None):
         ap.error("--bench-cooldown muss zwischen 0 und 3600 Sekunden liegen")
     is_tui = not (args.install_open_webui_adapter or args.install_hermes_adapter or args.collector or args.emit
                   or args.chat or args.generate or args.once or args.rapl_helper
-                  or args.bench or args.bench_list or args.bench_show or args.bench_rejudge
+                  or args.bench or args.bench_list or args.bench_show or args.bench_export or args.bench_rejudge
                   or args.bench_judges or args.web or args.strata_gateway
                   or args.setup or args.discover or args.reset_setup)
     bench_interactive = bool(args.bench and not args.once and sys.stdin.isatty() and sys.stdout.isatty())
@@ -412,7 +426,8 @@ def main(argv=None):
     if args.web:
         return run_web(host, args.web_bind, args.web_port, not args.no_nvidia, args.energy_rapl_sudo,
                        args.web_allow_host or ())
-    if args.bench_list or args.bench_show or args.bench or args.bench_rejudge or args.bench_judges:
+    if (args.bench_list or args.bench_show or args.bench_export or args.bench or args.bench_rejudge
+            or args.bench_judges):
         import llmtop_bench
         if args.bench_judges:
             return llmtop_bench.cli_judges(host)
@@ -420,6 +435,9 @@ def main(argv=None):
             return llmtop_bench.cli_list()
         if args.bench_show:
             return llmtop_bench.cli_show(args.bench_show)
+        if args.bench_export:
+            return llmtop_bench.cli_export(args.bench_export, args.bench_format or "json",
+                                           args.bench_detail, args.bench_out, answers=args.bench_answers)
         if args.bench_rejudge:
             return llmtop_bench.cli_rejudge(host, args.bench_rejudge, args.bench_judge)
         categories = ([c.strip() for c in args.bench_categories.split(",") if c.strip()]

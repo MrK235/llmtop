@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.32** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.33** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.32_all.deb
+sudo apt install ./llmtop_2.5.33_all.deb
 llmtop --version
 ```
 
@@ -99,6 +99,7 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--bench-num-predict N` | Ausgabelimit in Tokens für alle Aufgaben (1–131072); Standard je Aufgabe. Ohne Angabe erhalten Denkmodelle automatisch 4096 Tokens Reserve für den Denkblock |
 | `--bench-list` | gespeicherte Benchmark-Sitzungen auflisten |
 | `--bench-show ID` | Bericht einer Sitzung ausgeben (`last` oder ID-Präfix) |
+| `--bench-export ID` | Sitzung als Datei exportieren; `--bench-format csv\|json` (Standard json: vollständige Sitzung inkl. gekürzter Antworten; csv: eine Zeile je Modell), `--bench-detail` (csv je Aufgabe), `--bench-answers` (csv je Aufgabe mit Antwort-Spalte), `--bench-out DATEI` (Standard stdout). In der Bench-TUI schreibt `e` alle Varianten ins Arbeitsverzeichnis, die Weboberfläche bietet Download-Knöpfe |
 | `--bench-rejudge ID` | gespeicherte Antworten nachträglich mit `--bench-judge` bewerten |
 | `--web` | lokale Weboberfläche mit Monitor, Runs, Benchmark und Ollama-Verwaltung starten (siehe [Weboberfläche](#weboberfläche)) |
 | `--web-bind ADRESSE` | Bind-Adresse der Weboberfläche; Standard `127.0.0.1` |
@@ -299,6 +300,7 @@ python3 llmtop.py --bench-judges                                    # Judge-Quel
 python3 llmtop.py --bench --bench-backend strata --bench-models all  # laufendes Strata-Modell (Key in .env)
 python3 llmtop.py --bench-list
 python3 llmtop.py --bench-show last
+python3 llmtop.py --bench-export last --bench-format csv --bench-out ergebnis.csv
 ```
 
 Mit einem Terminal öffnet `--bench` die eigene Ansicht; aus der laufenden TUI
