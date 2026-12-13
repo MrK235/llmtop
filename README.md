@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.36** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.37** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -59,10 +59,10 @@ die beim Onboarding gewählte Adresse aus `config.json`, sonst
 Zu jedem Release liegt auf GitHub ein `llmtop_<Version>_all.deb`. Es enthält
 ausschließlich Projektdateien (Python-Module, die Adapter für Open WebUI, Pi und
 Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
-legt den Befehl `llmtop` an; als Abhängigkeit genügt `python3` (ab 3.9).
+legt den Befehl `llmtop` an und trägt zwei Starter mit Symbol ins Anwendungsmenü ein: **llmtop TUI** (öffnet die Terminal-Ansicht im Terminal) und **llmtop Web** (startet `llmtop --web --web-open` im Terminal und öffnet die Oberfläche im Browser; läuft sie schon, wird nur der Browser geöffnet; das Terminal zu schließen beendet den Server). Als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.36_all.deb
+sudo apt install ./llmtop_2.5.37_all.deb
 llmtop --version
 ```
 
@@ -103,6 +103,7 @@ installiert; Konfiguration und Zustand liegen wie gewohnt unter
 | `--bench-rejudge ID` | gespeicherte Antworten nachträglich mit `--bench-judge` bewerten |
 | `--web` | lokale Weboberfläche mit Monitor, Runs, Benchmark und Ollama-Verwaltung starten (siehe [Weboberfläche](#weboberfläche)) |
 | `--web-bind ADRESSE` | Bind-Adresse der Weboberfläche; Standard `127.0.0.1` |
+| `--web-open` | nur mit `--web`: die Oberfläche nach dem Start im Standardbrowser öffnen (Python-`webbrowser`); läuft auf dem Port bereits ein Server, wird nur der Browser geöffnet und mit Exit 0 beendet |
 | `--web-port PORT` | Port der Weboberfläche; Standard `11436` (`0` wählt einen freien Port) |
 | `--web-allow-host NAME` | zusätzlich erlaubter Host-Name der Weboberfläche (z. B. ein DNS-Name im LAN); mehrfach möglich |
 | `--collector` | lokalen Collector als blockierenden Dienst starten |
@@ -129,7 +130,7 @@ python3 llmtop.py --emit event.json
 ```
 
 `--energy-rapl-sudo` ist ausschließlich mit `--chat`, `--generate`, `--bench` oder `--web`
-erlaubt; `--web-bind`, `--web-port` und `--web-allow-host` gelten nur zusammen mit `--web`; die `--bench-*`-Optionen gelten nur zusammen mit `--bench`. Ohne TTY
+erlaubt; `--web-bind`, `--web-port`, `--web-allow-host` und `--web-open` gelten nur zusammen mit `--web`; die `--bench-*`-Optionen gelten nur zusammen mit `--bench`. Ohne TTY
 beendet sich der normale Vollbildmodus mit Exit-Code `1`; verwende dann `--once`.
 `--chat` und `--generate` lesen das JSON direkt aus dem Argument, mit `@DATEI`
 aus einer Datei oder mit `-` von stdin.
@@ -861,6 +862,7 @@ sie sperren gleichzeitige Schreibzugriffe mehrerer llmtop-Prozesse (`fcntl.flock
 | `plan/` | Planungs- und Analysedokumente der einzelnen Versionen |
 | `assets/` | Logo und Beispiel-Screenshot |
 | `packaging/build_deb.sh` | baut das Debian-Paket `llmtop_<Version>_all.deb` |
+| `packaging/llmtop-tui.desktop`, `packaging/llmtop-web.desktop`, `packaging/llmtop.svg` | Starter und Symbol für das Anwendungsmenü (im Paket unter `/usr/share/applications` und `/usr/share/icons/hicolor/scalable/apps`) |
 | `.env.example` | Beispielkonfiguration |
 
 ## Prüfen

@@ -17,6 +17,11 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.37 — 13.12.2026
+
+- Debian-Paket: Anwendungsmenü-Einträge **llmtop TUI** (`llmtop` im Terminal) und **llmtop Web** (`llmtop --web --web-open` im Terminal) mit Symbol `llmtop.svg` (Terminal-Prompt mit Auslastungsbalken, SVG, `hicolor/scalable`). Die Dateien liegen unter `packaging/`.
+- Neue Option `--web-open` (nur mit `--web`): öffnet die Weboberfläche im Standardbrowser. Läuft auf dem Port bereits ein Server, wird nur der Browser geöffnet und mit Exit 0 beendet, damit ein zweiter Klick auf den Starter keinen Fehler zeigt.
+
 ### 2.5.36 — 13.12.2026
 
 - Weboberfläche: Die sortierbaren Spaltenköpfe von Runs, Benchmark-Rangliste, Modellauswahl und Ollama-Verwaltung zeigen beim Überfahren eine kurze Erklärung des Messwerts (z. B. TTFT, Tok/s, Prefill/s, ±, Voll %, J/1k, Q/Wh, GPU %). Ein Test stellt sicher, dass jede Spalte einen Hilfetext hat.

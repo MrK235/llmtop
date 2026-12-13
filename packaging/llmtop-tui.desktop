@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=llmtop TUI
+GenericName=Ollama-Monitor
+Comment=Terminal-Monitor für Ollama mit CPU-, RAM-, GPU- und VRAM-Sensoren
+Comment[en]=Terminal monitor for Ollama with CPU, RAM, GPU and VRAM sensors
+Exec=llmtop
+Icon=llmtop
+Terminal=true
+Categories=System;Monitor;
+Keywords=ollama;llm;gpu;monitor;benchmark;

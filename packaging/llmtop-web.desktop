@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=llmtop Web
+GenericName=Ollama-Monitor im Browser
+Comment=Startet die lokale Weboberfläche von llmtop und öffnet sie im Browser (Terminal schließen beendet sie)
+Comment[en]=Starts the local llmtop web interface and opens it in the browser (closing the terminal stops it)
+Exec=llmtop --web --web-open
+Icon=llmtop
+Terminal=true
+Categories=System;Monitor;
+Keywords=ollama;llm;gpu;monitor;benchmark;web;

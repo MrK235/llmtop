@@ -15,8 +15,10 @@ trap 'rm -rf "$work"' EXIT
 pkg="$work/llmtop_${version}_all"
 lib="$pkg/usr/lib/llmtop"
 doc="$pkg/usr/share/doc/llmtop"
+apps="$pkg/usr/share/applications"
+icons="$pkg/usr/share/icons/hicolor/scalable/apps"
 mkdir -p "$lib/open_webui" "$lib/pi" "$lib/hermes/llmtop-hermes-metrics" \
-         "$doc" "$pkg/usr/bin" "$pkg/DEBIAN"
+         "$doc" "$pkg/usr/bin" "$pkg/DEBIAN" "$apps" "$icons"
 
 for f in llmtop.py llmtop_sources.py llmtop_metrics.py llmtop_adapters.py llmtop_tui.py llmtop_bench.py llmtop_strata.py llmtop_web.py; do
     install -m 644 "$root/$f" "$lib/$f"
@@ -32,6 +34,10 @@ cat > "$pkg/usr/bin/llmtop" <<'WRAP'
 exec python3 /usr/lib/llmtop/llmtop.py "$@"
 WRAP
 chmod 755 "$pkg/usr/bin/llmtop"
+
+# Startmenü: TUI (im Terminal) und Weboberfläche, beide mit Symbol
+install -m 644 "$root/packaging/llmtop-tui.desktop" "$root/packaging/llmtop-web.desktop" "$apps/"
+install -m 644 "$root/packaging/llmtop.svg" "$icons/llmtop.svg"
 
 install -m 644 "$root/README.md" "$doc/README.md"
 gzip -9n -c "$root/version.md" > "$doc/changelog.gz"

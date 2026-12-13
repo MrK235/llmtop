@@ -3953,7 +3953,7 @@ def test_ceiling_note_suggests_hard_profile():
 
 
 def test_web_cli_options_require_web():
-    for argv in (['--web-port', '1'], ['--web-bind', '0.0.0.0'], ['--web-allow-host', 'llm.lan']):
+    for argv in (['--web-port', '1'], ['--web-bind', '0.0.0.0'], ['--web-allow-host', 'llm.lan'], ['--web-open']):
         try:
             with contextlib.redirect_stderr(io.StringIO()):
                 llmtop_cli.main(argv)
@@ -3961,6 +3961,48 @@ def test_web_cli_options_require_web():
             assert exc.code == 2
         else:
             raise AssertionError('--web-* ohne --web muss abgelehnt werden')
+
+
+def test_web_open_browser_and_running_server():
+    opened = []
+    original = llmtop_web._open_browser
+    llmtop_web._open_browser = opened.append
+    try:
+        blocker = ThreadingHTTPServer(('127.0.0.1', 0), BaseHTTPRequestHandler)  # belegt den Port
+        port = blocker.server_address[1]
+        out = io.StringIO()
+        assert llmtop_web.serve('http://127.0.0.1:1', 'test', '127.0.0.1', port, use_nvidia=False,
+                                out=out, open_browser=True) == 0  # läuft bereits: nur Browser öffnen
+        assert opened == [f'http://localhost:{port}/'] and 'läuft bereits' in out.getvalue()
+        try:
+            llmtop_web.serve('http://127.0.0.1:1', 'test', '127.0.0.1', port, use_nvidia=False, out=io.StringIO())
+        except OSError:
+            pass  # ohne --web-open bleibt der Fehler wie bisher
+        else:
+            raise AssertionError('belegter Port ohne open_browser muss scheitern')
+        blocker.server_close()
+        started = {}
+
+        def ready(app, server):
+            started['url'] = f'http://localhost:{app.port}/'
+            threading.Thread(target=server.shutdown, daemon=True).start()
+        llmtop_web.serve('http://127.0.0.1:1', 'test', '127.0.0.1', 0, use_nvidia=False, out=io.StringIO(),
+                         ready=ready, open_browser=True)
+        assert opened[-1] == started['url']
+    finally:
+        llmtop_web._open_browser = original
+
+
+def test_package_desktop_entries_and_icon():
+    root = Path(__file__).resolve().parent / 'packaging'
+    icon = (root / 'llmtop.svg').read_text()
+    assert icon.lstrip().startswith('<svg') and 'viewBox' in icon
+    for name, exec_line in (('llmtop-tui.desktop', 'Exec=llmtop\n'), ('llmtop-web.desktop', 'Exec=llmtop --web --web-open\n')):
+        text = (root / name).read_text()
+        assert text.startswith('[Desktop Entry]\n') and exec_line in text
+        assert 'Icon=llmtop\n' in text and 'Terminal=true\n' in text and 'Type=Application\n' in text
+    script = (root / 'build_deb.sh').read_text()
+    assert 'llmtop-tui.desktop' in script and 'llmtop-web.desktop' in script and 'llmtop.svg' in script
 
 
 class _MockStrata:

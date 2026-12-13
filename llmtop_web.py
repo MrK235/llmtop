@@ -1333,9 +1333,26 @@ def make_handler(app):
     return Handler
 
 
+def _open_browser(url):
+    """Öffnet `url` im Standardbrowser (Standardbibliothek); Fehler sind folgenlos."""
+    import webbrowser
+
+    def work():
+        try:
+            webbrowser.open(url)
+        except Exception as exc:  # fehlender Browser darf den Server nie stören
+            log.debug("Browser nicht geöffnet: %s", exc)
+    threading.Thread(target=work, name="llmtop-browser", daemon=True).start()
+
+
 def serve(host, version, bind=None, port=None, use_nvidia=True, rapl_reader=None,
-          collector_status=None, out=None, ready=None, allow_hosts=()):
-    """Startet den Webserver blockierend; Strg-C beendet ihn sauber."""
+          collector_status=None, out=None, ready=None, allow_hosts=(), open_browser=False):
+    """Startet den Webserver blockierend; Strg-C beendet ihn sauber.
+
+    Mit `open_browser` öffnet er die Seite im Standardbrowser; läuft auf dem Port bereits
+    ein Server, wird nur der Browser geöffnet und 0 zurückgegeben.
+    """
+    import errno
     import sys
     out = out or sys.stdout
     bind = bind or DEFAULT_WEB_BIND
@@ -1345,7 +1362,16 @@ def serve(host, version, bind=None, port=None, use_nvidia=True, rapl_reader=None
     bench = WebBench(host, use_nvidia, rapl_reader=rapl_reader)
     app = WebApp(host, version, use_nvidia, bind, port, bench=bench,
                  collector_status=collector_status, allow_hosts=allow_hosts)
-    server = ThreadingHTTPServer((bind, port), make_handler(app))
+    try:
+        server = ThreadingHTTPServer((bind, port), make_handler(app))
+    except OSError as exc:
+        if open_browser and exc.errno == errno.EADDRINUSE:
+            url = f"http://{'localhost' if bind in ('127.0.0.1', '::1', '') else bind}:{port}/"
+            print(f"llmtop Web läuft bereits auf {url}", file=out, flush=True)
+            _open_browser(url)
+            time.sleep(1.0)  # dem Browser-Thread Zeit zum Start lassen
+            return 0
+        raise
     server.daemon_threads = True
     app.port = server.server_address[1]
     app.sampler.start()
@@ -1358,6 +1384,8 @@ def serve(host, version, bind=None, port=None, use_nvidia=True, rapl_reader=None
             names = ", ".join(sorted(_local_host_names() | set(allow_hosts or ()))) or "–"
             print(f"Erlaubte Host-Namen: IP-Adressen, {names} (weitere mit --web-allow-host).",
                   file=out, flush=True)
+    if open_browser:
+        _open_browser(f"http://{shown}:{app.port}/")
     if ready is not None:
         ready(app, server)
     try:
