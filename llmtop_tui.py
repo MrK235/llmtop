@@ -1467,7 +1467,7 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
             with lock:
                 ollama = state["ollama"]
             runs = load_run_events()
-            # Die History (bis 500 Runs) nur neu einlesen, wenn sich Datei oder
+            # Die History (bis 2000 Runs) nur neu einlesen, wenn sich Datei oder
             # geladene Modelle geändert haben; sonst bleibt die Liste (und ihr Cache) gleich.
             signature = history_stamp(ollama.get("models", []))
             run_history = None

@@ -102,11 +102,11 @@ def test_run_metric_detail():
     assert llmtop.total_tokens({'output_tokens': 3}) is None
 
 
-def test_run_history_defaults_to_hundred():
+def test_run_history_defaults_to_2000():
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'runs.jsonl'
         records = []
-        for index in range(502):
+        for index in range(2002):
             stamp = f'2026-10-31T18:{index % 60:02d}:00Z'
             records.append({
                 'schema': 2, 'run_id': str(index), 'source': 'open-webui',
@@ -116,7 +116,7 @@ def test_run_history_defaults_to_hundred():
             })
         path.write_text(''.join(json.dumps(record) + '\n' for record in records))
         result = llmtop.load_run_history(path)
-        assert len(result) == 500
+        assert len(result) == 2000
 
 
 def test_clear_run_history():
@@ -1854,12 +1854,21 @@ def test_bench_export_csv_and_json():
     assert rows[2]['quality'] == '' and rows[0]['sitzung'] == 'new-1' and rows[0]['profil'] == 'quick'
     tasks = list(csv_module.DictReader(io.StringIO(llmtop_bench.export_session(session, 'csv', True))))
     assert len(tasks) == 3 and tasks[1]['aufgabe'] == 'rechnen.1' and tasks[1]['decode_tps'] == '30.0'
-    assert 'Antwort' not in llmtop_bench.export_session(session, 'csv', True)  # CSV ohne Antworten
+    assert 'antwort' not in llmtop_bench.export_session(session, 'csv', True).splitlines()[0]  # CSV ohne Antworten
+    prompt = llmtop_bench.task_prompt(llmtop_bench.task_catalog()['rechnen.1'])
+    assert tasks[1]['prompt'] == prompt and 'Zug' in prompt  # Aufgaben-Prompt je Zeile
+    assert tasks[1]['load_duration_s'] == '' and 'eval_duration_s' in tasks[1] and tasks[1]['stufe'] == 'quick'
     session['models'][1]['tasks'][0]['answer'] = 'Zeile 1\nZeile 2'
     with_answers = list(csv_module.DictReader(io.StringIO(llmtop_bench.export_session(session, 'csv', answers=True))))
     assert len(with_answers) == 3 and with_answers[1]['antwort'] == 'Zeile 1\nZeile 2' and with_answers[0]['antwort'] == 'Antwort'
     data = json.loads(llmtop_bench.export_session(session, 'json'))
     assert data['bench_id'] == 'new-1' and data['models'][1]['tasks'][0]['answer'] == 'Zeile 1\nZeile 2'
+    entry = data['models'][1]['tasks'][0]
+    assert entry['prompt'] == prompt and entry['tier'] == 'quick' and entry['metrics']['decode_tps'] == 30.0
+    assert data['system_prompt'] == llmtop_bench.SYSTEM_PROMPT
+    long_task = llmtop_bench.task_catalog()['langkontext.3']
+    assert len(llmtop_bench._clip_cell(llmtop_bench.task_prompt(long_task))) < llmtop_bench.CSV_CELL_LIMIT + 60
+    assert llmtop_bench.task_prompt(llmtop_bench.task_catalog()['werkzeug.2']).startswith('[')
     try:
         llmtop_bench.export_session(session, 'xml')
         assert False
@@ -2001,13 +2010,27 @@ def test_bench_views_render_within_bounds_at_all_sizes():
                                             'number': 3, 'total': 9},
                      session=dict(session, models=[dict(session['models'][0], status='running')]),
                      last_entry=session['models'][0]['tasks'][0], started_mono=time.monotonic() - 65)
+        state['done_view'] = [{'model': 'a:1b', 'status': 'completed', 'symbols': '✓✓·', 'quality': 80.0,
+                               'totals': llmtop_bench.queue_totals([session['models'][0]])}]
         llmtop_bench.draw_run(screen, state, BENCH_COLORS)
         assert '00:01:0' in screen.text() and 'code.1' in screen.text()
+        assert 'Erledigt' in screen.text() and (width < 84 or 'TTFT' in screen.text()), (height, width)
         assert screen.oob == [], (height, width, screen.oob[:3])
     small = BenchScreen(17, 39)
     llmtop_bench.draw_select(small, _bench_state(), BENCH_COLORS)
     llmtop_bench.draw_result(small, dict(_bench_state(), session=session), BENCH_COLORS)
     assert 'zu klein' in small.all_text() and small.oob == [] or 'zu klein' in small.all_text()
+
+
+def test_bench_queue_totals_and_text():
+    model = {'tasks': [{'metrics': {'wall_s': 61.0, 'energy_j': 120.0, 'first_token_duration_s': 0.5}},
+                       {'metrics': {'wall_s': 4.0, 'energy_j': 300.0, 'first_token_duration_s': 1.5}},
+                       {'metrics': None}]}
+    totals = llmtop_bench.queue_totals([model])
+    assert totals == {'wall_s': 65.0, 'energy_j': 420.0, 'ttft_s': 1.0}
+    assert llmtop_bench.queue_text(totals) == '1m05s · 0.12Wh · TTFT 1.00s'
+    assert llmtop_bench.queue_text(llmtop_bench.queue_totals([{'tasks': []}])) == '– · – · TTFT –'
+    assert llmtop_bench.queue_text({'wall_s': 7300.0, 'energy_j': 50.0}).startswith('2h01m · 50J')
 
 
 def test_bench_result_columns_fit_width():
@@ -3015,6 +3038,9 @@ def test_web_bench_run_end_to_end():
         assert state['tasks_done'] == state['tasks_total']
         per_model = state['per_model']
         assert {m: x['done'] for m, x in state['model_stats'].items()} == {'gut:1b': per_model, 'schlecht:1b': per_model}
+        for stats in state['model_stats'].values():  # Warteschlange: Dauer, Strom und TTFT je Modell
+            assert stats['wall_s_n'] == per_model and stats['wall_s_sum'] > 0
+            assert stats['ttft_s_n'] <= per_model and stats.get('energy_j_n', 0) <= per_model
         sessions = call('/api/bench/sessions')[1]['sessions']
         assert sessions[0]['bench_id'] == state['bench_id'] and sessions[0]['best_model'] == 'gut:1b'
         assert [m['model'] for m in sessions[0]['results']] == ['gut:1b', 'schlecht:1b']

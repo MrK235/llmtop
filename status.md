@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.33** · Stand 12.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.35** · Stand 13.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -97,7 +97,7 @@ per lesendem D-Bus-Fallback gemessen; RAPL bleibt die letzte direkte Instanz.
 Der interne GPU1-Wert wird als CPU-/APU-Leistung verwendet und bei
 vorhandener CPU-Power nicht zusätzlich unter GPU1 dargestellt. Andere
 vorhandene GPU-Powerwerte werden weiterhin angezeigt. Fehlende Berechtigungen oder Zählerstände bleiben als `n/a` sichtbar. History speichert begrenzte,
-datensparsame JSONL-Snapshots mit UTC-Zeitstempeln. Die Run-History hält bis zu 500 abgeschlossene Runs als scrollbare und sortierbare Tabelle vor; instrumentierte Runs enthalten optional Kontexttoken und Kontextlimit. Die TUI gruppiert diese Anzeige quellengetrennt nach Session-, Chat- oder Message-ID, lässt Gruppen per Cursor aufklappen und zeigt beim Aufklappen weiterhin jeden einzelnen Run.
+datensparsame JSONL-Snapshots mit UTC-Zeitstempeln. Die Run-History hält bis zu 2000 abgeschlossene Runs als scrollbare und sortierbare Tabelle vor; instrumentierte Runs enthalten optional Kontexttoken und Kontextlimit. Die TUI gruppiert diese Anzeige quellengetrennt nach Session-, Chat- oder Message-ID, lässt Gruppen per Cursor aufklappen und zeigt beim Aufklappen weiterhin jeden einzelnen Run.
 Aktive Run-Metriken können über einen token-geschützten lokalen HTTP-Collector
 (`POST /v1/runs`) geliefert werden. Er verwaltet mehrere parallele Runs,
 dedupliziert finale Einträge nach Quelle und Run-ID und zeigt die Quelle in TUI
@@ -164,7 +164,7 @@ Detail-Overlay stehen auch dort zur Verfügung.
   Prozess weiterhin beeinflussen (höchstens bis zur vollen Punktzahl der Aufgabe); `--bench-no-exec` schaltet die Ausführung ab. Die Energiemessung
   startet je Anfrage einen eigenen Sampler und ist bei sehr kurzen Antworten
   ungenau; Wiederholungen mit `--bench-repeat` mitteln das. Jede Aufgabe belegt
-  einen der 500 Plätze der Run-History.
+  einen der 2000 Plätze der Run-History.
 - Der Kontextbalken verwendet Prompt- plus Ausgabetoken. Das Limit stammt aus `options.num_ctx` oder wird für passende Runs zuverlässig aus `context_length` des aktuell geladenen Modells in `/api/ps` übernommen und in der Run-History nachgetragen. Ein serverseitiger KV-Cache ist nicht separat sichtbar. Wenn der Provider Usage bereits während des Streams liefert, wird der Liveverbrauch aktualisiert; andernfalls bleibt er bis zum Abschluss unbekannt.
 - Der README-Screenshot stammt aus Version 2.2.4; ein aktueller Screenshot auf
   realer Hardware steht aus.

@@ -3200,8 +3200,57 @@ _SUMMARY_FIELDS = ("quality", "judge", "decode_tps_med", "ttft_med_s", "prefill_
                    "cpu_temp_max_c", "energy_wh", "quality_per_wh", "quality_per_s", "wall_s",
                    "tasks_run", "tasks_scored", "tasks_perfect", "quality_sd", "quality_reps")
 _TASK_METRICS = ("prompt_tokens", "output_tokens", "decode_tps", "prefill_tps", "first_token_duration_s",
-                 "wall_s", "energy_j", "j_per_1k_out", "cpu_mean_pct", "gpu_util_mean_pct",
-                 "gpu_power_mean_w", "cpu_power_mean_w", "temp_max_c", "cpu_temp_max_c", "vram_peak_mb")
+                 "load_duration_s", "prompt_eval_duration_s", "eval_duration_s", "total_duration_s",
+                 "wall_s", "energy_j", "energy_scope", "j_per_1k_out", "cpu_mean_pct", "gpu_util_mean_pct",
+                 "gpu_power_mean_w", "cpu_power_mean_w", "temp_max_c", "cpu_temp_max_c", "vram_peak_mb",
+                 "ram_peak_pct")
+CSV_CELL_LIMIT = 32000  # Tabellenkalkulationen kappen Zellen bei 32 767 Zeichen
+
+
+def task_catalog():
+    """Aufgaben des aktuellen Katalogs nach ID (für Prompts im Export)."""
+    return {task["id"]: task for task in SUITE}
+
+
+def task_prompt(task):
+    """Prompttext einer Aufgabe; mehrteilige Aufgaben als `[rolle] text`, sonst nur der Nutzerprompt."""
+    if not task:
+        return None
+    if task.get("messages"):
+        return "\n".join(f"[{m.get('role', '?')}] {m.get('content', '')}" for m in task["messages"])
+    return task.get("prompt")
+
+
+def _task_tools(task):
+    names = [(t.get("function") or {}).get("name") for t in (task or {}).get("tools") or []
+             if isinstance(t, dict)]
+    return [n for n in names if n]
+
+
+def _clip_cell(text, limit=CSV_CELL_LIMIT):
+    if not isinstance(text, str) or len(text) <= limit:
+        return text
+    return text[:limit] + f"\n… ({len(text) - limit} Zeichen gekürzt)"
+
+
+def export_payload(session):
+    """Sitzung für den JSON-Export: Kopie, je Aufgabe um Prompt, Stufe und Werkzeuge ergänzt."""
+    data = json.loads(json.dumps(session))
+    catalog = task_catalog()
+    data["system_prompt"] = SYSTEM_PROMPT
+    for model in data.get("models", []):
+        if not isinstance(model, dict):
+            continue
+        for entry in model.get("tasks", []):
+            task = catalog.get(entry.get("task_id"))
+            if not task:
+                continue
+            entry["prompt"] = task_prompt(task)
+            entry["tier"] = task.get("tier")
+            entry["num_predict"] = task.get("num_predict")
+            if task.get("tools"):
+                entry["tools"] = _task_tools(task)
+    return data
 
 
 def _csv_cell(value, keep_lines=False):
@@ -3236,19 +3285,24 @@ def export_session_csv(session, detail=False, answers=False):
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
     if detail:
-        writer.writerow(base + ["modell", "backend", "aufgabe", "kategorie", "wiederholung", "score",
-                                "judge", "pruefung", "fehler", "tokenlimit"] + list(_TASK_METRICS)
-                        + (["antwort"] if answers else []))
+        catalog = task_catalog()
+        writer.writerow(base + ["modell", "backend", "aufgabe", "kategorie", "stufe", "wiederholung", "score",
+                                "judge", "pruefung", "fehler", "tokenlimit", "num_predict"]
+                        + list(_TASK_METRICS) + ["prompt"] + (["antwort"] if answers else []))
         for model in models:
             backend = model.get("backend") or session.get("backend")
             for task in model.get("tasks", []):
                 metrics = task.get("metrics") or {}
                 judge = task.get("judge") if isinstance(task.get("judge"), dict) else {}
+                spec = catalog.get(task.get("task_id"))
                 writer.writerow([_csv_cell(v) for v in base_values + [
-                    model.get("model"), backend, task.get("task_id"), task.get("category"), task.get("rep", 1),
+                    model.get("model"), backend, task.get("task_id"), task.get("category"),
+                    (spec or {}).get("tier"), task.get("rep", 1),
                     task.get("score"), judge.get("score"), task.get("check"),
-                    task.get("error") or task.get("judge_error"), task.get("truncated")]
+                    task.get("error") or task.get("judge_error"), task.get("truncated"),
+                    (spec or {}).get("num_predict")]
                     + [metrics.get(key) for key in _TASK_METRICS]]
+                    + [_csv_cell(_clip_cell(task_prompt(spec)), keep_lines=True)]
                     + ([_csv_cell(task.get("answer"), keep_lines=True)] if answers else []))
         return out.getvalue()
     categories = _session_categories(models)
@@ -3268,11 +3322,11 @@ def export_session_csv(session, detail=False, answers=False):
 
 
 def export_session(session, fmt="json", detail=False, answers=False):
-    """Sitzung als Text im Format `csv` oder `json`; sonst ValueError (JSON enthält die Antworten immer)."""
+    """Sitzung als Text im Format `csv` oder `json`; sonst ValueError (JSON enthält Prompts und Antworten immer)."""
     if fmt == "csv":
         return export_session_csv(session, detail or answers, answers)
     if fmt == "json":
-        return json.dumps(session, ensure_ascii=False, indent=2) + "\n"
+        return json.dumps(export_payload(session), ensure_ascii=False, indent=2) + "\n"
     raise ValueError(f"Unbekanntes Exportformat {fmt!r} (csv oder json)")
 
 
@@ -3997,6 +4051,36 @@ def _fits(scr, colors):
     return True
 
 
+def queue_totals(records):
+    """Summiert Laufzeit und Energie sowie mittlere TTFT über die Aufgaben einer oder mehrerer Modelle."""
+    wall = energy = ttft_sum = 0.0
+    walls = energies = ttfts = 0
+    for record in records:
+        for task in record.get("tasks", []):
+            metrics = task.get("metrics") or {}
+            for key, value in (("wall_s", metrics.get("wall_s")), ("energy_j", metrics.get("energy_j")),
+                               ("ttft", metrics.get("first_token_duration_s"))):
+                if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+                    continue
+                if key == "wall_s":
+                    wall, walls = wall + value, walls + 1
+                elif key == "energy_j":
+                    energy, energies = energy + value, energies + 1
+                else:
+                    ttft_sum, ttfts = ttft_sum + value, ttfts + 1
+    return {"wall_s": wall if walls else None, "energy_j": energy if energies else None,
+            "ttft_s": ttft_sum / ttfts if ttfts else None}
+
+
+def queue_text(totals):
+    """Kurztext `Dauer · Strom · TTFT` für die Warteschlange (fehlende Werte als –)."""
+    wall, energy, ttft = totals.get("wall_s"), totals.get("energy_j"), totals.get("ttft_s")
+    duration = "–" if wall is None else (f"{int(wall) // 3600}h{int(wall) % 3600 // 60:02d}m" if wall >= 3600
+                                         else f"{int(wall) // 60}m{int(wall) % 60:02d}s")
+    power = "–" if energy is None else (f"{energy:.0f}J" if energy < 360 else f"{energy / 3600:.2f}Wh")
+    return f"{duration} · {power} · TTFT {_num(ttft, '.2f', 's')}"
+
+
 def _section(scr, colors, row, title, width):
     _tui()._add(scr, row, 0, ("── " + title + " ").ljust(max(0, width - 2), "─"), colors["structure"])
 
@@ -4197,14 +4281,27 @@ def draw_run(scr, state, colors):
             _sensor(scr, colors, row + 1, "VRAM", None if uma else g.get("vram_pct"),
                     fmt(g.get("vram_pct")) + ("  fester iGPU-Bereich" if uma else ""), bar_width)
             row += 2
-    _section(scr, colors, row, "Erledigt", w)
+    parts = [v["totals"] for v in done_view if v.get("totals")]
+    pick = lambda key: [t[key] for t in parts if isinstance(t.get(key), (int, float))]
+    overall = {"wall_s": sum(pick("wall_s")) if pick("wall_s") else None,
+               "energy_j": sum(pick("energy_j")) if pick("energy_j") else None,
+               "ttft_s": sum(pick("ttft_s")) / len(pick("ttft_s")) if pick("ttft_s") else None}
+    heading = "Erledigt"
+    if done_view and overall.get("wall_s") is not None:
+        heading += " · gesamt " + queue_text(overall)
+    _section(scr, colors, row, heading, w)
     room = max(1, h - row - 3)
+    wide = w >= 84
     for line, record in enumerate(done_view[-room:]):
         quality = record.get("quality")
+        info = queue_text(record.get("totals") or {}) if wide else ""
+        symbols = record.get("symbols", "")[-max(1, w - 28 - (len(info) + 2 if info else 0)):]
         add(scr, row + 1 + line, 0,
-            f"{_name(record.get('model'), 14):<14} {record.get('symbols', '')[-(w - 28):]}"
+            f"{_name(record.get('model'), 14):<14} {symbols}"
             + (f"  {quality:.0f}" if quality is not None else ""),
             colors["structure"] if record.get("status") == "completed" else colors["secondary"])
+        if info:
+            add(scr, row + 1 + line, max(0, w - len(info) - 1), info, colors["secondary"])
     add(scr, h - 2, 0, state["message"], colors["error"])
     add(scr, h - 1, 0, "q abbrechen (mit Rückfrage, Teilstand wird gespeichert)" if not _compact(scr)
         else "q abbrechen", colors["secondary"])
@@ -4369,7 +4466,7 @@ def _start_run(state, rapl_reader, cooldown, lock):
     def snapshot(record):
         return {"model": record.get("model"), "status": record.get("status"),
                 "symbols": "".join(task_symbol(t) for t in record.get("tasks", [])),
-                "quality": _summary(record).get("quality")}
+                "quality": _summary(record).get("quality"), "totals": queue_totals([record])}
 
     def handler(event):
         # Läuft im Runner-Thread: Anzeigewerte hier kopieren, damit draw_run nie

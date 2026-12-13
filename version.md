@@ -17,6 +17,12 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.35 — 13.12.2026
+
+- Run-History: Grenze von 500 auf 2000 abgeschlossene Runs erhöht (`DEFAULT_RUN_HISTORY_LIMIT`, Weboberfläche und TUI), weil einzelne Benchmark-Anfragen die Liste sonst nach einem Lauf verdrängen.
+- Benchmark-Export: JSON enthält je Aufgabe zusätzlich `prompt` (mehrteilige Aufgaben als `[rolle] text`), `tier`, `num_predict` und Werkzeugnamen sowie den `system_prompt`; die Prompts stammen aus dem aktuellen Aufgabenkatalog und stehen nicht in `bench.jsonl`. CSV je Aufgabe (`--bench-detail`, `--bench-answers`) hat Spalten `stufe`, `num_predict` und `prompt` (bei 32 000 Zeichen gekürzt) sowie alle Aufgabenmetriken (zusätzlich Lade-, Prefill-, Decode-, Gesamtdauer, Energiebereich, RAM-Spitze).
+- Laufender Benchmark: Die Warteschlange der Weboberfläche zeigt je Modell Ø TTFT, Gesamtdauer und Stromverbrauch (J bzw. Wh) und eine Summenzeile; die Bench-TUI nennt in der Zeile „Erledigt“ Dauer, Strom und TTFT je Modell (ab 84 Spalten) und insgesamt.
+
 ### 2.5.34 — 12.12.2026
 
 - Benchmark verschärft (Suite v2, alte Sitzungen nicht mehr vergleichbar): Statt einer leichten Grund- und einer schweren Zusatzsuite gibt es einen gemeinsamen Katalog aus 30 schweren Aufgaben mit Teilpunkten; `quick` (9), `full` (19) und `hard` (30) wählen aufsteigende Stufen. Neu bzw. verschärft: Rechnen mit Fallstricken (Halt-Zählung, Salzlösung, Annuität), Logikrätsel mit drei Merkmalen, Fakten mit mehreren unbeantwortbaren Fragen, `evaluate`- und `order_tasks`-Codeaufgaben, JSON mit berechneten Feldern und relativen Daten, Anweisungen mit bis zu zehn Regeln, Langkontext mit Korrektur, Zählen und mehrstufigem Verweis, Werkzeugaufgaben mit Umrechnung, Kalendertermin und Nachfrage statt Raten.

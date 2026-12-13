@@ -38,7 +38,7 @@ OLLAMA_INTERVAL = 2.0
 SPARK_POINTS = 120
 MAX_BODY = 16 * 1024
 MAX_BENCH_LOG = 400
-HISTORY_LIMIT = 500
+HISTORY_LIMIT = 2000
 RUN_TRACK_POINTS = 1800   # 30 Minuten bei 1 s
 RUN_SEND_POINTS = 300
 
@@ -649,6 +649,11 @@ class WebBench:
                 if isinstance(metrics.get("decode_tps"), (int, float)) and metrics["decode_tps"] > 0:
                     stats["tps_sum"] = stats.get("tps_sum", 0.0) + metrics["decode_tps"]
                     stats["tps_n"] = stats.get("tps_n", 0) + 1
+                for key, value in (("wall_s", metrics.get("wall_s")), ("energy_j", metrics.get("energy_j")),
+                                   ("ttft_s", metrics.get("first_token_duration_s"))):
+                    if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+                        stats[key + "_sum"] = stats.get(key + "_sum", 0.0) + value
+                        stats[key + "_n"] = stats.get(key + "_n", 0) + 1
                 if entry.get("error"):
                     stats["errors"] = stats.get("errors", 0) + 1
                 state["log"].append({
@@ -1648,6 +1653,7 @@ input[type=text]{background:var(--panel2);border:1px solid var(--line);border-ra
 .drawer .pb{overflow:auto}
 .hidden{display:none!important}
 tr.grp td{font-weight:500}
+#run-queue tr.tot td{border-top:1px solid var(--line);color:var(--dim)}
 tr.grp.open td{background:var(--panel2)}
 tr.child td{background:color-mix(in srgb, var(--panel2) 55%, transparent);font-size:12.5px}
 tr.child td:first-child{box-shadow:inset 2px 0 0 color-mix(in srgb, var(--cyan) 45%, transparent);padding-left:30px}
@@ -2354,7 +2360,7 @@ $("#grp-toggle").onclick = () => {
 async function loadHistory() {
   S.histAt = Date.now();
   let res;
-  try { res = await fetch("/api/history?limit=500&group=1", {cache: "no-store", headers: S.histEtag ? {"If-None-Match": S.histEtag} : {}}); } catch (e) { return; }
+  try { res = await fetch("/api/history?limit=2000&group=1", {cache: "no-store", headers: S.histEtag ? {"If-None-Match": S.histEtag} : {}}); } catch (e) { return; }
   if (res.status === 304 || !res.ok) return;  // unverändert: nichts neu zeichnen
   const data = await res.json().catch(() => null); if (!data) return;
   S.histEtag = res.headers.get("ETag"); S.groups = data.groups || [];
@@ -2723,7 +2729,7 @@ function renderResult() {
   const custom = (S.bench.sessions.find(x => x.bench_id === s.bench_id) || {}).custom_settings;
   $("#bench-result").innerHTML = `<div class="grid g-result${heat ? " with-heat" : ""}">
    <div class="panel"><div class="ph"><h2>Ergebnis</h2><span class="sub">${esc(String(s.bench_id).slice(0, 8))}</span>
-     <span class="right"><span class="hint">${prev}</span><span class="exports" role="group" aria-label="Export"><a class="iconbtn" href="/api/bench/export/${encodeURIComponent(s.bench_id)}?format=csv" download title="Eine Zeile je Modell (CSV)">CSV</a> <a class="iconbtn" href="/api/bench/export/${encodeURIComponent(s.bench_id)}?format=csv&detail=1" download title="Eine Zeile je Aufgabe (CSV, ohne Antworten)">CSV Aufgaben</a> <a class="iconbtn" href="/api/bench/export/${encodeURIComponent(s.bench_id)}?format=csv&answers=1" download title="Eine Zeile je Aufgabe mit der gespeicherten (gekürzten) Antwort (CSV)">CSV Antworten</a> <a class="iconbtn" href="/api/bench/export/${encodeURIComponent(s.bench_id)}?format=json" download title="Vollständige Sitzung inkl. gekürzter Antworten (JSON)">JSON</a></span> <button class="iconbtn" id="apply-session" title="Modelle, Aufgaben und Parameter in einen neuen Lauf übernehmen">Einstellungen übernehmen</button></span></div>
+     <span class="right"><span class="hint">${prev}</span><span class="exports" role="group" aria-label="Export"><a class="iconbtn" href="/api/bench/export/${encodeURIComponent(s.bench_id)}?format=csv" download title="Eine Zeile je Modell (CSV)">CSV</a> <a class="iconbtn" href="/api/bench/export/${encodeURIComponent(s.bench_id)}?format=csv&detail=1" download title="Eine Zeile je Aufgabe mit Prompt und allen Metriken (CSV, ohne Antworten)">CSV Aufgaben</a> <a class="iconbtn" href="/api/bench/export/${encodeURIComponent(s.bench_id)}?format=csv&answers=1" download title="Eine Zeile je Aufgabe mit Prompt, allen Metriken und der gespeicherten (gekürzten) Antwort (CSV)">CSV Antworten</a> <a class="iconbtn" href="/api/bench/export/${encodeURIComponent(s.bench_id)}?format=json" download title="Vollständige Sitzung inkl. Prompts, Metriken und gekürzter Antworten (JSON)">JSON</a></span> <button class="iconbtn" id="apply-session" title="Modelle, Aufgaben und Parameter in einen neuen Lauf übernehmen">Einstellungen übernehmen</button></span></div>
     <div class="kpis">${meta.map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v" style="font-size:13px">${esc(v)}</div></div>`).join("")}</div>
     <div class="pb hint mono" style="border-bottom:1px solid var(--line)">Modellparameter: ${esc(settingsText(opt)) || "–"}${custom ? ` <span class="cap" style="color:var(--cyan)">angepasst</span>` : ""}</div>
     ${warn ? `<div class="pb">${warn}</div>` : ""}
@@ -2798,11 +2804,17 @@ function renderRun(b, st) {
     .map(([k, v]) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
   const perModel = b.per_model || 0, models = cfg.models || [];
   const qState = (m, i) => i < (b.models_done || 0) ? ["fertig", "green", "✓"] : m === p.model && b.phase !== "judge" && i === (b.models_done || 0) ? ["läuft", "cyan", "▶"] : b.phase === "judge" ? ["fertig", "green", "✓"] : ["wartet", "dim", "·"];
-  $("#run-queue").morphHTML = `<table><thead><tr><th style="width:30px"></th><th>Warteschlange</th><th>Status</th><th class="n">Aufgaben</th><th class="n">Ø Score</th><th class="n">Ø t/s</th><th class="n">Fehler</th></tr></thead><tbody>` +
+  const joule = j => !isNum(j) ? "–" : j < 360 ? j.toFixed(0) + " J" : (j / 3600).toFixed(2) + " Wh";
+  const sum = (x, k) => x[k + "_n"] ? x[k + "_sum"] : null, avgTtft = x => x.ttft_s_n ? x.ttft_s_sum / x.ttft_s_n : null;
+  const total = {};
+  Object.values(stats).forEach(x => ["wall_s", "energy_j", "ttft_s"].forEach(k => { total[k + "_sum"] = (total[k + "_sum"] || 0) + (x[k + "_sum"] || 0); total[k + "_n"] = (total[k + "_n"] || 0) + (x[k + "_n"] || 0); }));
+  const waiting = q => q[0] === "wartet";
+  $("#run-queue").morphHTML = `<table><thead><tr><th style="width:30px"></th><th>Warteschlange</th><th>Status</th><th class="n">Aufgaben</th><th class="n">Ø Score</th><th class="n">Ø t/s</th><th class="n" title="Ø Zeit bis zum ersten Token">Ø TTFT</th><th class="n" title="Summe der Aufgabenlaufzeiten">Dauer</th><th class="n" title="Gemessene Energie der Aufgaben (CPU+GPU, soweit messbar)">Strom</th><th class="n">Fehler</th></tr></thead><tbody>` +
     models.map((m, i) => { const q = qState(m, i), x = stats[m] || {}, d = i < (b.models_done || 0) && perModel ? Math.max(x.done || 0, perModel) : (x.done || 0);
-      return `<tr class="${q[0] === "wartet" ? "off" : ""}"><td class="c-${q[1]}">${q[2]}</td><td class="mono">${esc(m)}</td><td class="c-${q[1]}">${q[0]}</td>
-        <td class="n">${q[0] === "wartet" ? "–" : perModel ? `${d}/${perModel}` : d}</td><td class="n">${avgScore(x)}</td><td class="n">${avgTps(x)}</td><td class="n ${x.errors ? "c-red" : ""}">${x.errors || 0}</td></tr>`; }).join("") +
-    (cfg.judge ? `<tr class="${b.phase === "judge" ? "" : "off"}"><td class="c-${b.phase === "judge" ? "cyan" : "dim"}">${b.phase === "judge" ? "▶" : "·"}</td><td class="mono">${esc(cfg.judge_label || cfg.judge)} <span class="c-dim">(Judge${cfg.judge_external ? ", extern" : ""})</span></td><td class="c-${b.phase === "judge" ? "cyan" : "dim"}">${b.phase === "judge" ? "läuft" : "wartet"}</td><td class="n">${b.judge ? b.judge.rated : "–"}</td><td></td><td></td><td class="n">${b.judge && b.judge.failed ? b.judge.failed : ""}</td></tr>` : "") + `</tbody></table>`;
+      return `<tr class="${waiting(q) ? "off" : ""}"><td class="c-${q[1]}">${q[2]}</td><td class="mono">${esc(m)}</td><td class="c-${q[1]}">${q[0]}</td>
+        <td class="n">${waiting(q) ? "–" : perModel ? `${d}/${perModel}` : d}</td><td class="n">${avgScore(x)}</td><td class="n">${avgTps(x)}</td><td class="n">${waiting(q) ? "–" : secs(avgTtft(x))}</td><td class="n">${waiting(q) ? "–" : dur(sum(x, "wall_s"))}</td><td class="n">${waiting(q) ? "–" : joule(sum(x, "energy_j"))}</td><td class="n ${x.errors ? "c-red" : ""}">${x.errors || 0}</td></tr>`; }).join("") +
+    (cfg.judge ? `<tr class="${b.phase === "judge" ? "" : "off"}"><td class="c-${b.phase === "judge" ? "cyan" : "dim"}">${b.phase === "judge" ? "▶" : "·"}</td><td class="mono">${esc(cfg.judge_label || cfg.judge)} <span class="c-dim">(Judge${cfg.judge_external ? ", extern" : ""})</span></td><td class="c-${b.phase === "judge" ? "cyan" : "dim"}">${b.phase === "judge" ? "läuft" : "wartet"}</td><td class="n">${b.judge ? b.judge.rated : "–"}</td><td></td><td></td><td></td><td></td><td></td><td class="n">${b.judge && b.judge.failed ? b.judge.failed : ""}</td></tr>` : "") +
+    (total.wall_s_n ? `<tr class="tot"><td></td><td><b>Gesamt</b></td><td></td><td class="n">${b.tasks_done || 0}${b.tasks_total ? "/" + b.tasks_total : ""}</td><td></td><td></td><td class="n">${secs(avgTtft(total))}</td><td class="n">${dur(sum(total, "wall_s"))}</td><td class="n">${joule(sum(total, "energy_j"))}</td><td class="n">${models.reduce((a, m) => a + ((stats[m] || {}).errors || 0), 0) || 0}</td></tr>` : "") + `</tbody></table>`;
   $("#run-log").morphHTML = b.log.slice().reverse().map(e => `<div><span class="c-${scoreCls(e.score)}">${sym(e.score)}</span><span class="mono" style="overflow:hidden;text-overflow:ellipsis">${esc(e.model)}</span>
     <span>${esc(e.task_id)}</span><span class="c-${scoreCls(e.score)}">${isNum(e.score) ? (e.score * 100).toFixed(0) : "–"}</span><span class="c-${rateCls(e.decode_tps)}">${fx(e.decode_tps, 1)} t/s</span><span title="${esc(e.check)}">${esc(e.check)}</span></div>`).join("")
     || `<div style="display:block" class="c-dim">Warte auf erste Aufgabe …</div>`;
