@@ -2022,6 +2022,24 @@ def test_bench_views_render_within_bounds_at_all_sizes():
     assert 'zu klein' in small.all_text() and small.oob == [] or 'zu klein' in small.all_text()
 
 
+def test_web_sortable_columns_have_help_text():
+    import re
+    page = llmtop_web.PAGE
+
+    def keys(pattern, text=None):
+        return set(re.findall(r'\[\s*"(\w+)"', re.search(pattern, text or page, re.S).group(0)))
+
+    def helps(name):
+        body = re.search(r'const ' + name + r' = \{(.*?)\};', page, re.S).group(1)
+        return {k for k in re.findall(r'(\w+):\s*"', body)}
+    run_cols = set(re.findall(r'\w+: \["(\w+)", "', re.search(r'const C = \{(.*?)\n\};', page, re.S).group(1)))
+    assert run_cols and run_cols <= helps('HELP_RUN'), run_cols - helps('HELP_RUN')
+    for cols, name in (('const BCOLS = \\[.*?\\]\\];', 'HELP_BENCH'), ('const MODEL_COLS = \\[.*?\\]\\];', 'HELP_MODELS'),
+                       ('const ADM_COLS = \\[.*?\\]\\];', 'HELP_ADM')):
+        missing = keys(cols) - helps(name)
+        assert not missing, (name, missing)
+
+
 def test_bench_queue_totals_and_text():
     model = {'tasks': [{'metrics': {'wall_s': 61.0, 'energy_j': 120.0, 'first_token_duration_s': 0.5}},
                        {'metrics': {'wall_s': 4.0, 'energy_j': 300.0, 'first_token_duration_s': 1.5}},

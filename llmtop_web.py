@@ -2225,6 +2225,52 @@ function showRun(r) {
   openDrawer("Run-Details", `<dl class="kv">${rows}</dl>${extra}`);
 }
 
+/* ---------------- Spaltenerklärungen (Hover) ---------------- */
+const tip = (map, k) => map[k] ? ` title="${esc(map[k])}"` : "";
+const HELP_RUN = {
+  finished_at: "Zeitpunkt, an dem der Run endete (bei Gruppen: der neueste Run)",
+  source_label: "Woher der Run stammt: Open WebUI, Pi, Hermes, Ollama-CLI oder Benchmark",
+  model: "Modell, das die Anfrage beantwortet hat; ×N = Zahl der Runs in der Gruppe",
+  status: "Ergebnis des Runs: fertig, abgebrochen oder Fehler",
+  total_tokens: "Prompt- plus Ausgabetoken des Runs",
+  prompt_tokens: "Token der Eingabe (Prompt samt Verlauf), die das Modell verarbeitet hat",
+  output_tokens: "Token, die das Modell erzeugt hat (inkl. Denkblock)",
+  context_used: "Belegter Kontext (Prompt- plus Ausgabetoken) im Verhältnis zum Kontextlimit des Modells",
+  rate: "Erzeugungsgeschwindigkeit: Ausgabetoken pro Sekunde reiner Generierzeit (ohne Laden und Prompt-Verarbeitung)",
+  prefill_rate: "Prompt-Verarbeitung: Eingabetoken pro Sekunde, bevor das erste Token entsteht",
+  first_token_duration_s: "TTFT: Zeit von der Anfrage bis zum ersten erzeugten Token, inkl. Laden des Modells und Prompt-Verarbeitung",
+  total_duration_s: "Gesamtdauer des Runs vom Start bis zum Ende der Antwort",
+  energy_j: "Gemessene Energie während des Runs (CPU+GPU, soweit messbar); nur bei lokalen Modellen"};
+const HELP_BENCH = {
+  model: "Modell mit Parameterzahl und Quantisierung",
+  quality: "Qualität 0–100: gleich gewichtetes Mittel der Kategorie-Scores; jede Aufgabe zählt mit Teilpunkten (n/a-Aufgaben nicht)",
+  sd: "Streuung der Qualität über die Wiederholungen (Standardabweichung); nur bei mehreren Wiederholungen",
+  judge: "Mittlere Bewertung der offenen Aufgaben durch den Judge; getrennt von der Qualität und nicht in sie eingerechnet",
+  tps: "Erzeugungsgeschwindigkeit: Median der Ausgabetoken pro Sekunde über alle Aufgaben",
+  ttft: "TTFT: Median der Zeit bis zum ersten Token (Modell ist dann bereits geladen)",
+  voll: "Anteil der Aufgaben mit voller Punktzahl",
+  prefill: "Prompt-Verarbeitung: Median der Eingabetoken pro Sekunde",
+  load: "Ladezeit des Modells im Kaltstart (Modell vorher entladen)",
+  j1k: "Energie je 1000 Ausgabetoken in Joule (Median); kleiner ist effizienter",
+  power: "Mittlere Leistung in Watt während der Aufgaben (Median); GPU, ersatzweise CPU",
+  temp: "Höchste gemessene Temperatur in °C (GPU, ersatzweise CPU)",
+  vram: "Höchster belegter Grafikspeicher während des Laufs",
+  gpu: "Anteil des Modells im GPU-Speicher in % (100 = vollständig auf der GPU, weniger = teils im RAM/CPU)",
+  qwh: "Qualität je Wattstunde: Qualität geteilt durch die gesamte gemessene Energie; größer ist effizienter"};
+const HELP_MODELS = {
+  model: "Modellname (Tag)", params: "Parameterzahl des Modells (z. B. 7B = 7 Milliarden)",
+  quant: "Quantisierung: Genauigkeit der Gewichte; weniger Bit = kleiner und schneller, aber ungenauer",
+  size_bytes: "Dateigröße des Modells auf der Platte; so viel Speicher braucht es mindestens",
+  context_length: "Maximale Kontextlänge in Token, die das Modell unterstützt",
+  caps: "Fähigkeiten laut Ollama, z. B. Werkzeuge, Denken, Bilder",
+  vram: "Passt das Modell in den freien Grafikspeicher? Sonst läuft es teils auf der CPU und deutlich langsamer"};
+const HELP_ADM = {
+  name: "Modellname (Tag)", family: "Modellfamilie", params: "Parameterzahl des Modells (z. B. 7B = 7 Milliarden)",
+  quant: "Quantisierung: Genauigkeit der Gewichte; weniger Bit = kleiner, aber ungenauer",
+  size: "Dateigröße auf der Platte", context_length: "Maximale Kontextlänge in Token",
+  modified_at: "Zeitpunkt der letzten Änderung bzw. des letzten Downloads",
+  loaded: "Ob das Modell gerade im Speicher geladen ist, und bis wann"};
+
 /* ---------------- Gruppierte History (wie TUI) ---------------- */
 // Gruppen kommen fertig vom Server (dieselbe Logik wie die TUI-History):
 // Open WebUI nach Chat-ID, Pi nach Session, Hermes nach Lineage/Session.
@@ -2251,8 +2297,8 @@ const RCOLS = [C.time, C.source, C.model, C.status, C.prompt, C.output, C.ctx, C
 function renderGroupTable(sel, groups, cols, sort, details = true) {
   const el = $(sel); if (!el) return;
   const head = cols.map(([k, l, n]) => sort
-    ? `<th tabindex="0" class="sort${n ? " n" : ""}${k === sort.col ? " active" : ""} col-${k}" data-k="${k}">${l}${k === sort.col ? (sort.desc ? " ▾" : " ▴") : ""}</th>`
-    : `<th class="${n ? "n " : ""}col-${k}">${l}</th>`).join("") + (details ? `<th></th>` : "");
+    ? `<th tabindex="0" class="sort${n ? " n" : ""}${k === sort.col ? " active" : ""} col-${k}" data-k="${k}"${tip(HELP_RUN, k)}>${l}${k === sort.col ? (sort.desc ? " ▾" : " ▴") : ""}</th>`
+    : `<th class="${n ? "n " : ""}col-${k}"${tip(HELP_RUN, k)}>${l}</th>`).join("") + (details ? `<th></th>` : "");
   const rows = [], refs = [];
   for (const g of groups) {
     const open = S.expanded.has(g.id);
@@ -2469,7 +2515,7 @@ function renderModelTable() {
     return;
   }
   const caps = m => (m.capabilities || []).filter(c => c !== "completion").map(c => `<span class="cap">${esc(c)}</span>`).join("") || `<span class="c-dim">–</span>`;
-  $("#bench-models").morphHTML = `<table><thead><tr><th style="width:30px"></th>${MODEL_COLS.map(([k, l, c]) => `<th tabindex="0" class="sort${c ? " " + c : ""}${sort.col === k ? " active" : ""}" data-k="${k}" aria-sort="${sort.col === k ? (sort.desc ? "descending" : "ascending") : "none"}">${l}${sort.col === k ? (sort.desc ? " ↓" : " ↑") : ""}</th>`).join("")}</tr></thead><tbody>` +
+  $("#bench-models").morphHTML = `<table><thead><tr><th style="width:30px"></th>${MODEL_COLS.map(([k, l, c]) => `<th tabindex="0" class="sort${c ? " " + c : ""}${sort.col === k ? " active" : ""}" data-k="${k}"${tip(HELP_MODELS, k)} aria-sort="${sort.col === k ? (sort.desc ? "descending" : "ascending") : "none"}">${l}${sort.col === k ? (sort.desc ? " ↓" : " ↑") : ""}</th>`).join("")}</tr></thead><tbody>` +
     ms.map((m, i) => `<tr tabindex="0" class="click${S.bench.selected.has(m.key) ? " sel" : " off"}" data-i="${i}"${m.embedding_only ? ' aria-disabled="true" title="reines Embedding-Modell – nicht testbar"' : ""}><td><input type="checkbox" aria-label="${esc(m.model)} auswählen" ${S.bench.selected.has(m.key) ? "checked" : ""}${m.embedding_only ? " disabled" : ""}></td>
       <td class="mono">${esc(m.model)}${m.backend === "strata" ? ' <span class="pill c-cyan" title="Strata-Server (OpenAI-kompatibel)">Strata</span>' : ""}</td><td class="mono">${esc(m.params || "–")}</td><td class="mono">${esc(m.quant || "–")}</td>
       <td class="n">${bytes(m.size_bytes)}</td><td class="n">${isNum(m.context_length) ? tok(m.context_length) : "–"}</td><td class="wrap">${caps(m)}</td>
@@ -2706,7 +2752,7 @@ function renderResult() {
       vram: isNum(m.vram_peak_mb) ? (m.vram_peak_mb / 1024).toFixed(1) + " G" : "–", gpu: `<span class="c-${offCls(m.offload_gpu_pct)}">${fx(m.offload_gpu_pct, 0)}</span>`, qwh: fx(s.quality_per_wh, 0)};
     return cols.map(([k, , n]) => `<td class="${n ? "n " : ""}col-${k}">${out[k]}</td>`).join("");
   };
-  const head = cols.map(([k, l, n]) => `<th tabindex="0" class="sort${n ? " n" : ""}${k === col ? " active" : ""} col-${k}" data-k="${k}">${l}${k === col ? (desc ? " ▾" : " ▴") : ""}</th>`).join("");
+  const head = cols.map(([k, l, n]) => `<th tabindex="0" class="sort${n ? " n" : ""}${k === col ? " active" : ""} col-${k}" data-k="${k}"${tip(HELP_BENCH, k)}>${l}${k === col ? (desc ? " ▾" : " ▴") : ""}</th>`).join("");
   const cats = Object.keys(D.catalog ? Object.fromEntries(Object.values(D.catalog).map(t => [t.category, 1])) : {});
   const usedCats = cats.filter(c => models.some(m => isNum(((m.scores || {}).categories || (m.summary || {}).categories || {})[c])));
   const catNames = (S.bench.options || {}).categories || {};
@@ -2889,7 +2935,7 @@ function renderAdmin() {
   if (!S.adm.flashUntil || Date.now() > S.adm.flashUntil) $("#adm-count").textContent = ms.length === d.models.length ? "" : `${ms.length} von ${d.models.length}`;
   if (!ms.length) { $("#adm-models").morphHTML = `<div class="empty">${d.models.length ? "Kein Modell passt zum Filter." : "Keine Modelle installiert – oben einen Namen eingeben und herunterladen."}</div>`; return; }
   const lock = d.bench_running ? ` disabled title="während eines Benchmarks gesperrt"` : "";
-  const head = ADM_COLS.map(([k, l, c]) => `<th tabindex="0" class="sort${c ? " " + c : ""}${sort.col === k ? " active" : ""}" data-k="${k}">${l}${sort.col === k ? (sort.desc ? " ↓" : " ↑") : ""}</th>`).join("") + `<th></th>`;
+  const head = ADM_COLS.map(([k, l, c]) => `<th tabindex="0" class="sort${c ? " " + c : ""}${sort.col === k ? " active" : ""}" data-k="${k}"${tip(HELP_ADM, k)}>${l}${sort.col === k ? (sort.desc ? " ↓" : " ↑") : ""}</th>`).join("") + `<th></th>`;
   $("#adm-models").morphHTML = `<table><thead><tr>${head}</tr></thead><tbody>` + ms.map(m => {
     const gp = m.loaded && m.loaded_size ? 100 * (m.size_vram || 0) / m.loaded_size : null;
     const st = m.loaded ? `<span class="c-${offCls(gp)}" title="geladen · ${fx(gp, 0)} % im VRAM · ${esc(unloadText(m.expires_at))}">● ${fx(gp, 0)} % GPU</span>` : `<span class="c-dim">–</span>`;

@@ -17,6 +17,10 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.36 — 13.12.2026
+
+- Weboberfläche: Die sortierbaren Spaltenköpfe von Runs, Benchmark-Rangliste, Modellauswahl und Ollama-Verwaltung zeigen beim Überfahren eine kurze Erklärung des Messwerts (z. B. TTFT, Tok/s, Prefill/s, ±, Voll %, J/1k, Q/Wh, GPU %). Ein Test stellt sicher, dass jede Spalte einen Hilfetext hat.
+
 ### 2.5.35 — 13.12.2026
 
 - Run-History: Grenze von 500 auf 2000 abgeschlossene Runs erhöht (`DEFAULT_RUN_HISTORY_LIMIT`, Weboberfläche und TUI), weil einzelne Benchmark-Anfragen die Liste sonst nach einem Lauf verdrängen.
