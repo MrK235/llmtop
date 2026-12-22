@@ -156,14 +156,9 @@ class LiveSampler:
         return state
 
 
-def _is_uma(gpu):
-    return llmtop_sources.is_uma_gpu(gpu)
-
-
 def _vram_values(gpus):
     """VRAM-Anteile für Verläufe; feste iGPU-Bereiche zählen nur ohne eigene Grafikkarte."""
-    values = [g["vram_pct"] for g in gpus if isinstance(g.get("vram_pct"), (int, float)) and not _is_uma(g)]
-    return values or [g["vram_pct"] for g in gpus if isinstance(g.get("vram_pct"), (int, float))]
+    return [g["vram_pct"] for g in llmtop_sources.compute_gpus(gpus) if isinstance(g.get("vram_pct"), (int, float))]
 
 
 def _sensor_totals(sensors):
@@ -466,6 +461,8 @@ class WebBench:
         for profile in llmtop_bench.PROFILES:
             tasks = llmtop_bench.select_tasks(profile)
             profiles[profile] = {"tasks": len(tasks),
+                                 # Kontext, den Langkontext-Aufgaben unabhängig vom eingestellten num_ctx belegen
+                                 "long_context": max([t.get("num_ctx") or 0 for t in tasks] or [0]),
                                  "per_category": {c: sum(1 for t in tasks if t["category"] == c)
                                                   for c in llmtop_bench.CATEGORIES}}
         walls = [t["metrics"]["wall_s"] for s in sessions for m in s.get("models", [])
@@ -1464,11 +1461,11 @@ PAGE = r"""<!doctype html>
 @media (prefers-color-scheme:light){:root:not([data-theme="dark"]){
   --bg:#f3f5f5;--panel:#ffffff;--panel2:#f7f9f9;--line:#dfe4e5;--line2:#cfd6d8;
   --text:#1b2224;--dim:#4f5b5f;--faint:#667275;--cyan:#00796c;--cyan-ink:#e6f6f3;
-  --green:#1f8442;--amber:#8f6608;--orange:#c4621a;--red:#cf3a3a;--yellow:#9a8a12;color-scheme:light;}}
+  --green:#1f8442;--amber:#8f6608;--orange:#ad5210;--red:#cf3a3a;--yellow:#9a8a12;color-scheme:light;}}
 :root[data-theme="light"]{
   --bg:#f3f5f5;--panel:#ffffff;--panel2:#f7f9f9;--line:#dfe4e5;--line2:#cfd6d8;
   --text:#1b2224;--dim:#4f5b5f;--faint:#667275;--cyan:#00796c;--cyan-ink:#e6f6f3;
-  --green:#1f8442;--amber:#8f6608;--orange:#c4621a;--red:#cf3a3a;--yellow:#9a8a12;color-scheme:light;}
+  --green:#1f8442;--amber:#8f6608;--orange:#ad5210;--red:#cf3a3a;--yellow:#9a8a12;color-scheme:light;}
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 var(--sans)}
 html{overflow-x:clip}
@@ -1603,12 +1600,19 @@ td.col-source_label{max-width:clamp(150px,17vw,380px);overflow:hidden;text-overf
 td.wrap{white-space:normal;min-width:110px}
 td.wrap .cap{display:inline-block;margin:1px 3px 1px 0}
 /* Schmalere Fenster: weniger wichtige Zahlenspalten ausblenden (Details im Detailfenster) */
-@media (max-width:1400px){.col-prefill_rate,.col-prompt_tokens,#lead .col-prefill,#lead .col-load{display:none}
+@media (max-width:1600px){.col-prefill_rate,.col-prompt_tokens{display:none}}
+td.qcell{max-width:150px;overflow:hidden;text-overflow:ellipsis}
+td.hintcell{white-space:nowrap;max-width:210px;overflow:hidden;text-overflow:ellipsis}
+#bench-models td.wrap{min-width:150px}
+.only-small{display:none}
+label.chk.none{color:var(--faint);cursor:default}
+@media (max-width:1400px){#lead .col-prefill,#lead .col-load{display:none}
   .g-bench{grid-template-columns:clamp(300px,24%,330px) minmax(0,1fr)}#lead .mini{width:36px;margin-left:6px}}
 @media (min-width:2100px){.g-result.with-heat{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);align-items:start}.g-result #task-panel{grid-column:1/-1}}
 @media (max-width:1280px){.g-bench{grid-template-columns:310px minmax(0,1fr)}}
 .grid>*{min-width:0}
-@media (max-width:1000px){.g-bench{grid-template-columns:1fr}.side{position:static!important;max-height:none!important}.sessions{max-height:260px}}
+@media (max-width:1000px){.g-bench{grid-template-columns:1fr}.side{position:static!important;max-height:none!important}.sessions{max-height:260px}
+  .only-small{display:inline-block}body[data-bench="new"] .side:not(.show) .sessions,body[data-bench="run"] .side:not(.show) .sessions{display:none}}
 .side{position:sticky;top:72px;max-height:calc(100vh - 92px);display:flex;flex-direction:column;overflow:hidden}
 .side .sessions{flex:1;overflow:auto;min-height:0}
 .btn.sm{padding:3px 10px;font-size:12.5px}
@@ -1764,6 +1768,10 @@ textarea{background:var(--panel2);border:1px solid var(--line);border-radius:4px
 /* Aktionen der Modellliste bleiben auch bei waagerechtem Scrollen sichtbar */
 #adm-models td:last-child,#adm-models th:last-child{position:sticky;right:0;background:var(--panel);box-shadow:-1px 0 0 var(--line)}
 #adm-models tr.click:hover td:last-child{background:var(--panel2)}
+/* Tippflächen auf Touchgeräten */
+@media (max-width:640px),(pointer:coarse){.iconbtn,.acts .iconbtn,.seg button,.btn.sm,select,input[type=text],input[type=search],input[type=number]{min-height:32px}
+  label.chk{min-height:32px}tr .gd{padding:4px 10px}}
+@media (max-width:640px){.ph{flex-wrap:wrap}.ph .right{flex-wrap:wrap;margin-left:0}#view-new .ph .right{width:100%}}
 @media (max-width:640px){nav kbd{display:none}nav button{padding:6px 9px}#adm-models td.mono{min-width:170px}}
 /* Runs: ein Scrollbereich (Tabelle), keine zweite Seitenleiste */
 body[data-tab="runs"] footer{display:none}
@@ -1814,7 +1822,7 @@ tr.click:focus-visible td,.srow:focus-visible,th.sort:focus-visible{outline:2px 
     <div id="cr-body"></div>
    </div>
    <div class="panel">
-    <div class="ph"><h2>Ollama</h2><span class="sub" id="ollama-host"></span><span class="right sub" id="ollama-count"></span></div>
+    <div class="ph"><h2>Geladene Modelle</h2><span class="sub" id="ollama-host"></span><span class="right sub" id="ollama-count"></span></div>
     <div id="models"></div>
    </div>
    <!-- Verlauf in der rechten Spalte: füllt den Platz neben dem Status-Panel -->
@@ -1846,7 +1854,7 @@ tr.click:focus-visible td,.srow:focus-visible,th.sort:focus-visible{outline:2px 
   <aside class="panel side">
    <div class="ph"><h2>Benchmark</h2><span class="right"><button class="btn primary sm" id="nav-new">+ Neuer Lauf</button></span></div>
    <div id="side-run" class="srow live hidden" tabindex="0" role="button" aria-label="Laufenden Benchmark anzeigen"></div>
-   <div class="sh" style="padding-bottom:8px"><span>Sitzungen</span><span class="sub" id="session-count"></span></div>
+   <div class="sh" style="padding-bottom:8px"><span>Sitzungen</span><span class="sub" id="session-count"></span><button class="iconbtn only-small" id="side-toggle" aria-expanded="false" style="margin-left:auto">anzeigen</button></div>
    <div class="sessions" id="sessions"><div class="empty">Keine Sitzungen.</div></div>
   </aside>
   <div class="bench-main">
@@ -1886,7 +1894,7 @@ tr.click:focus-visible td,.srow:focus-visible,th.sort:focus-visible{outline:2px 
     </details>
     <div class="cfgfoot">
      <div class="hint" id="param-note"></div>
-     <div class="err" id="bench-error"></div>
+     <div class="err" id="bench-error" role="alert"></div>
      <span class="hint mono" id="bench-estimate" style="margin-left:auto"></span>
      <button class="btn primary" id="bench-start" disabled>Benchmark starten</button>
     </div>
@@ -1924,7 +1932,7 @@ tr.click:focus-visible td,.srow:focus-visible,th.sort:focus-visible{outline:2px 
      <button class="btn sm" id="update-all" title="Lädt jedes installierte Modell neu; übertragen wird nur, was sich auf dem Server geändert hat">Alle aktualisieren</button>
      <span class="hint">Namen aus der Ollama-Bibliothek (ollama.com/library) oder von Hugging Face</span>
     </div>
-    <div class="err" id="adm-error" style="padding:0 14px"></div>
+    <div class="err" id="adm-error" role="alert" style="padding:0 14px"></div>
     <div class="toolbar">
      <input type="search" id="adm-filter" placeholder="Modelle filtern" aria-label="Modelle filtern" style="width:220px">
      <span class="hint" id="adm-count" style="margin-left:auto"></span>
@@ -1945,8 +1953,9 @@ tr.click:focus-visible td,.srow:focus-visible,th.sort:focus-visible{outline:2px 
 </section>
 </main>
 
-<aside class="drawer" id="drawer" aria-hidden="true" role="dialog" aria-labelledby="drawer-title" inert>
- <div class="ph"><h2 id="drawer-title">Details</h2><span class="right"><button class="iconbtn" id="drawer-close" aria-label="Details schließen (Esc)">Esc</button></span></div>
+<div class="sr-only" id="live" role="status" aria-live="polite"></div>
+<aside class="drawer" id="drawer" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="drawer-title" inert>
+ <div class="ph"><h2 id="drawer-title">Details</h2><span class="right"><button class="iconbtn" id="drawer-close" title="Taste Esc">Schließen</button></span></div>
  <div class="pb" id="drawer-body"></div>
 </aside>
 
@@ -1981,6 +1990,9 @@ const STATUS_CLS = {running: "cyan", completed: "green", cancelled: "amber", err
 const BSTATUS = {completed: "abgeschlossen", aborted: "abgebrochen", running: "unvollständig", failed: "fehlgeschlagen"};
 const BSTATUS_CLS = {completed: "green", aborted: "amber", running: "cyan", failed: "red"};
 const sym = s => !isNum(s) ? "–" : s >= .99 ? "✓" : s <= 0 ? "✗" : "◐";
+
+const announce = msg => { const el = $("#live"); el.textContent = ""; setTimeout(() => { el.textContent = msg; }, 50); };
+const ariaSort = (on, desc) => ` aria-sort="${on ? (desc ? "descending" : "ascending") : "none"}"`;
 
 async function api(path, opts = {}) {
   const init = {headers: {}};
@@ -2076,7 +2088,7 @@ function renderCharts(st) {
 
 /* ---------------- Zustand ---------------- */
 const S = {tab: "monitor", status: null, runKey: null, history: [], groups: [], expanded: new Set(), runSort: {col: "finished_at", desc: true}, runSource: "", runFilter: "",
-  adm: {models: null, filter: "", sort: {col: "name", desc: false}, pulls: [], config: null, edits: {}, lastLoad: 0, error: ""},
+  adm: {models: null, busy: {}, filter: "", sort: {col: "name", desc: false}, pulls: [], config: null, edits: {}, lastLoad: 0, error: ""},
   bench: {options: null, selected: new Set(), profile: "quick", cats: null, view: null, params: null, paramsRendered: false, judge: null, sessions: [], current: null, detail: null,
           sort: {col: "quality", desc: true}, msort: {col: "model", desc: false}, model: null, state: null, lastRunning: false}};
 
@@ -2195,16 +2207,16 @@ function renderSystem(st) {
   }).join("");
 }
 function unloadText(exp) {
-  if (!exp) return "unload ?";
+  if (!exp) return "Entladezeit unbekannt";
   const s = Math.floor((new Date(exp) - Date.now()) / 1000);
-  if (isNaN(s)) return "unload ?"; if (s < 0) return "unload jetzt"; if (s >= 365 * 86400) return "dauerhaft geladen";
-  if (s >= 86400) return `unload in ${Math.floor(s / 86400)} d ${Math.floor(s % 86400 / 3600)} h`;
-  if (s >= 3600) return `unload in ${Math.floor(s / 3600)}:${String(Math.floor(s % 3600 / 60)).padStart(2, "0")} h`;
-  return `unload in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  if (isNaN(s)) return "Entladezeit unbekannt"; if (s < 0) return "wird entladen"; if (s >= 365 * 86400) return "dauerhaft geladen";
+  if (s >= 86400) return `entlädt in ${Math.floor(s / 86400)} d ${Math.floor(s % 86400 / 3600)} h`;
+  if (s >= 3600) return `entlädt in ${Math.floor(s / 3600)}:${String(Math.floor(s % 3600 / 60)).padStart(2, "0")} h`;
+  return `entlädt in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 function renderModels(st) {
   const o = st.ollama || {}, sm = (st.strata || {}).models || [];
-  $("#ollama-host").textContent = st.host;
+  $("#ollama-host").textContent = sm.length ? "Ollama und Strata" : st.host;
   const ms = (o.ok ? o.models || [] : []).concat(sm);
   if (!ms.length) {
     $("#ollama-count").textContent = "";
@@ -2214,13 +2226,15 @@ function renderModels(st) {
   $("#ollama-count").textContent = ms.length === 1 ? "1 Modell geladen" : ms.length + " Modelle geladen";
   $("#models").morphHTML = ms.map(m => {
     const d = m.details || {}, st_ = m.backend === "strata", size = Math.max(0, m.size || 0), vram = size ? Math.max(0, Math.min(size, m.size_vram || 0)) : 0;
-    const gp = size && !(st_ && m.vram_measured === false) ? 100 * vram / size : null;
+    const gp = size && m.vram_measured !== false ? 100 * vram / size : null;
+    // Strata teilt große Modelle absichtlich zwischen VRAM und RAM auf: keine Warnfarbe
+    const gc = st_ ? "cyan" : offCls(gp);
     const tags = [d.parameter_size, d.quantization_level, m.context_length ? "ctx " + m.context_length : "", st_ && m.kv ? "KV " + m.kv : ""].filter(Boolean).map(t => `<span class="tag">${esc(t)}</span>`).join("");
     const badge = st_ ? `<span class="tag">Strata${m.state && m.state !== "ready" ? " · " + esc(m.state) : ""}</span>` : "";
     return `<div class="model"><div class="top"><span class="name">${esc(m.name)}</span>${badge}
       ${tags}<span class="unload">${m.expires_at ? esc(unloadText(m.expires_at)) : ""}</span></div>
-      <div class="split" title="GPU ${fx(gp, 0)} % · CPU ${fx(isNum(gp) ? 100 - gp : null, 0)} %"><span class="bg-${offCls(gp)}" style="width:${gp || 0}%"></span><span class="bg-dim" style="width:${isNum(gp) ? 100 - gp : 0}%;opacity:.5"></span></div>
-      <div class="legend"><span><i class="bg-${offCls(gp)}"></i>VRAM ${isNum(gp) ? bytes(vram) + " · " + fx(gp, 0) + " %" : "n/a"}</span><span><i class="bg-dim"></i>RAM ${bytes(size - vram)}</span><span>gesamt ${bytes(size)}</span></div></div>`;
+      <div class="split" title="GPU ${fx(gp, 0)} % · CPU ${fx(isNum(gp) ? 100 - gp : null, 0)} %"><span class="bg-${gc}" style="width:${gp || 0}%"></span><span class="bg-dim" style="width:${isNum(gp) ? 100 - gp : 0}%;opacity:.5"></span></div>
+      <div class="legend"><span><i class="bg-${gc}"></i>VRAM ${isNum(gp) ? bytes(vram) + " · " + fx(gp, 0) + " %" : "n/a"}</span><span><i class="bg-dim"></i>RAM ${bytes(size - vram)}</span><span>gesamt ${bytes(size)}</span>${m.size_estimated ? '<span title="Ollama meldet für dieses Modell eine unplausible Größe; VRAM am Prozess gemessen, Gesamtgröße aus der Modelldatei">am Prozess gemessen</span>' : m.vram_measured === false && !st_ ? '<span title="Ollama meldet eine unplausible Größe und der Prozess ist nicht messbar">Angabe von Ollama unplausibel</span>' : ""}</div></div>`;
   }).join("");
 }
 function ctxCell(r) {
@@ -2243,12 +2257,15 @@ function renderCurrentRun(st) {
     body.morphHTML = `<div class="crempty"><b>Kein aktiver Run</b>Runs erscheinen hier live, sobald Open WebUI, Pi, Hermes, <span class="mono">--chat</span>/<span class="mono">--generate</span> oder der Benchmark eine Anfrage stellt.</div>`;
     return;
   }
-  if (!runs.some(r => r.track_key === S.runKey)) S.runKey = runs[0].track_key;
+  const chosen = runs.find(r => r.track_key === S.runKey);
+  if (!chosen) S.runPinned = false;
+  // Dem laufenden Run folgen; nur eine eigene Auswahl bleibt stehen, solange es sie gibt.
+  if (!chosen || (!S.runPinned && chosen.status !== "running")) S.runKey = runs[0].track_key;
   const r = runs.find(x => x.track_key === S.runKey);
   const nRun = runs.filter(x => x.status === "running").length;
   $("#cr-sub").textContent = nRun ? (nRun === 1 ? "1 aktiv" : nRun + " aktiv") : "beendet";
   pick.morphHTML = runs.length > 1 ? `<div class="seg">${runs.map((x, i) => `<button data-k="${esc(x.track_key)}" aria-pressed="${x.track_key === S.runKey}" title="${esc(x.model)}">${esc(({"open-webui": "WebUI", "ollama-cli": "CLI"})[x.source] || x.source_label.split(/[ /·]/)[0])} ${i + 1}</button>`).join("")}</div>` : "";
-  $$("#cr-pick button").forEach(b => b.onclick = () => { S.runKey = b.dataset.k; renderCurrentRun(S.status); });
+  $$("#cr-pick button").forEach(b => b.onclick = () => { S.runKey = b.dataset.k; S.runPinned = true; renderCurrentRun(S.status); });
   const tr = (st.run_series || {})[r.track_key] || {points: []}, P = tr.points || [];
   const t = liveSeconds(r), xmax = Math.max(30, isNum(t) ? t : 0, P.length ? P[P.length - 1].t : 0);
   const rate = isNum(r.rate) ? r.rate : [...P].reverse().map(p => p.rate).find(isNum);
@@ -2299,7 +2316,7 @@ const HELP_RUN = {
   finished_at: "Zeitpunkt, an dem der Run endete (bei Gruppen: der neueste Run)",
   source_label: "Woher der Run stammt: Open WebUI, Pi, Hermes, Ollama-CLI oder Benchmark",
   model: "Modell, das die Anfrage beantwortet hat; ×N = Zahl der Runs in der Gruppe",
-  status: "Ergebnis des Runs: fertig, abgebrochen oder Fehler",
+  status: "Ergebnis des Runs: erledigt, abgebrochen oder Fehler",
   total_tokens: "Prompt- plus Ausgabetoken des Runs",
   prompt_tokens: "Token der Eingabe (Prompt samt Verlauf), die das Modell verarbeitet hat",
   output_tokens: "Token, die das Modell erzeugt hat (inkl. Denkblock)",
@@ -2365,7 +2382,7 @@ const RCOLS = [C.time, C.source, C.model, C.status, C.prompt, C.output, C.ctx, C
 function renderGroupTable(sel, groups, cols, sort, details = true) {
   const el = $(sel); if (!el) return;
   const head = cols.map(([k, l, n]) => sort
-    ? `<th tabindex="0" class="sort${n ? " n" : ""}${k === sort.col ? " active" : ""} col-${k}" data-k="${k}"${tip(HELP_RUN, k)}>${l}${k === sort.col ? (sort.desc ? " ▾" : " ▴") : ""}</th>`
+    ? `<th tabindex="0" class="sort${n ? " n" : ""}${k === sort.col ? " active" : ""} col-${k}" data-k="${k}"${tip(HELP_RUN, k)}${ariaSort(k === sort.col, sort.desc)}>${l}${k === sort.col ? (sort.desc ? " ▾" : " ▴") : ""}</th>`
     : `<th class="${n ? "n " : ""}col-${k}"${tip(HELP_RUN, k)}>${l}</th>`).join("") + (details ? `<th></th>` : "");
   const rows = [], refs = [];
   for (const g of groups) {
@@ -2430,13 +2447,21 @@ function showGroup(g) {
 }
 
 /* ---------------- Runs-Tab ---------------- */
+// Gruppe auf die passenden Runs verkleinern: Werte des neuesten Runs, Dauer, Energie,
+// Kompaktierungen und Tokens als Summe (wie auf dem Server für ganze Gruppen).
+function regroup(g, runs) {
+  const total = k => { const v = runs.map(r => r[k]).filter(isNum); return v.length ? v.reduce((a, b) => a + b, 0) : null; };
+  const aggregate = Object.assign({}, runs[0], {source_label: g.aggregate.source_label, identity: g.aggregate.identity,
+    total_duration_s: total("total_duration_s"), energy_j: total("energy_j"), compactions: total("compactions") || 0, group_tokens: total("total_tokens")});
+  return Object.assign({}, g, {runs, count: runs.length, aggregate});
+}
 function filteredGroups() {
   const f = S.runFilter.toLowerCase();
   const groups = S.groups.map(g => {
     if (S.runSource && g.aggregate.source !== S.runSource) return null;
     if (!f) return g;
     const runs = g.runs.filter(r => String(r.model || "").toLowerCase().includes(f));
-    return runs.length ? Object.assign({}, g, {runs}) : null;
+    return runs.length === g.runs.length ? g : runs.length ? regroup(g, runs) : null;
   }).filter(Boolean);
   // Gruppen werden wie in der TUI nach den Werten ihres neuesten Runs sortiert.
   const {col, desc} = S.runSort, v = g => g.grouped ? g.aggregate[col] : g.runs[0][col];
@@ -2492,12 +2517,13 @@ const PARAM_HELP = {temperature: "Zufälligkeit der Ausgabe", top_p: "Nucleus-Sa
   num_predict: "Ausgabe-Limit für alle Aufgaben; leer = Wert je Aufgabe", keep_alive: "Verweildauer im Speicher, z. B. 10m, 1h, 0, -1",
   think: "Denkmodus: auto = Modellstandard, aus unterdrückt den Denkblock (spart Ausgabe-Limit), an erzwingt ihn; bei Denkmodellen zusammen mit einem höheren num_predict nutzen"};
 function setView(v) {
-  S.bench.view = v;
+  S.bench.view = v; document.body.dataset.bench = v;
   ["new", "run", "result"].forEach(x => $("#view-" + x).classList.toggle("hidden", x !== v));
   $$("#sessions .srow").forEach(r => r.classList.toggle("sel", v === "result" && r.dataset.id === S.bench.current));
   $("#side-run").classList.toggle("sel", v === "run");
   $("#nav-new").disabled = v === "new";
 }
+$("#side-toggle").onclick = () => { const on = $(".side").classList.toggle("show"); $("#side-toggle").textContent = on ? "ausblenden" : "anzeigen"; $("#side-toggle").setAttribute("aria-expanded", String(on)); };
 $("#nav-new").onclick = async () => { setView("new"); if (!S.bench.options) await loadBenchOptions(); };
 function catList() { return S.bench.cats ?? Object.keys((S.bench.options || {}).categories || {}); }
 function benchTasks() {
@@ -2546,7 +2572,8 @@ function updateParamState() {
   if (ctx) {
     const small = (S.bench.options.models || []).filter(m => S.bench.selected.has(m.key) && isNum(m.context_length) && m.context_length < ctx);
     if (small.length) notes.push(`num_ctx ${ctx} überschreitet die Kontextlänge von ${small.map(m => m.model).join(", ")}.`);
-    if (ctx < 8192 && catList().includes("langkontext")) notes.push("Langkontext-Aufgaben sind für num_ctx 8192 ausgelegt.");
+    const need = S.bench.options.profiles[S.bench.profile].long_context;
+    if (need && ctx < need && ch.includes("num_ctx") && catList().includes("langkontext")) notes.push(`Langkontext-Aufgaben nutzen unabhängig davon ${need.toLocaleString("de-DE")} Token Kontext.`);
   }
   $("#param-note").textContent = notes.join(" ");
   const sum = $("#adv-sum");
@@ -2557,8 +2584,8 @@ function updateParamState() {
 $("#adv").addEventListener("toggle", () => { try { localStorage.setItem("llmtop-adv", $("#adv").open ? "1" : "0"); } catch (e) {} });
 try { if (localStorage.getItem("llmtop-adv") === "1") $("#adv").open = true; } catch (e) {}
 $("#param-reset").onclick = () => { S.bench.params = paramDefaults(); renderParams(); };
-const MODEL_COLS = [["model", "Modell"], ["params", "Parameter"], ["quant", "Quant."], ["size_bytes", "Größe", "n"],
-  ["context_length", "Kontext max.", "n"], ["caps", "Fähigkeiten"], ["vram", "VRAM"]];
+const MODEL_COLS = [["model", "Modell"], ["vram", "VRAM"], ["params", "Parameter"], ["quant", "Quant."], ["size_bytes", "Größe", "n"],
+  ["context_length", "Kontext max.", "n"], ["caps", "Fähigkeiten"]];
 function paramCount(p) { const m = /([\d.]+)\s*([KMBT]?)/i.exec(p || ""); return m ? parseFloat(m[1]) * ({K: 1e3, M: 1e6, B: 1e9, T: 1e12}[m[2].toUpperCase()] || 1) : null; }
 function modelSortKey(m, col) {
   if (col === "params") return paramCount(m.params);
@@ -2585,9 +2612,9 @@ function renderModelTable() {
   const caps = m => (m.capabilities || []).filter(c => c !== "completion").map(c => `<span class="cap">${esc(c)}</span>`).join("") || `<span class="c-dim">–</span>`;
   $("#bench-models").morphHTML = `<table><thead><tr><th style="width:30px"></th>${MODEL_COLS.map(([k, l, c]) => `<th tabindex="0" class="sort${c ? " " + c : ""}${sort.col === k ? " active" : ""}" data-k="${k}"${tip(HELP_MODELS, k)} aria-sort="${sort.col === k ? (sort.desc ? "descending" : "ascending") : "none"}">${l}${sort.col === k ? (sort.desc ? " ↓" : " ↑") : ""}</th>`).join("")}</tr></thead><tbody>` +
     ms.map((m, i) => `<tr tabindex="0" class="click${S.bench.selected.has(m.key) ? " sel" : " off"}" data-i="${i}"${m.embedding_only ? ' aria-disabled="true" title="reines Embedding-Modell – nicht testbar"' : ""}><td><input type="checkbox" aria-label="${esc(m.model)} auswählen" ${S.bench.selected.has(m.key) ? "checked" : ""}${m.embedding_only ? " disabled" : ""}></td>
-      <td class="mono">${esc(m.model)}${m.backend === "strata" ? ' <span class="pill c-cyan" title="Strata-Server (OpenAI-kompatibel)">Strata</span>' : ""}</td><td class="mono">${esc(m.params || "–")}</td><td class="mono">${esc(m.quant || "–")}</td>
-      <td class="n">${bytes(m.size_bytes)}</td><td class="n">${isNum(m.context_length) ? tok(m.context_length) : "–"}</td><td class="wrap">${caps(m)}</td>
-      <td class="wrap ${/passt/.test(m.hint || "") ? "c-green" : m.hint ? "c-amber" : "c-dim"}">${esc(m.hint || "–")}</td></tr>`).join("") + `</tbody></table>`;
+      <td class="mono">${esc(m.model)}${m.backend === "strata" ? ' <span class="pill c-cyan" title="Strata-Server (OpenAI-kompatibel)">Strata</span>' : ""}</td>
+      <td class="hintcell ${/passt|läuft/.test(m.hint || "") ? "c-green" : m.hint ? "c-amber" : "c-dim"}" title="${esc(m.hint || "")}">${esc((m.hint || "–").replace(/^wird beim Lauf gestartet.*/, "Modellwechsel nötig").replace(/^nur Embedding.*/, "nur Embedding"))}</td><td class="mono">${esc(m.params || "–")}</td><td class="mono qcell" title="${esc(m.quant || "")}">${esc(m.quant || "–")}</td>
+      <td class="n">${bytes(m.size_bytes)}</td><td class="n">${isNum(m.context_length) ? tok(m.context_length) : "–"}</td><td class="wrap">${caps(m)}</td></tr>`).join("") + `</tbody></table>`;
   $$("#bench-models th.sort").forEach(th => th.onclick = () => { const k = th.dataset.k; S.bench.msort = {col: k, desc: sort.col === k ? !sort.desc : ["size_bytes", "context_length"].includes(k)}; renderModelTable(); });
   $$("#bench-models tbody tr").forEach(tr => tr.onclick = () => {
     if (ms[+tr.dataset.i].embedding_only) { $("#bench-error").textContent = ms[+tr.dataset.i].model + " ist ein reines Embedding-Modell und nicht testbar."; return; }
@@ -2618,8 +2645,10 @@ function renderBenchForm() {
   renderModelTable();
   if (!$("#bench-preset").options.length || $("#bench-preset").options.length - 1 !== Object.keys(o.presets || {}).length) renderPresetSelect();
   const per = o.profiles[S.bench.profile].per_category, cats = catList();
-  $("#bench-cats").innerHTML = Object.entries(o.categories).map(([k, l]) => `<label class="chk"><input type="checkbox" data-k="${k}" ${cats.includes(k) ? "checked" : ""}>${esc(l)}<span class="cnt">${per[k] || 0}</span></label>`).join("");
-  $$("#bench-cats input").forEach(inp => inp.onchange = () => { S.bench.cats = $$("#bench-cats input").filter(x => x.checked).map(x => x.dataset.k); renderBenchForm(); });
+  $("#bench-cats").innerHTML = Object.entries(o.categories).map(([k, l]) => per[k] ? `<label class="chk"><input type="checkbox" data-k="${k}" ${cats.includes(k) ? "checked" : ""}>${esc(l)}<span class="cnt">${per[k]}</span></label>`
+    : `<label class="chk none" title="Im Profil ${esc(S.bench.profile)} gibt es hierfür keine Aufgabe"><input type="checkbox" disabled>${esc(l)}<span class="cnt">0</span></label>`).join("");
+  $$("#bench-cats input").forEach(inp => inp.onchange = () => { const off = catList().filter(k => !per[k]);  // Auswahl für andere Profile behalten
+    S.bench.cats = $$("#bench-cats input").filter(x => x.checked).map(x => x.dataset.k).concat(off); renderBenchForm(); });
   $$("#bench-profile button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === S.bench.profile)));
   renderJudge();
   if (!S.bench.paramsRendered) { renderParams(); S.bench.paramsRendered = true; } else updateParamState();
@@ -2706,7 +2735,7 @@ async function loadSessions() {
     const res = s.results || [], top = res.slice(0, 3);
     const rows = top.map((m, i) => `<span class="mn${i === 0 && isNum(m.quality) ? " best" : ""}" title="${esc(m.model)}${m.params ? " · " + esc(m.params) : ""}${m.quant ? " " + esc(m.quant) : ""}${m.backend === "strata" ? " · Strata" : ""}">${esc(m.model)}${m.backend === "strata" ? " · Strata" : ""}</span>
         <span class="qb"><span class="bg-${qualCls(m.quality)}" style="width:${isNum(m.quality) ? m.quality : 0}%"></span></span>
-        <span class="q c-${qualCls(m.quality)}">${fx(m.quality, 1)}</span>
+        <span class="q c-${m.partial ? "dim" : qualCls(m.quality)}"${m.partial ? ` title="Teilergebnis: ${m.tasks || 0}${m.planned ? " von " + m.planned : ""} Aufgaben"` : ""}>${fx(m.quality, 1)}${m.partial && isNum(m.quality) ? "*" : ""}</span>
         <span class="t" title="Median Decode-Rate">${isNum(m.tps) ? m.tps.toFixed(0) + " t/s" : "–"}</span>`).join("");
     const params = Object.entries(s.changed_settings || {}).map(([k, v]) => `${k} ${v === true ? "an" : v === false ? "aus" : v ?? "Modell"}`).join(", ");
     const meta = [`${s.task_count} Aufg.${s.repeat > 1 ? " × " + s.repeat : ""}`, `${s.model_count} ${s.model_count === 1 ? "Modell" : "Modelle"}`,
@@ -2820,7 +2849,7 @@ function renderResult() {
       vram: isNum(m.vram_peak_mb) ? (m.vram_peak_mb / 1024).toFixed(1) + " G" : "–", gpu: `<span class="c-${offCls(m.offload_gpu_pct)}">${fx(m.offload_gpu_pct, 0)}</span>`, qwh: fx(s.quality_per_wh, 0)};
     return cols.map(([k, , n]) => `<td class="${n ? "n " : ""}col-${k}">${out[k]}</td>`).join("");
   };
-  const head = cols.map(([k, l, n]) => `<th tabindex="0" class="sort${n ? " n" : ""}${k === col ? " active" : ""} col-${k}" data-k="${k}"${tip(HELP_BENCH, k)}>${l}${k === col ? (desc ? " ▾" : " ▴") : ""}</th>`).join("");
+  const head = cols.map(([k, l, n]) => `<th tabindex="0" class="sort${n ? " n" : ""}${k === col ? " active" : ""} col-${k}" data-k="${k}"${tip(HELP_BENCH, k)}${ariaSort(k === col, desc)}>${l}${k === col ? (desc ? " ▾" : " ▴") : ""}</th>`).join("");
   const cats = Object.keys(D.catalog ? Object.fromEntries(Object.values(D.catalog).map(t => [t.category, 1])) : {});
   const usedCats = cats.filter(c => models.some(m => isNum(((m.scores || {}).categories || (m.summary || {}).categories || {})[c])));
   const catNames = (S.bench.options || {}).categories || {};
@@ -2893,7 +2922,9 @@ function renderRun(b, st) {
   side.classList.toggle("hidden", !b.running);
   if (!b.running) return;
   $("#bench-cancel").disabled = b.phase === "cancelling";
-  $("#run-phase").textContent = PHASE[b.phase] || b.phase;
+  if (S.bench.phaseName !== b.phase + (b.progress || {}).model) { S.bench.phaseName = b.phase + (b.progress || {}).model; S.bench.phaseAt = Date.now(); }
+  const slow = b.phase === "model" && Date.now() - S.bench.phaseAt > 20000;
+  $("#run-phase").textContent = (PHASE[b.phase] || b.phase) + (slow ? " · erste Antwort dauert länger als üblich (nach einem Neustart von Ollama einmalig normal)" : "");
   const cfg = b.config || {}, p = b.progress || {}, nm = (cfg.models || []).length;
   const done = b.tasks_done || 0, totalAll = b.tasks_total || null;
   const frac = totalAll ? Math.min(1, done / totalAll) : 0;
@@ -2961,6 +2992,7 @@ async function pollBench() {
   if (b.running && !was && S.bench.view !== "run") setView("run");
   if (!b.running && S.bench.view === "run" && !was) { if (S.bench.sessions.length) showSession(S.bench.sessions[0].bench_id); else setView("new"); }
   if (was && !b.running) {
+    announce("Benchmark beendet");
     if (b.error) $("#bench-error").textContent = b.error;
     await loadSessions(); if (b.bench_id) showSession(b.bench_id);
   }
@@ -2981,7 +3013,7 @@ async function admPost(action, body, okMsg) {
   try { const r = await api("/api/ollama/" + action, {body}); admError(""); if (okMsg) flash(okMsg); return r; }
   catch (e) { admError(e.message); return null; }
 }
-function flash(msg) { $("#adm-count").textContent = msg; S.adm.flashUntil = Date.now() + 4000; }
+function flash(msg) { announce(msg); $("#adm-count").textContent = msg; S.adm.flashUntil = Date.now() + 4000; }
 async function loadAdmin() {
   S.adm.lastLoad = Date.now();
   try { S.adm.models = await api("/api/ollama/models"); if (/nicht erreichbar/.test(S.adm.error)) admError(""); }
@@ -3003,14 +3035,16 @@ function renderAdmin() {
   if (!S.adm.flashUntil || Date.now() > S.adm.flashUntil) $("#adm-count").textContent = ms.length === d.models.length ? "" : `${ms.length} von ${d.models.length}`;
   if (!ms.length) { $("#adm-models").morphHTML = `<div class="empty">${d.models.length ? "Kein Modell passt zum Filter." : "Keine Modelle installiert – oben einen Namen eingeben und herunterladen."}</div>`; return; }
   const lock = d.bench_running ? ` disabled title="während eines Benchmarks gesperrt"` : "";
-  const head = ADM_COLS.map(([k, l, c]) => `<th tabindex="0" class="sort${c ? " " + c : ""}${sort.col === k ? " active" : ""}" data-k="${k}"${tip(HELP_ADM, k)}>${l}${sort.col === k ? (sort.desc ? " ↓" : " ↑") : ""}</th>`).join("") + `<th></th>`;
+  $("#pull-start").disabled = d.bench_running; $("#update-all").disabled = d.bench_running || !!S.adm.updating;
+  $("#pull-start").title = d.bench_running ? "während eines Benchmarks gesperrt" : "";
+  const head = ADM_COLS.map(([k, l, c]) => `<th tabindex="0" class="sort${c ? " " + c : ""}${sort.col === k ? " active" : ""}" data-k="${k}"${tip(HELP_ADM, k)}${ariaSort(sort.col === k, sort.desc)}>${l}${sort.col === k ? (sort.desc ? " ↓" : " ↑") : ""}</th>`).join("") + `<th></th>`;
   $("#adm-models").morphHTML = `<table><thead><tr>${head}</tr></thead><tbody>` + ms.map(m => {
     const gp = m.loaded && m.loaded_size ? 100 * (m.size_vram || 0) / m.loaded_size : null;
     const st = m.loaded ? `<span class="c-${offCls(gp)}" title="geladen · ${fx(gp, 0)} % im VRAM · ${esc(unloadText(m.expires_at))}">● ${fx(gp, 0)} % GPU</span>` : `<span class="c-dim">–</span>`;
     return `<tr tabindex="0" class="click" data-n="${esc(m.name)}"><td class="mono">${esc(m.name)}${(m.capabilities || []).filter(c => c !== "completion").map(c => ` <span class="cap">${esc(c)}</span>`).join("")}</td>
       <td class="opt">${esc(m.family || "–")}</td><td>${esc(m.params || "–")}</td><td class="opt">${esc(m.quant || "–")}</td><td class="n">${bytes(m.size)}</td>
       <td class="n opt">${isNum(m.context_length) ? tok(m.context_length) : "–"}</td><td class="opt">${when(m.modified_at)}</td><td>${st}</td>
-      <td><div class="acts">${m.loaded ? `<button class="iconbtn" data-a="unload"${lock}>Entladen</button>` : `<button class="iconbtn" data-a="load"${lock}>Laden</button>`}
+      <td><div class="acts">${S.adm.busy[m.name] ? `<button class="iconbtn" disabled>${S.adm.busy[m.name]}</button>` : m.loaded ? `<button class="iconbtn" data-a="unload"${lock}>Entladen</button>` : `<button class="iconbtn" data-a="load"${lock || ` title="Lädt das Modell mit der Verweildauer des Servers; andere Dauer in den Details"`}>Laden</button>`}
         <button class="iconbtn del" data-a="delete"${lock}>Löschen</button></div></td></tr>`;
   }).join("") + `</tbody></table>`;
   $$("#adm-models th.sort").forEach(th => th.onclick = () => { const k = th.dataset.k; S.adm.sort = {col: k, desc: sort.col === k ? !sort.desc : ["size", "modified_at", "loaded", "context_length"].includes(k)}; renderAdmin(); });
@@ -3021,9 +3055,16 @@ function renderAdmin() {
 }
 async function modelAction(a, name, btn) {
   if (a === "delete" && !confirm(`Modell „${name}“ wirklich löschen?\n\nDie Dateien werden entfernt; gemeinsam genutzte Schichten bleiben für andere Modelle erhalten. Erneut verfügbar nur durch einen neuen Download.`)) return;
-  if (btn) { btn.disabled = true; btn.textContent = {load: "lädt …", unload: "entlädt …", delete: "löscht …"}[a] || "…"; }
-  const r = await admPost(a, a === "load" ? {model: name, keep_alive: $("#mdl-keep")?.value || "-1"} : {model: name},
+  if (S.adm.busy[name]) return;
+  const label = {load: "lädt …", unload: "entlädt …", delete: "löscht …"}[a] || "…";
+  // Die Dauer gilt nur für den Knopf im Detailfenster; in der Liste entscheidet der Server.
+  const keep = a === "load" && btn && btn.id === "mdl-load" ? $("#mdl-keep").value : "";
+  S.adm.busy[name] = label;  // übersteht das Neuzeichnen der Liste
+  if (btn) { btn.disabled = true; btn.textContent = label; }
+  renderAdmin();
+  const r = await admPost(a, keep ? {model: name, keep_alive: keep} : {model: name},
     {load: `${name} geladen`, unload: `${name} entladen`, delete: `${name} gelöscht`}[a]);
+  delete S.adm.busy[name];
   if (r && a === "delete") closeDrawer();
   await loadAdmin();
   if (r && a !== "delete" && $("#drawer").classList.contains("open") && S.adm.detail === name) showModel(name);
@@ -3043,7 +3084,7 @@ async function showModel(name) {
   $("#drawer-body").innerHTML = `
     <div class="acts" style="justify-content:flex-start;gap:8px;margin-bottom:10px;flex-wrap:wrap">
       ${row.loaded ? `<button class="btn sm" id="mdl-unload"${lock}>Entladen</button>` : `<button class="btn sm" id="mdl-load"${lock}>Laden</button>
-      <select id="mdl-keep" title="keep_alive beim Laden" aria-label="Verweildauer beim Laden"><option value="-1">dauerhaft</option><option value="5m">5 min</option><option value="30m">30 min</option><option value="1h">1 h</option><option value="4h">4 h</option></select>`}
+      <select id="mdl-keep" title="keep_alive beim Laden" aria-label="Verweildauer beim Laden"><option value="">Standard des Servers</option><option value="-1">dauerhaft</option><option value="5m">5 min</option><option value="30m">30 min</option><option value="1h">1 h</option><option value="4h">4 h</option></select>`}
       <button class="btn sm danger" id="mdl-delete" style="margin-left:auto"${lock}>Löschen</button></div>
     ${row.loaded ? `<div class="hint" style="margin-bottom:8px">Geladen · ${bytes(row.size_vram)} VRAM von ${bytes(row.loaded_size)} · ctx ${row.loaded_context ?? "–"} · ${esc(unloadText(row.expires_at))}</div>` : ""}
     <dl class="kv">${kv.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
@@ -3076,7 +3117,7 @@ function paramFromModelfile(text, key) {
 }
 async function loadPulls() {
   try { const r = await api("/api/ollama/pulls"); S.adm.pulls = r.pulls || []; S.adm.updating = !!r.updating; } catch (e) { return; }
-  $("#update-all").disabled = S.adm.updating;
+  $("#update-all").disabled = S.adm.updating || !!(S.adm.models || {}).bench_running;
   const wasRunning = S.adm.pullsRunning, running = S.adm.updating || S.adm.pulls.some(j => /running|cancelling/.test(j.state));
   S.adm.pullsRunning = running;
   if (wasRunning && !running) loadAdmin();

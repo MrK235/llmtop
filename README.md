@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.41** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.42** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an und trägt zwei Starter mit Symbol ins Anwendungsmenü ein: **llmtop TUI** (öffnet die Terminal-Ansicht im Terminal) und **llmtop Web** (startet `llmtop --web --web-open` im Terminal und öffnet die Oberfläche im Browser; läuft sie schon, wird nur der Browser geöffnet; das Terminal zu schließen beendet den Server). Als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.41_all.deb
+sudo apt install ./llmtop_2.5.42_all.deb
 llmtop --version
 ```
 
@@ -578,7 +578,7 @@ Die Seite nutzt die Fensterbreite bis 2400 px (Rand wächst mit). Der Monitor
 zeigt Status links und aktuellen Run, Ollama und Verlauf rechts; im Benchmark
 stehen Ergebnis und Kategorien ab 2100 px nebeneinander, die Konfiguration der
 Ollama-Verwaltung wächst mit. Unter 1400 px entfallen in Runs und Rangliste
-weniger wichtige Zahlenspalten (Prompt, Prefill, Laden; Werte bleiben in den
+weniger wichtige Zahlenspalten (Prompt und Prefill ab 1600 Pixel abwärts, Laden ab 1400; Werte bleiben in den
 Details), lange Quellen werden mit Tooltip gekürzt, Fähigkeiten und Hinweise
 brechen um. Geprüft ohne waagerechtes Scrollen bei 1280, 1440, 1920 und 2560 px.
 
@@ -594,7 +594,8 @@ Feste iGPU-Speicherbereiche (sysfs, ≤ 2 GiB) erscheinen neutral (Cyan) und
 zählen im VRAM-Verlauf nur ohne eigene Grafikkarte. Wie die TUI startet `--web` bei Bedarf den lokalen Collector, damit
 Adapter-Runs live erscheinen. Ein Benchmark läuft über denselben Runner wie
 `--bench` und wird in `bench.jsonl` gespeichert; je Server läuft höchstens ein
-Benchmark gleichzeitig. Esc schließt das Detailfenster.
+Benchmark gleichzeitig. Esc oder „Schließen“ schließt das Detailfenster. „Aktueller Run“ folgt dem
+laufenden Run; ein angeklickter Run bleibt ausgewählt, solange er angezeigt wird.
 
 Die Graphen zum aktuellen Run verwenden nur gemeldete und gemessene Werte:
 Laufzeit, GPU-Last und Leistung werden während des Runs jede Sekunde erfasst,
@@ -622,7 +623,8 @@ bisherige Suite-ID. Die Sitzung speichert die verwendeten Parameter; die
 Sitzungsliste markiert angepasste Läufe mit „Param.“.
 
 Ollama-Verwaltung: Alle Aktionen laufen über die Ollama-API des mit `--host`
-gewählten Servers. Laden, Entladen und Löschen sind gesperrt, solange ein
+gewählten Servers. „Laden“ in der Liste nutzt die Verweildauer des Servers (`OLLAMA_KEEP_ALIVE`),
+im Detailfenster lässt sie sich wählen. Laden, Entladen, Löschen, Downloads und neue Varianten sind gesperrt, solange ein
 Benchmark aus der Weboberfläche läuft. Ein abgebrochener Download lässt die
 bereits geladenen Teile bei Ollama liegen; ein erneuter Download setzt dort fort.
 Die Serverkonfiguration bietet Ollama nicht per API an. llmtop liest sie nur bei

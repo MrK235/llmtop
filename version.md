@@ -17,6 +17,15 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.42 — 22.12.2026
+
+- Runs: Der Modellfilter berechnet Gruppen aus den passenden Runs neu (Modell, Anzahl, Dauer, Energie, Tokens); bisher zeigte er die Werte der ganzen Gruppe. Bei Fensterbreiten bis 1600 Pixel passt die Tabelle ohne Querscrollen.
+- Monitor: „Aktueller Run“ folgt dem laufenden Run, eine eigene Auswahl bleibt stehen. Der Bereich heißt „Geladene Modelle“ und zeigt Ollama und Strata; die gewollte Aufteilung von Strata erscheint nicht mehr rot. Unplausible oder am Prozess gemessene Ollama-Größen sind gekennzeichnet. Während die Grafikkarte schläft, zeigt der VRAM-Verlauf nicht ersatzweise die iGPU.
+- Benchmark: Modellliste mit einzeiligen Zeilen und der VRAM-Einschätzung direkt hinter dem Namen; Kategorien ohne Aufgabe im Profil sind ausgegraut; der Hinweis zum Langkontext nennt den tatsächlich genutzten Kontext; Teilergebnisse tragen ein `*`; Hinweis, wenn die erste Antwort im Kaltstart ungewöhnlich lange dauert.
+- Ollama: „Laden“ in der Liste nutzt die Verweildauer des Servers statt „dauerhaft“; der Knopf bleibt bis zum Ende gesperrt.
+- Handy: kein seitliches Überlaufen mehr, die Sitzungsliste ist beim Anlegen eines Laufs eingeklappt, Bedienelemente sind mindestens 32 Pixel hoch.
+- Barrierefreiheit: Meldungen für Screenreader (`aria-live`), Sortierrichtung (`aria-sort`) in allen Tabellen, modales Detailfenster mit Knopf „Schließen“, mehr Kontrast für Orange im hellen Modus. „unload in“ heißt „entlädt in“.
+
 ### 2.5.41 — 22.12.2026
 
 - Abbruch und Zeitlimit wirken sofort, auch während ein Modell lädt oder einen langen Prompt verarbeitet (bisher erst mit dem nächsten Datenpaket, im Test nach über 60 s noch nicht). Das gilt auch für Ollama-Judges.

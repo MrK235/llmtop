@@ -256,6 +256,7 @@ def test_history_groups_keep_all_runs_and_sources_separate():
 
 
 def test_webui_collector_captures_energy():
+    llmtop._WEBUI_ENERGY_MONITORS.clear()  # Sampler unvollendeter Runs anderer Tests
     class FakeEnergyMonitor:
         def start(self):
             return self
@@ -5322,6 +5323,70 @@ def test_hermes_plugin_flushes_at_exit_and_keeps_long_runs_alive():
         assert len(plugin._finished) == plugin._MEMORY_LIMIT
     finally:
         plugin.urllib.request.urlopen = original
+
+
+# ------------------------------------------------------- Review 2.5.37: Weboberfläche --
+
+def _page_function(name):
+    """Quelltext einer Funktion der eingebetteten Seite (bis zur schließenden Klammer am Zeilenanfang)."""
+    page = llmtop_web.PAGE
+    start = page.index(f'function {name}(')
+    return page[start:page.index('\n}\n', start) + 3]
+
+
+def test_page_filter_recalculates_groups():
+    node = __import__('shutil').which('node')
+    if node is None:
+        return  # Seitenlogik läuft nur mit Node; ohne Node bleibt der Rest der Suite aussagekräftig
+    script = 'const isNum = v => typeof v === "number" && isFinite(v);\n' + _page_function('regroup') + _page_function('filteredGroups') + """
+const S = {runFilter: "GEMMA", runSource: "", runSort: {col: "finished_at", desc: true}, groups: [
+  {id: "g", grouped: true, count: 3, aggregate: {source: "pi", source_label: "Pi", identity: "x", model: "strata ×3", total_duration_s: 60, energy_j: 90},
+   runs: [{model: "strata", total_duration_s: 10}, {model: "gemma4:12b", total_duration_s: 20, energy_j: 30, total_tokens: 5}, {model: "gemma4:12b", total_duration_s: 30, energy_j: 60, total_tokens: 7}]},
+  {id: "h", grouped: false, count: 1, aggregate: {source: "pi"}, runs: [{model: "qwen"}]}]};
+const [g, ...rest] = filteredGroups();
+S.runFilter = "";
+console.log(JSON.stringify({rest: rest.length, count: g.count, a: g.aggregate, all: filteredGroups()[0].count}));
+"""
+    import subprocess
+    result = json.loads(subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=20, check=True).stdout)
+    assert result['rest'] == 0 and result['count'] == 2 and result['all'] == 3
+    aggregate = result['a']
+    assert aggregate['model'] == 'gemma4:12b' and aggregate['source_label'] == 'Pi'
+    assert (aggregate['total_duration_s'], aggregate['energy_j'], aggregate['group_tokens']) == (50, 90, 12)
+
+
+def test_page_accessibility_and_wording():
+    page = llmtop_web.PAGE
+    assert 'aria-live="polite"' in page and 'aria-modal="true"' in page and 'role="alert"' in page
+    assert page.count('ariaSort(') == 3 and '>Schließen</button>' in page
+    assert 'unload in' not in page and 'entlädt in' in page and '>Geladene Modelle<' in page
+    assert 'num_ctx 8192 ausgelegt' not in page and '|| "-1"' not in page
+    assert '--orange:#c4621a' not in page  # zu wenig Kontrast auf Weiß
+
+
+def test_bench_options_name_the_long_context():
+    with _bench_environment():
+        profiles = llmtop_web.WebBench('http://127.0.0.1:9', False).options()['profiles']
+        assert {k: v['long_context'] for k, v in profiles.items()} == {'quick': 16384, 'full': 16384, 'hard': 32768}
+
+
+def test_model_is_loaded_with_server_default_unless_chosen():
+    sent = []
+    original = llmtop_sources.ollama_request
+    llmtop_sources.ollama_request = lambda _h, _m, _p, payload, timeout=None: sent.append(payload) or {}
+    try:
+        admin = llmtop_web.OllamaAdmin('http://127.0.0.1:9')
+        admin.load('m:1b')
+        admin.load('m:1b', '-1')
+        assert 'keep_alive' not in sent[0] and sent[1]['keep_alive'] == -1
+    finally:
+        llmtop_sources.ollama_request = original
+
+
+def test_vram_history_ignores_igpu_while_the_card_sleeps():
+    sleeping = {'name': 'RTX', 'source': 'nvidia-smi', 'asleep': True, 'mem_total': None, 'vram_pct': None}
+    igpu = {'name': 'iGPU', 'source': 'sysfs', 'mem_total': 512.0, 'vram_pct': 97.0}
+    assert llmtop_web._vram_values([sleeping, igpu]) == [] and llmtop_web._vram_values([igpu]) == [97.0]
 
 
 def run_all():
