@@ -17,6 +17,10 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.45 — 22.12.2026
+
+- Tests: Der Test der TUI-Hauptschleife wartet auf das Ende der Erfassungsthreads und schreibt keine Messzeile mehr in die echte `history.jsonl`.
+
 ### 2.5.44 — 22.12.2026
 
 - Tests: unabhängig von einem laufenden Strata und von der Reihenfolge der Testfälle.

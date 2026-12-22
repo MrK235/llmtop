@@ -5503,7 +5503,13 @@ def test_main_tui_closes_windows_with_q_and_esc():
         curses.curs_set = curses.mousemask = curses.mouseinterval = lambda *_a: None
         with _isolated_state():
             collector = llmtop.CollectorService(token='')
+            before = set(threading.enumerate())
             assert llmtop_tui._run_tui('http://127.0.0.1:9', 1.0, False, 'test', ('x',), collector=collector) == 0
+            # Die Erfassungsthreads müssen vor dem Verlassen des Testordners beendet sein:
+            # sonst schreiben sie ihren letzten Stand in die echten Zustandsdateien.
+            for thread in set(threading.enumerate()) - before:
+                thread.join(timeout=5.0)
+                assert not thread.is_alive(), thread.name
         assert seen == [False, True, False, True, False, False] and not screen.keys
     finally:
         for name, value in saved.items():
