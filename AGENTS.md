@@ -84,7 +84,7 @@ Die vorhandene Suite läuft mit `python3 test_llmtop.py` (nur Standardbibliothek
 ## 6. Versions- und Git-Management
 
 ### GitHub-Nutzung
-- Das private GitHub-Repository ist `git@github.com:MrK235/llmtop.git`.
+- Das öffentliche GitHub-Repository ist `git@github.com:MrK235/llmtop.git`.
 - Der Standard-Remote heißt `origin`; der Hauptbranch ist `master`.
 - Der Zugriff erfolgt global über SSH, bevorzugt mit `~/.ssh/github_llmtop_ed25519` und einem entsprechenden `Host github.com`-Eintrag in `~/.ssh/config`.
 - Zugangsdaten, private Schlüssel und Tokens niemals ins Repository übernehmen. GitHub-Zugriff mit `ssh -T git@github.com` prüfen.
