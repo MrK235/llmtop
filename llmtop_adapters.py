@@ -228,12 +228,31 @@ def docker_service_candidates():
     return result
 
 
+def _same_service(first, second):
+    """Vergleicht zwei Dienstadressen; `localhost` und `127.0.0.1` gelten als gleich."""
+    def key(url):
+        parsed = urllib.parse.urlsplit(normalize_host(url))
+        host = (parsed.hostname or "").casefold()
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return parsed.scheme, "127.0.0.1" if host == "localhost" else host, port
+    try:
+        return key(first) == key(second)
+    except ValueError:
+        return False
+
+
 def open_webui_config():
     load_dotenv()
     setup = load_onboarding_config()
-    url = normalize_host(os.environ.get("OPEN_WEBUI_URL") or
-                         setup.get("open_webui_url") or "http://127.0.0.1:3000")
-    key = os.environ.get("OPEN_WEBUI_API_KEY") or setup.get("open_webui_api_key", "")
+    stored_url = setup.get("open_webui_url") or "http://127.0.0.1:3000"
+    url = normalize_host(os.environ.get("OPEN_WEBUI_URL") or stored_url)
+    key = os.environ.get("OPEN_WEBUI_API_KEY", "")
+    if not key and setup.get("open_webui_api_key"):
+        # Der gespeicherte Admin-Key geht nur an die Adresse, für die er eingegeben wurde.
+        if not _same_service(url, stored_url):
+            raise ValueError(f"OPEN_WEBUI_URL weicht von der gespeicherten Adresse ab; für {url} "
+                             "OPEN_WEBUI_API_KEY setzen oder --setup ausführen")
+        key = setup["open_webui_api_key"]
     token, _ = collector_config()
     if not key:
         raise ValueError("OPEN_WEBUI_API_KEY fehlt (.env oder Umgebung)")
@@ -323,10 +342,15 @@ def run_onboarding(force=False):
         config["ollama_url"] = ollama_url
     webui_url = _select_onboarding_candidate(
         "Open WebUI", discovered["open-webui"], config.get("open_webui_url"))
+    previous_webui = config.get("open_webui_url")
     if webui_url:
+        if previous_webui and not _same_service(webui_url, previous_webui):
+            config.pop("open_webui_api_key", None)  # Key der alten Adresse nicht weiterverwenden
         config["open_webui_url"] = webui_url
         load_dotenv()
-        key = os.environ.get("OPEN_WEBUI_API_KEY") or config.get("open_webui_api_key", "")
+        key = os.environ.get("OPEN_WEBUI_API_KEY", "")
+        if not key and previous_webui and _same_service(webui_url, previous_webui):
+            key = config.get("open_webui_api_key", "")
         for _attempt in range(3):
             if not key:
                 key = getpass.getpass("Open-WebUI-Admin-API-Key (leer = überspringen): ")

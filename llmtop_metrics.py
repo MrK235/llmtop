@@ -3,6 +3,7 @@ import contextlib
 import hmac
 import json
 import logging
+import math
 import os
 import sqlite3
 import subprocess
@@ -88,6 +89,22 @@ def history_path():
     )
 
 
+def valid_number(value):
+    """Endliche Zahl ab 0 (kein bool); sonst None. `Infinity`, `NaN` und Riesenwerte sind ungültig."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return value if math.isfinite(value) and value >= 0 else None
+    except OverflowError:  # Ganzzahl jenseits des float-Bereichs
+        return None
+
+
+def secret_equal(supplied, expected):
+    """Vergleicht einen Header-Wert zeitkonstant; auch Nicht-ASCII-Zeichen führen nie zu einem Fehler."""
+    return hmac.compare_digest(str(supplied or "").encode("latin-1", "replace"),
+                               str(expected or "").encode("utf-8", "replace"))
+
+
 def _utc_now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -129,11 +146,41 @@ def read_dotenv(path=".env"):
     return values
 
 
+# Die `.env` des aktuellen Ordners kann aus einer fremden Quelle stammen (z. B. ein geklontes
+# Repository). Übernommen werden deshalb nur diese Schlüssel; Programmpfade (`*_BIN`) zählen
+# ausschließlich aus der Umgebung oder der eigenen `~/.config/llmtop/.env`.
+DOTENV_KEYS = frozenset((
+    "OLLAMA_HOST", "OPEN_WEBUI_URL", "OPEN_WEBUI_API_KEY",
+    "LLMTOP_COLLECTOR_TOKEN", "LLMTOP_COLLECTOR_URL", "LLMTOP_COLLECTOR_BIND", "LLMTOP_COLLECTOR_PORT",
+    "LLMTOP_OPEN_WEBUI_DB", "LLMTOP_GATEWAY_KEY", "LLMTOP_STRATA_URL", "LLMTOP_STRATA_KEY",
+))
+DOTENV_FILE_KEYS = frozenset(("LLMTOP_HISTORY_FILE", "LLMTOP_RUN_FILE", "LLMTOP_RUN_HISTORY_FILE",
+                              "LLMTOP_BENCH_FILE"))
+
+
 def load_dotenv(path=".env"):
-    """Liest einfache KEY=VALUE-Einträge, ohne bestehende Umgebung zu überschreiben."""
+    """Übernimmt bekannte Schlüssel einer .env, ohne die bestehende Umgebung zu überschreiben.
+
+    Dateipfade gelten nur mit der Endung `.jsonl`, weil llmtop diese Dateien ersetzt.
+    """
     for key, value in read_dotenv(path).items():
-        if key not in os.environ:
+        if key in os.environ:
+            continue
+        if key in DOTENV_KEYS or (key in DOTENV_FILE_KEYS and value.endswith(".jsonl")):
             os.environ[key] = value
+        else:
+            log.debug(".env-Eintrag %s wird nicht übernommen", key)
+
+
+def user_dotenv_path():
+    """Eigene `.env` des Nutzers unter `$XDG_CONFIG_HOME/llmtop/` (gilt als vertrauenswürdig)."""
+    config_home = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+    return os.path.join(config_home, "llmtop", ".env")
+
+
+def program_setting(name):
+    """Programmpfad aus der Umgebung oder der eigenen `.env`, nie aus dem aktuellen Ordner."""
+    return (os.environ.get(name) or read_dotenv(user_dotenv_path()).get(name) or "").strip()
 
 
 def onboarding_config_path():
@@ -184,8 +231,7 @@ DOTENV_ONBOARDING_FIELDS = (
 
 def dotenv_candidates():
     """Orte, an denen eine vorhandene .env automatisch übernommen wird."""
-    config_home = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
-    return [".env", os.path.join(config_home, "llmtop", ".env")]
+    return [".env", user_dotenv_path()]
 
 
 def adopt_dotenv():
@@ -255,8 +301,8 @@ def normalize_energy(value):
         return None
     result = {}
     for key in ("energy_j", "energy_incremental_j", "baseline_power_w", "duration_s"):
-        item = value.get(key)
-        if isinstance(item, (int, float)) and not isinstance(item, bool) and item >= 0:
+        item = valid_number(value.get(key))
+        if item is not None:
             result[key] = float(item)
     for key in ("energy_source", "energy_scope"):
         item = value.get(key)
@@ -274,11 +320,10 @@ def normalize_energy(value):
             continue
         source = item.get("source")
         scope = item.get("scope")
-        energy = item.get("energy_j")
+        energy = valid_number(item.get("energy_j"))
         count = item.get("samples")
         if (not isinstance(source, str) or not source or not isinstance(scope, str)
-                or not scope or not isinstance(energy, (int, float))
-                or isinstance(energy, bool) or energy < 0):
+                or not scope or energy is None):
             continue
         entry = {"source": source[:80], "scope": scope[:120], "energy_j": float(energy)}
         if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
@@ -320,17 +365,15 @@ def normalize_run(run, final=False):
     for key in ("prompt_tokens", "output_tokens", "context_tokens", "context_limit",
                 "load_duration_s", "prompt_eval_duration_s", "eval_duration_s",
                 "total_duration_s", "first_token_duration_s", "tool_duration_s"):
-        value = run.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+        value = valid_number(run.get(key))
+        if value is not None:
             out[key] = value
-    compactions = run.get("compactions")
-    if (isinstance(compactions, (int, float)) and not isinstance(compactions, bool)
-            and compactions >= 0 and float(compactions).is_integer()):
+    compactions = valid_number(run.get("compactions"))
+    if compactions is not None and float(compactions).is_integer():
         out["compactions"] = int(compactions)
     for key in ("api_attempts", "api_errors", "tool_calls", "tool_errors"):
-        value = run.get(key)
-        if (isinstance(value, (int, float)) and not isinstance(value, bool)
-                and value >= 0 and float(value).is_integer()):
+        value = valid_number(run.get(key))
+        if value is not None and float(value).is_integer():
             out[key] = int(value)
     if source == "hermes":
         for key in ("run_kind", "platform", "activity", "execution_scope"):
@@ -348,8 +391,8 @@ def normalize_run(run, final=False):
                 out[key] = value if value in HERMES_ACTIVITIES else "other"
     for source_key, target in (("prompt_eval_count", "prompt_tokens"),
                                ("eval_count", "output_tokens")):
-        value = run.get(source_key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+        value = valid_number(run.get(source_key))
+        if value is not None:
             out[target] = value
     for source_key, target in (("load_duration", "load_duration_s"),
                                ("prompt_eval_duration", "prompt_eval_duration_s"),
@@ -380,12 +423,13 @@ def normalize_run(run, final=False):
 
 
 def read_jsonl(path):
+    """Liest JSON-Objekte zeilenweise; beschädigte Zeilen (auch ungültiges UTF-8) entfallen."""
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 try:
                     item = json.loads(line)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(item, dict):
                     yield item
@@ -568,8 +612,7 @@ def clear_run_history(path=None):
 
 
 def _token_value(run, key):
-    value = run.get(key)
-    return value if isinstance(value, (int, float)) and value >= 0 else None
+    return valid_number(run.get(key))
 
 
 def energy_metrics(run):
@@ -621,12 +664,13 @@ def compact_tokens(value):
 
 
 def duration_seconds(value):
-    return value / 1_000_000_000 if isinstance(value, (int, float)) and value >= 0 else None
+    value = valid_number(value)
+    return None if value is None else value / 1_000_000_000
 
 
 def format_duration(seconds):
     """Formatiert Laufzeiten kompakt mit Minuten und optional Stunden."""
-    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or seconds < 0:
+    if valid_number(seconds) is None:
         return "n/a"
     total = int(round(seconds))
     minutes, remainder = divmod(total, 60)
@@ -788,7 +832,7 @@ def prefill_rate(run):
 
 def format_seconds(seconds):
     """Formatiert technische Laufzeiten als Sekunden oder Minuten."""
-    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or seconds < 0:
+    if valid_number(seconds) is None:
         return "n/a"
     if seconds < 60:
         if seconds < 10:
@@ -967,8 +1011,8 @@ def _usage_metrics(value):
                ("prompt_eval_count", "prompt_tokens"), ("output_tokens", "output_tokens"),
                ("completion_tokens", "output_tokens"), ("eval_count", "output_tokens"))
     for source, target in aliases:
-        item = usage.get(source)
-        if isinstance(item, (int, float)) and not isinstance(item, bool) and item >= 0:
+        item = valid_number(usage.get(source))
+        if item is not None:
             result[target] = item
     for source, target in (("eval_duration", "eval_duration_s"),
                            ("total_duration", "total_duration_s")):
@@ -1104,7 +1148,7 @@ def _backfill_webui_context(run):
 def process_run_event(event):
     """Validiert ein Collector-Ereignis und aktualisiert Live- und History-Datei."""
     _prune_webui_energy_monitors()
-    run = normalize_run(event)
+    run = normalize_run(event)  # liefert bei Listen, Texten usw. None
     if not run or event.get("schema") != 2 or event.get("event") not in {
             "started", "updated", "completed", "error", "cancelled"}:
         log.debug("Collector-Ereignis abgelehnt: ungültiges Schema oder Ereignis")
@@ -1189,6 +1233,14 @@ def collector_listen_address(bind=None, port=None):
     return bind, port
 
 
+class QuietHTTPServer(ThreadingHTTPServer):
+    """HTTP-Server, dessen Verbindungsfehler ins Log statt auf stderr gehen (dort läuft die TUI)."""
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        log.debug("HTTP-Anfrage von %s abgebrochen", client_address, exc_info=True)
+
+
 def collector_handler(token):
     class Handler(BaseHTTPRequestHandler):
         server_version = "llmtop-collector"
@@ -1215,7 +1267,7 @@ def collector_handler(token):
                 self._reply(400)
                 return
             supplied = self.headers.get("Authorization", "")
-            if not hmac.compare_digest(supplied, "Bearer " + token):
+            if not secret_equal(supplied, "Bearer " + token):
                 self._reply(401)
                 return
             try:
@@ -1228,10 +1280,10 @@ def collector_handler(token):
                 return
             try:
                 event = json.loads(self.rfile.read(length).decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (ValueError, RecursionError):
                 self._reply(400)
                 return
-            if expected_source and event.get("source") != expected_source:
+            if not isinstance(event, dict) or (expected_source and event.get("source") != expected_source):
                 self._reply(400)
                 return
             self._reply(202 if process_run_event(event) else 400)
@@ -1271,7 +1323,7 @@ class CollectorService:
             addresses.append(gateway)
         for index, address in enumerate(addresses):
             try:
-                self.servers.append(ThreadingHTTPServer((address, self.port), collector_handler(self.token)))
+                self.servers.append(QuietHTTPServer((address, self.port), collector_handler(self.token)))
                 self.addresses.append(address)
             except OSError as exc:
                 if index:
@@ -1369,8 +1421,8 @@ def final_run(run, response=None, error=None, energy=None):
     response = response or {}
     for source, target in (("prompt_eval_count", "prompt_tokens"),
                            ("eval_count", "output_tokens")):
-        value = response.get(source)
-        if isinstance(value, (int, float)) and value >= 0:
+        value = valid_number(response.get(source))
+        if value is not None:
             result[target] = value
     for source, target in (("load_duration", "load_duration_s"),
                            ("prompt_eval_duration", "prompt_eval_duration_s"),

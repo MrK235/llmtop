@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.37** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.38** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an und trägt zwei Starter mit Symbol ins Anwendungsmenü ein: **llmtop TUI** (öffnet die Terminal-Ansicht im Terminal) und **llmtop Web** (startet `llmtop --web --web-open` im Terminal und öffnet die Oberfläche im Browser; läuft sie schon, wird nur der Browser geöffnet; das Terminal zu schließen beendet den Server). Als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.37_all.deb
+sudo apt install ./llmtop_2.5.38_all.deb
 llmtop --version
 ```
 
@@ -444,7 +444,7 @@ bereite CLIs), die Weboberfläche im Formular „Neuer Lauf“ (gruppierte Auswa
 das CLI-Modell, Liste der Quellen mit Status).
 
 - *Auffinden:* nichts ist an ein System gebunden. Reihenfolge: `LLMTOP_CODEX_BIN`
-  (Pfad oder Name; gesetzt zählt nur dieser Eintrag, auch in `.env`), `codex` im `PATH`,
+  (Pfad oder Name; gesetzt zählt nur dieser Eintrag, auch in `~/.config/llmtop/.env`), `codex` im `PATH`,
   dann übliche Orte (`~/.local/bin`, `~/.npm-global/bin`, `~/.bun/bin`, `~/.volta/bin`,
   `~/.cargo/bin`, `~/.nvm/versions/node/*/bin`, `/usr/local/bin`, `/usr/lib/*/resources`,
   `/opt/*/resources`, `~/.codex/plugins/.plugin-appserver`). Geprüft werden `--version`,
@@ -506,7 +506,7 @@ Isolation; `--bench-no-exec` prüft Code nur auf Syntax.
 Strata ist ein lokaler OpenAI-kompatibler Inferenzserver (ein Modell je laufendem Start, Key-geschützt).
 llmtop braucht dafür keine Pflege von Adresse oder Key:
 
-1. Ausdrücklich gesetzte Werte gewinnen: `--strata-url`, `LLMTOP_STRATA_URL`, `LLMTOP_STRATA_KEY` (Umgebung, `./.env`, `~/.config/llmtop/.env`).
+1. Ausdrücklich gesetzte Werte gewinnen: `--strata-url`, `LLMTOP_STRATA_URL`, `LLMTOP_STRATA_KEY` (Umgebung, `./.env`, `~/.config/llmtop/.env`). Nennt nur die `./.env` eine nicht lokale Adresse, gilt für sie auch nur der Key aus dieser Datei.
 2. Fehlt etwas, fragt llmtop das offizielle `strata`-CLI (`strata launch --status --output json`, `strata launch --show-key --preset NAME`; 5 s Zeitlimit, 20 s im Speicher zwischengespeichert). So folgen Adresse und Key jedem Neustart. Wird ein gesetzter Key abgelehnt (etwa nach einem Neustart mit neuem Key), holt llmtop den aktuellen automatisch.
 3. Läuft nichts oder fehlt das CLI, zeigt die Oberfläche einen Hinweis („Strata lädt noch das Modell“, „Kein Strata-Key …“, „nicht erreichbar“).
 
@@ -767,7 +767,16 @@ Adapter neben normalem Input und Cache-Reads auch neu geschriebene Cache-Blöcke
 ## Konfiguration und Dateien
 
 Die Kernanwendung benötigt keine Initialisierung. Optionale Einstellungen
-kommen aus `.env` oder der Umgebung:
+kommen aus `.env` oder der Umgebung.
+
+Die `.env` des aktuellen Ordners kann aus einem fremden Projekt stammen. Aus ihr
+werden deshalb nur bekannte Schlüssel übernommen: `OLLAMA_HOST`, `OPEN_WEBUI_*`,
+`LLMTOP_COLLECTOR_TOKEN`/`_URL`/`_BIND`/`_PORT`, `LLMTOP_OPEN_WEBUI_DB`,
+`LLMTOP_GATEWAY_KEY`, `LLMTOP_STRATA_URL`/`_KEY` und die Dateipfade mit Endung
+`.jsonl`. Programmpfade (`LLMTOP_CODEX_BIN`, `LLMTOP_STRATA_BIN`) und
+`LLMTOP_COLLECTOR_INSECURE` zählen nur aus der Umgebung, Programmpfade zusätzlich
+aus der eigenen `~/.config/llmtop/.env`. Ein gespeicherter Open-WebUI-Key wird nur
+an die Adresse gesendet, für die er eingegeben wurde.
 
 | Variable | Zweck |
 |---|---|

@@ -1056,7 +1056,7 @@ def _draw(scr, st, host, interval):
 
     if h < 26:
         draw_header(oll)
-        row = section(4, "System")
+        row = section(4, "System · Werte veraltet" if st.get("sample_error") else "System")
         row = sensor(row, "CPU", cpu, cpu_value)
         row = cpu_power_sensor(row, with_detail=False)
         row = sensor(row, "RAM", ram_pct, ram_value)
@@ -1176,7 +1176,7 @@ def _draw(scr, st, host, interval):
 
     draw_header(oll)
     gap = 1 if h >= 44 else 0
-    row = section(4, "System")
+    row = section(4, "System · Werte veraltet" if st.get("sample_error") else "System")
     cpu_temp = st["cpu_temp"]
     cpu_detail = f"{cpu_name()}  •  {cpu_count()} Kerne  ·  Temp "
     cpu_accent = f"{cpu_temp:.1f} °C" if cpu_temp is not None else "n/a"
@@ -1399,7 +1399,7 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
              "cpu_power_source": "keine CPU-Powerquelle",
              "rapl_reader": None, "rapl_status": "nicht aktiviert",
              "cpu_temp": None, "cpu_temp_source": None,
-             "gpus": [], "gpu_err": None, "ram": (None, None, None),
+             "gpus": [], "gpu_err": None, "ram": (None, None, None), "sample_error": None,
              "history_ok": None, "runs": [], "run_history": [],
              "collector_status": collector.status(), "pi_adapter_active": pi_adapter_active,
              "history_sort": "zeit", "history_desc": True, "history_offset": 0,
@@ -1456,6 +1456,18 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                                       for m in models or [] if isinstance(m, dict)))
 
     def sample():
+        """Erfassungsschleife; ein Fehler markiert die Werte als veraltet, statt sie einzufrieren."""
+        while not stop.is_set():
+            try:
+                sample_loop()
+            except Exception as exc:
+                log.warning("Sensorerfassung fehlgeschlagen: %s", exc, exc_info=True)
+                with lock:
+                    state["sample_error"] = f"{type(exc).__name__}: {exc}"[:120]
+                    state["generation"] += 1
+                stop.wait(max(1.0, interval))
+
+    def sample_loop():
         nonlocal interval, last_history_write, history_signature
         while not stop.is_set():
             with lock:
@@ -1496,7 +1508,7 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                 with lock:
                     history_ok = state["history_ok"]
             with lock:
-                state.update({"runs": runs,
+                state.update({"runs": runs, "sample_error": None,
                               "gpus": gpus, "gpu_err": gpu_err, "prev_cpu": cur,
                               "cpu": cpu, "ram": ram,
                               "cpu_power_watt": cpu_power.get("watt"),

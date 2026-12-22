@@ -6,6 +6,7 @@ abgeschottete Codeausführung und die Score-Aggregation. Es importiert weder
 curses noch Ollama-Zugriffe.
 """
 import ast
+import copy
 import csv
 import curses
 import glob
@@ -2596,7 +2597,7 @@ def _executable_file(path):
 def find_cli_binary(backend):
     """Pfad des CLI: Umgebungsvariable, PATH, dann übliche Installationsorte; sonst None."""
     spec = CLI_JUDGES[backend]
-    override = (os.environ.get(spec["env"]) or "").strip()
+    override = llmtop_metrics.program_setting(spec["env"])
     if override:  # ausdrücklich gesetzt: nur dieser Eintrag zählt
         path = os.path.expanduser(override) if os.sep in override else shutil.which(override)
         return path if _executable_file(path) else None
@@ -2861,6 +2862,16 @@ def judge_answer(host, judge_model, task, answer, timeout=300.0, cancel=None, us
     return result
 
 
+_JUDGE_SKIPPED = "nicht versucht (Judge nach wiederholten Fehlern abgebrochen)"
+
+
+def _judge_failure(reasons):
+    """Häufigster echter Fehlergrund; „nicht versucht“ nennt nur die Folge und zählt zuletzt."""
+    real = {text: count for text, count in reasons.items() if text != _JUDGE_SKIPPED}
+    pool = real or reasons
+    return max(pool, key=pool.get) if pool else "unbekannt"
+
+
 def judge_session(host, session, judge_model, cancel=None, on_event=None):
     """Bewertet die Antworten aller Aufgaben mit `judge: true` und speichert Judge-Werte.
 
@@ -2874,29 +2885,26 @@ def judge_session(host, session, judge_model, cancel=None, on_event=None):
     label = judge_label(judge_model)
     info = cli_judge_info(backend) if backend is not None else None  # einmal je Sitzung prüfen
     usage = {}
-    # Hinweise früherer Judge-Läufe gelten nicht mehr (Rejudge ersetzt die Bewertung).
-    warnings[:] = [w for w in warnings if not w.startswith("Judge ")]
-    if backend is None and plain_model in [m.get("model") for m in session.get("models", [])]:
-        warnings.append(f"Judge {label} bewertet auch sich selbst; Judge-Werte sind verzerrt")
+    previous = copy.deepcopy(session.get("judge"))
+    old_warnings = list(warnings)
+    # Neue Werte werden erst gesammelt: Scheitert der Judge ganz, bleiben die alten Bewertungen.
     rated, errors, total, reasons = 0, 0, 0, {}
+    collected = []
     for model in session.get("models", []):
-        values = []
         for entry in model.get("tasks", []):
             task = catalog.get(entry.get("task_id"))
             if task is None or not task.get("judge") or not entry.get("answer"):
                 continue
             total += 1
-            error = None
+            error = verdict = None
             if cancel.is_set():
                 error = "abgebrochen"
             elif errors >= MAX_JUDGE_ERRORS:
-                error = "nicht versucht (Judge nach wiederholten Fehlern abgebrochen)"
+                error = _JUDGE_SKIPPED
             else:
                 try:
-                    entry["judge"] = judge_answer(host, judge_model, task, entry["answer"],
-                                                  cancel=cancel, usage=usage, info=info)
-                    entry.pop("judge_error", None)
-                    values.append(entry["judge"]["score"])
+                    verdict = judge_answer(host, judge_model, task, entry["answer"],
+                                           cancel=cancel, usage=usage, info=info)
                     rated += 1
                     errors = 0
                 except Exception as exc:
@@ -2905,12 +2913,37 @@ def judge_session(host, session, judge_model, cancel=None, on_event=None):
                              else f"{type(exc).__name__}: {exc}")[:120]
                     log.debug("Judge-Fehler: %s", exc)
             if error is not None:
-                entry["judge"], entry["judge_error"] = None, error
                 reasons[error] = reasons.get(error, 0) + 1
+            collected.append((entry, verdict, error))
             if on_event is not None:
                 on_event({"type": "judge_done", "model": model.get("model"),
-                          "task_id": entry.get("task_id"), "judge": entry.get("judge"),
-                          "error": error})
+                          "task_id": entry.get("task_id"), "judge": verdict, "error": error})
+    reason = _judge_failure(reasons)
+    same_judge = bool(previous) and (previous.get("model"), previous.get("rubric_version")) == (
+        judge_model, RUBRIC_VERSION)
+    if previous and (not rated or (not same_judge and rated < (previous.get("rated") or 0))):
+        # Vorhandene Bewertungen nicht durch einen gescheiterten oder lückenhaften Lauf ersetzen.
+        warnings[:] = [w for w in old_warnings if not w.startswith("Rejudge ")]
+        warnings.append(f"Rejudge mit {label}: nur {rated} von {total} bewertet ({reason}); "
+                        "frühere Judge-Werte bleiben erhalten")
+        if backend is None:
+            unload_model(host, plain_model)
+        return 0
+    # Hinweise früherer Judge-Läufe gelten nicht mehr (Rejudge ersetzt die Bewertung).
+    warnings[:] = [w for w in warnings if not w.startswith(("Judge ", "Rejudge "))]
+    if backend is None and plain_model in [m.get("model") for m in session.get("models", [])]:
+        warnings.append(f"Judge {label} bewertet auch sich selbst; Judge-Werte sind verzerrt")
+    for entry, verdict, error in collected:
+        if verdict is None and same_judge and isinstance(entry.get("judge"), dict):
+            rated += 1  # Bewertung desselben Judges aus einem früheren Lauf bleibt gültig
+            continue
+        entry["judge"] = verdict
+        entry.pop("judge_error", None)
+        if error is not None:
+            entry["judge_error"] = error
+    for model in session.get("models", []):
+        values = [e["judge"]["score"] for e in model.get("tasks", [])
+                  if isinstance(e.get("judge"), dict) and isinstance(e["judge"].get("score"), (int, float))]
         judge_value = round(100.0 * sum(values) / len(values), 1) if values else None
         if isinstance(model.get("summary"), dict):
             model["summary"]["judge"] = judge_value
@@ -2923,7 +2956,6 @@ def judge_session(host, session, judge_model, cancel=None, on_event=None):
         session["judge"].update(source=backend, label=label, external=True,
                                 version=info.get("version"), usage=usage)
     if rated < total:
-        reason = max(reasons, key=reasons.get) if reasons else "unbekannt"
         warnings.append(f"Judge {label}: {rated} von {total} Antworten bewertet ({reason})")
     if backend is None:
         unload_model(host, plain_model)

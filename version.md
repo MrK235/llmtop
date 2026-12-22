@@ -17,6 +17,14 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.38 — 22.12.2026
+
+- Sicherheit: Aus der `.env` des aktuellen Ordners werden nur noch bekannte Schlüssel übernommen. Programmpfade (`LLMTOP_STRATA_BIN`, `LLMTOP_CODEX_BIN`) gelten nur aus der Umgebung oder der eigenen `~/.config/llmtop/.env`, Datei-Variablen nur mit Endung `.jsonl`. Ein fremder Ordner kann damit kein Programm mehr starten lassen.
+- Sicherheit: Der gespeicherte Open-WebUI-Admin-Key geht nur an die Adresse, für die er eingegeben wurde; ein anderswo hinterlegter Strata-Key folgt keiner nicht lokalen Adresse aus `./.env`.
+- Rejudge: Ein gescheiterter, abgebrochener oder lückenhafter Lauf ersetzt vorhandene Judge-Werte nicht mehr. Wiederholt derselbe Judge, bleiben ältere Einzelwerte dort erhalten, wo die neue Bewertung fehlt. Die Judge-Warnung nennt den echten Fehler (z. B. „429 Too Many Requests“) statt „nicht versucht“.
+- Robustheit: Beschädigte Zeilen und ungültiges UTF-8 in JSONL-Dateien werden übersprungen; ein Fehler in der Sensorerfassung der TUI beendet den Thread nicht mehr, sondern zeigt „Werte veraltet“.
+- Collector und Weboberfläche beantworten Nicht-ASCII-Token und JSON ohne Objekt mit 401/403/400; `Infinity`, `NaN` und Riesenzahlen werden nicht gespeichert. Weboberfläche und Strata-Gateway haben Verbindungszeitlimits, abgebrochene Verbindungen schreiben nicht mehr in die TUI.
+
 ### 2.5.37 — 13.12.2026
 
 - Debian-Paket: Anwendungsmenü-Einträge **llmtop TUI** (`llmtop` im Terminal) und **llmtop Web** (`llmtop --web --web-open` im Terminal) mit Symbol `llmtop.svg` (Terminal-Prompt mit Auslastungsbalken, SVG, `hicolor/scalable`). Die Dateien liegen unter `packaging/`.

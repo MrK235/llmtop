@@ -11,7 +11,6 @@ Namen geprüft (DNS-Rebinding), schreibende Endpunkte verlangen das zufällige
 Sitzungstoken aus der ausgelieferten Seite (CSRF).
 """
 import hashlib
-import hmac
 import ipaddress
 import json
 import logging
@@ -22,7 +21,7 @@ import time
 import urllib.parse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import llmtop_bench
 import llmtop_metrics
@@ -1137,6 +1136,8 @@ STRATA_PREFIX = "strata::"
 
 def make_handler(app):
     class Handler(BaseHTTPRequestHandler):
+        timeout = 60  # hängende oder unvollständige Verbindungen enden von selbst
+
         server_version = "llmtop-web"
         sys_version = ""
 
@@ -1259,7 +1260,7 @@ def make_handler(app):
             if not self._guard():
                 return
             supplied = self.headers.get("X-Llmtop-Token") or ""
-            if not hmac.compare_digest(supplied, app.token):
+            if not llmtop_metrics.secret_equal(supplied, app.token):
                 self._json(403, {"error": "Token fehlt oder ist ungültig"})
                 return
             try:
@@ -1363,7 +1364,7 @@ def serve(host, version, bind=None, port=None, use_nvidia=True, rapl_reader=None
     app = WebApp(host, version, use_nvidia, bind, port, bench=bench,
                  collector_status=collector_status, allow_hosts=allow_hosts)
     try:
-        server = ThreadingHTTPServer((bind, port), make_handler(app))
+        server = llmtop_metrics.QuietHTTPServer((bind, port), make_handler(app))
     except OSError as exc:
         if open_browser and exc.errno == errno.EADDRINUSE:
             url = f"http://{'localhost' if bind in ('127.0.0.1', '::1', '') else bind}:{port}/"

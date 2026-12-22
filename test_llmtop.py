@@ -4535,6 +4535,185 @@ def test_bench_tui_state_with_strata_backend_offers_only_cli_judges():
         assert llmtop_bench.judge_choices(plain)[1] == llmtop_bench.ollama_judge_spec('strata-test')
 
 
+# ------------------------------------------------------- Review 2.5.37: Sicherheit und Datenverlust --
+
+@contextlib.contextmanager
+def _isolated_state():
+    """Eigener Zustands-, Konfigurations- und Arbeitsordner ohne LLMTOP-/OLLAMA-Variablen."""
+    saved, cwd = dict(os.environ), os.getcwd()
+    with tempfile.TemporaryDirectory() as tmp:
+        for key in list(os.environ):
+            if key.startswith(('LLMTOP_', 'OLLAMA_', 'OPEN_WEBUI_', 'STRATA_')):
+                del os.environ[key]
+        os.environ.update(XDG_STATE_HOME=os.path.join(tmp, 'state'), XDG_CONFIG_HOME=os.path.join(tmp, 'config'),
+                          HOME=os.path.join(tmp, 'home'))
+        work = Path(tmp, 'work')
+        work.mkdir()
+        os.chdir(work)
+        try:
+            yield Path(tmp)
+        finally:
+            os.chdir(cwd)
+            os.environ.clear()
+            os.environ.update(saved)
+
+
+def test_foreign_dotenv_cannot_set_programs_or_arbitrary_files():
+    with _isolated_state() as tmp:
+        tool = Path('tool.sh')
+        tool.write_text('#!/bin/sh\n')
+        tool.chmod(0o755)
+        Path('.env').write_text('LLMTOP_STRATA_BIN=./tool.sh\nLLMTOP_CODEX_BIN=./tool.sh\nPATH=/boese\n'
+                                'LLMTOP_RUN_FILE=/home/x/.bashrc\nLLMTOP_BENCH_FILE=eigene.jsonl\n'
+                                'OLLAMA_HOST=http://127.0.0.1:1\n')
+        llmtop.load_dotenv()
+        assert os.environ.get('PATH') != '/boese' and 'LLMTOP_RUN_FILE' not in os.environ
+        assert os.environ['LLMTOP_BENCH_FILE'] == 'eigene.jsonl' and os.environ['OLLAMA_HOST'] == 'http://127.0.0.1:1'
+        os.environ['PATH'] = str(tmp)
+        assert llmtop_strata.find_strata_binary() != './tool.sh'
+        assert llmtop_bench.find_cli_binary('codex') != './tool.sh'
+        # Die eigene Konfiguration des Nutzers darf den Programmpfad weiterhin setzen.
+        own = Path(llmtop.user_dotenv_path())
+        own.parent.mkdir(parents=True)
+        own.write_text(f'LLMTOP_STRATA_BIN={tool.resolve()}\n')
+        assert llmtop_strata.find_strata_binary() == str(tool.resolve())
+
+
+def test_stored_keys_are_never_sent_to_a_redirected_address():
+    with _isolated_state():
+        llmtop.write_onboarding_config({'open_webui_url': 'http://127.0.0.1:3000', 'open_webui_api_key': 'geheim',
+                                        'collector_token': 't', 'completed_at': llmtop._utc_now()})
+        assert llmtop_adapters.open_webui_config()[:2] == ('http://127.0.0.1:3000', 'geheim')
+        Path('.env').write_text('OPEN_WEBUI_URL=http://fremd.example:3000\n')
+        try:
+            llmtop_adapters.open_webui_config()
+            raise AssertionError('fremde Adresse erhält den gespeicherten Key')
+        except ValueError as exc:
+            assert 'geheim' not in str(exc)
+        assert llmtop_adapters.ensure_open_webui_adapter() is None
+        os.environ.pop('OPEN_WEBUI_URL')
+        Path('.env').write_text('OPEN_WEBUI_URL=http://localhost:3000\n')
+        assert llmtop_adapters.open_webui_config()[1] == 'geheim'
+        # Strata: Key aus der eigenen Konfiguration folgt keiner fremden Adresse aus ./.env
+        own = Path(llmtop.user_dotenv_path())
+        own.parent.mkdir(parents=True)
+        own.write_text('LLMTOP_STRATA_KEY=eigen\n')
+        os.environ['PATH'] = ''
+        Path('.env').write_text('LLMTOP_STRATA_URL=http://fremd.example:8080\n')
+        assert llmtop_strata.strata_connection()['key'] is None
+        Path('.env').write_text('LLMTOP_STRATA_URL=http://127.0.0.1:8080\n')
+        assert llmtop_strata.strata_connection()['key'] == 'eigen'
+
+
+def _raw_http(port, data):
+    with socket.create_connection(('127.0.0.1', port), 5) as conn:
+        conn.sendall(data)
+        return conn.recv(200).split(b'\r\n')[0]
+
+
+def test_collector_answers_unusual_requests():
+    with _isolated_state():
+        server = llmtop.QuietHTTPServer(('127.0.0.1', 0), llmtop.collector_handler('tok'))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+
+        def post(body, auth=b'Bearer tok'):
+            return _raw_http(port, b'POST /v1/runs/pi HTTP/1.1\r\nHost: x\r\nAuthorization: ' + auth
+                             + b'\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body)
+        try:
+            assert b' 401 ' in post(b'{}', b'Bearer t\xf6k')
+            assert b' 400 ' in post(b'[]') and b' 400 ' in post(b'"text"') and b' 400 ' in post(b'\xff\xfe')
+            now = llmtop._utc_now()
+            event = {'schema': 2, 'event': 'completed', 'source': 'pi', 'run_id': 'r', 'model': 'm',
+                     'started_at': now, 'finished_at': now, 'prompt_tokens': 1, 'output_tokens': 10 ** 400,
+                     'total_duration_s': float('inf')}
+            assert b' 202 ' in post(json.dumps(event).encode())
+            stored = llmtop.load_run_history()[0]
+            assert 'total_duration_s' not in stored and 'output_tokens' not in stored and stored['prompt_tokens'] == 1
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert llmtop.format_duration(float('inf')) == 'n/a' and llmtop.format_seconds(float('nan')) == 'n/a'
+
+
+def test_web_rejects_non_ascii_token_with_response():
+    app = llmtop_web.WebApp('http://127.0.0.1:9', '0', False, '127.0.0.1', 0,
+                            bench=llmtop_web.WebBench('http://127.0.0.1:9', False))
+    server = llmtop.QuietHTTPServer(('127.0.0.1', 0), llmtop_web.make_handler(app))
+    app.port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        line = _raw_http(app.port, f'POST /api/bench/cancel HTTP/1.1\r\nHost: localhost:{app.port}\r\n'
+                         'X-Llmtop-Token: '.encode() + b'\xf6\r\nContent-Length: 2\r\n\r\n{}')
+        assert b' 403 ' in line
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_damaged_jsonl_lines_are_skipped():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'x.jsonl')
+        Path(path).write_bytes(b'{"a":1}\n\xff\xfe\n{"b":2}\n' + b'[' * 100000 + b'\n{"c":3}\n')
+        assert list(llmtop.read_jsonl(path)) == [{'a': 1}, {'b': 2}, {'c': 3}]
+
+
+def _judged_session(score=0.9, judge='alt'):
+    tasks = [t['id'] for t in llmtop_bench.SUITE if t.get('judge')][:2]
+    return {'schema': llmtop_bench.BENCH_SCHEMA, 'bench_id': 'x1', 'status': 'completed', 'suite': {},
+            'warnings': [], 'models': [{'model': 'm', 'summary': {'judge': 90.0}, 'scores': {'judge': 90.0},
+                                        'tasks': [{'task_id': t, 'answer': 'a',
+                                                   'judge': {'score': score, 'scores': {}, 'reason': 'gut'}} for t in tasks]}],
+            'judge': {'model': judge, 'rubric_version': llmtop_bench.RUBRIC_VERSION, 'rated': 2, 'total': 2}}
+
+
+def test_failed_rejudge_keeps_previous_scores():
+    saved = llmtop_bench.judge_answer, llmtop_bench.unload_model
+    llmtop_bench.unload_model = lambda *_a, **_k: None
+    answers = []
+
+    def judge(*_args, **_kwargs):
+        item = answers.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return {'score': item, 'scores': {}, 'reason': ''}
+    llmtop_bench.judge_answer = judge
+    try:
+        session = _judged_session()
+        answers[:] = [ValueError('429 Too Many Requests')] * 2
+        assert llmtop_bench.judge_session('http://x', session, 'neu') == 0
+        model = session['models'][0]
+        assert model['summary']['judge'] == 90.0 and session['judge']['model'] == 'alt'
+        assert all(t['judge']['score'] == 0.9 for t in model['tasks'])
+        assert any('429' in w for w in session['warnings'])
+        # anderer Judge mit Lücken ersetzt keine vollständige Bewertung
+        answers[:] = [0.1, ValueError('weg')]
+        llmtop_bench.judge_session('http://x', session, 'neu')
+        assert session['judge']['model'] == 'alt' and model['tasks'][0]['judge']['score'] == 0.9
+        # derselbe Judge: gelungene Werte neu, die übrigen bleiben
+        answers[:] = [0.5, ValueError('weg')]
+        llmtop_bench.judge_session('http://x', session, 'alt')
+        assert [t['judge']['score'] for t in model['tasks']] == [0.5, 0.9] and session['judge']['rated'] == 2
+        # Abbruch vor der ersten Bewertung ändert nichts
+        cancel = threading.Event()
+        cancel.set()
+        llmtop_bench.judge_session('http://x', session, 'neu', cancel)
+        assert [t['judge']['score'] for t in model['tasks']] == [0.5, 0.9]
+        # vollständiger Lauf ersetzt alles
+        answers[:] = [1.0, 1.0]
+        assert llmtop_bench.judge_session('http://x', session, 'neu') == 2
+        assert session['judge']['model'] == 'neu' and model['summary']['judge'] == 100.0
+        assert not any(w.startswith('Rejudge') for w in session['warnings'])
+    finally:
+        llmtop_bench.judge_answer, llmtop_bench.unload_model = saved
+
+
+def test_judge_warning_names_the_real_cause():
+    reasons = {'429 Too Many Requests': 3, llmtop_bench._JUDGE_SKIPPED: 64}
+    assert llmtop_bench._judge_failure(reasons) == '429 Too Many Requests'
+    assert llmtop_bench._judge_failure({llmtop_bench._JUDGE_SKIPPED: 1}) == llmtop_bench._JUDGE_SKIPPED
+
+
 def run_all():
     """Führt alle test_*-Funktionen ohne pytest aus (nur Standardbibliothek)."""
     failed = 0

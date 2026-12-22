@@ -12,7 +12,6 @@ Alle Aufrufe des `strata`-CLI laufen ohne Shell, in eigener Prozessgruppe und mi
 Zeitlimit; fehlt das CLI, bleibt nur die manuelle Einstellung. Keys werden nie geloggt
 und nur im Arbeitsspeicher gehalten (das Gateway-Key liegt in einer 0600-Datei).
 """
-import hmac
 import json
 import logging
 import os
@@ -26,7 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import llmtop_metrics
 import llmtop_sources
@@ -53,9 +52,11 @@ def _executable_file(path):
 
 
 def find_strata_binary():
-    """Pfad des strata-CLI: `LLMTOP_STRATA_BIN`, PATH, dann übliche Orte; sonst None."""
-    override = (os.environ.get("LLMTOP_STRATA_BIN")
-                or llmtop_metrics.read_dotenv().get("LLMTOP_STRATA_BIN") or "").strip()
+    """Pfad des strata-CLI: `LLMTOP_STRATA_BIN`, PATH, dann übliche Orte; sonst None.
+
+    Die Variable zählt aus Umgebung und `~/.config/llmtop/.env`, nie aus dem aktuellen Ordner.
+    """
+    override = llmtop_metrics.program_setting("LLMTOP_STRATA_BIN")
     if override:  # ausdrücklich gesetzt: nur dieser Eintrag zählt
         path = os.path.expanduser(override) if os.sep in override else shutil.which(override)
         return path if _executable_file(path) else None
@@ -260,6 +261,14 @@ def discover_strata(refresh=False):
     return [dict(item) for item in found]
 
 
+def _is_loopback(url):
+    try:
+        host = urllib.parse.urlsplit(llmtop_sources.normalize_host(url)).hostname or ""
+    except ValueError:
+        return False
+    return host == "localhost" or host == "::1" or host.startswith("127.")
+
+
 def strata_connection(url=None, key=None, refresh=False):
     """Adresse, Key und Herkunft: Argument, Umgebung, `.env`, sonst das laufende Strata.
 
@@ -267,12 +276,18 @@ def strata_connection(url=None, key=None, refresh=False):
     sie (bei gesetzter Adresse nur vom Server mit dieser Adresse). Herkunft des Keys:
     `einstellung`, `automatisch` oder None. Der Key wird nie geloggt.
     """
-    dotenv = {}
-    for path in reversed(llmtop_metrics.dotenv_candidates()):  # ./.env hat Vorrang vor ~/.config/llmtop/.env
-        dotenv.update(llmtop_metrics.read_dotenv(path))
-    set_url = url or os.environ.get("LLMTOP_STRATA_URL") or dotenv.get("LLMTOP_STRATA_URL") or None
-    set_key = (key or os.environ.get("LLMTOP_STRATA_KEY") or os.environ.get("STRATA_API_KEY")
-               or dotenv.get("LLMTOP_STRATA_KEY") or dotenv.get("STRATA_API_KEY") or None)
+    local, own = (llmtop_metrics.read_dotenv(path) for path in llmtop_metrics.dotenv_candidates())
+    def dotenv_key(values):
+        return values.get("LLMTOP_STRATA_KEY") or values.get("STRATA_API_KEY")
+    set_url = url or os.environ.get("LLMTOP_STRATA_URL") or None
+    env_key = os.environ.get("LLMTOP_STRATA_KEY") or os.environ.get("STRATA_API_KEY")
+    if set_url is None and local.get("LLMTOP_STRATA_URL"):  # ./.env hat Vorrang vor ~/.config/llmtop/.env
+        set_url = local["LLMTOP_STRATA_URL"]
+        if not _is_loopback(set_url):
+            # Eine fremde ./.env darf einen anderswo hinterlegten Key nicht an ihre Adresse umleiten.
+            env_key, own = None, dict(own, LLMTOP_STRATA_KEY="", STRATA_API_KEY="")
+    set_url = set_url or own.get("LLMTOP_STRATA_URL") or None
+    set_key = key or env_key or dotenv_key(local) or dotenv_key(own) or None
     found, source = None, "einstellung" if set_key else None
     if not (set_url and set_key) or refresh:
         wanted = llmtop_sources.normalize_host(set_url) if set_url else None
@@ -728,6 +743,8 @@ def make_gateway_handler(gateway, key):
     control = gateway.control
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 120  # hängende oder unvollständige Verbindungen enden von selbst
+
         server_version = "llmtop-strata-gateway"
 
         def log_message(self, fmt, *args):  # keine Zugriffsprotokolle (enthalten Pfade, nie Keys)
@@ -746,7 +763,7 @@ def make_gateway_handler(gateway, key):
                 given = given[7:]
             else:
                 given = self.headers.get("X-Api-Key", "")
-            return hmac.compare_digest(given.strip().encode(), key.encode())
+            return llmtop_metrics.secret_equal(given.strip(), key)
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
@@ -896,7 +913,7 @@ def serve_gateway(bind=None, port=None, key=None, out=None):
     try:
         for address in addresses:
             try:
-                server = ThreadingHTTPServer((address, port), make_gateway_handler(gateway, key))
+                server = llmtop_metrics.QuietHTTPServer((address, port), make_gateway_handler(gateway, key))
             except OSError as exc:
                 if address == bind:
                     raise
