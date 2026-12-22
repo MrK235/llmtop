@@ -317,9 +317,7 @@ def judge_sources_view():
 def session_summary(session):
     """Kurzeintrag einer Sitzung für die Liste."""
     models = [m for m in session.get("models", []) if isinstance(m, dict)]
-    rated = [(((m.get("scores") or {}).get("quality")), m.get("model")) for m in models
-             if isinstance((m.get("scores") or {}).get("quality"), (int, float))]
-    best = max(rated, key=lambda pair: pair[0]) if rated else None
+    best = llmtop_bench.best_model(session)
     suite = session.get("suite") or {}
     return {"bench_id": session.get("bench_id"), "started_at": session.get("started_at"),
             "finished_at": session.get("finished_at"), "status": session.get("status"),
@@ -368,12 +366,13 @@ def _model_results(models):
     for m in models:
         summary = m.get("summary") or {}
         rows.append({"model": m.get("model"), "backend": m.get("backend") or "ollama",
-                     "status": m.get("status"),
+                     "status": m.get("status"), "partial": llmtop_bench.is_partial(m),
+                     "planned": m.get("tasks_planned"),
                      "quality": summary.get("quality"), "judge": summary.get("judge"),
                      "tps": summary.get("decode_tps_med"), "ttft": summary.get("ttft_med_s"),
                      "energy_wh": summary.get("energy_wh"), "wall_s": summary.get("wall_s"),
                      "tasks": summary.get("tasks_run"), "params": m.get("params"), "quant": m.get("quant")})
-    return sorted(rows, key=lambda x: (x["quality"] is None, -(x["quality"] or 0)))
+    return sorted(rows, key=lambda x: (x["quality"] is None, x["partial"], -(x["quality"] or 0)))
 
 
 def _custom_settings(stored):
@@ -579,9 +578,22 @@ class WebBench:
         with self._lock:
             if self.state["running"]:
                 raise RuntimeError("Es läuft bereits ein Benchmark")
-            sessions = llmtop_bench.load_sessions(self.store_path)
+            self.cancel = None
+            self.state = dict(self._idle(), running=True, phase="start")  # Platz sofort belegen
+        try:
+            self._launch(config, models, tasks, normalized)
+        except Exception:
+            with self._lock:  # Aufbau gescheitert: der nächste Start muss möglich bleiben
+                self.state = self._idle()
+            raise
+        return normalized
+
+    def _launch(self, config, models, tasks, normalized):
+        """Baut den Runner außerhalb der Sperre auf (Strata-Aufrufe dauern) und startet ihn."""
+        sessions = llmtop_bench.load_sessions(self.store_path)
+        backends = {"ollama": self._engine("ollama"), "strata": self._engine("strata")}
+        with self._lock:
             self.cancel = threading.Event()
-            self.state = self._idle()
             per_model = len(tasks) * normalized["repeat"]
             self.state.update(running=True, phase="start", started=time.time(),
                               config=normalized, per_model=per_model,
@@ -595,11 +607,10 @@ class WebBench:
                 baseline_s=self.baseline_s, cancel_event=self.cancel, on_event=self._on_event,
                 store_path=self.store_path, profile=normalized["profile"],
                 judge_model=normalized["judge"], settings=config.get("settings") or {},
-                backends={"ollama": self._engine("ollama"), "strata": self._engine("strata")},
+                backends=backends,
                 judge_host=self.host)
             self.thread = threading.Thread(target=self._run, name="llmtop-web-bench", daemon=True)
             self.thread.start()
-        return normalized
 
     def _run(self):
         try:
@@ -630,7 +641,8 @@ class WebBench:
                 state["progress"] = dict(state["progress"], task_id="Modell wird geladen")
             elif kind == "restore":
                 state["phase"] = "restore"
-                state["progress"] = {"model": "Strata", "task_id": "Start wiederherstellen", "number": 0, "total": None}
+                state["progress"] = {"model": event.get("label") or "Strata",
+                                     "task_id": "vorherigen Zustand wiederherstellen", "number": 0, "total": None}
             elif kind == "task_start":
                 state["phase"] = "task"
                 state["progress"] = {key: event.get(key) for key in
@@ -649,7 +661,8 @@ class WebBench:
                     stats["tps_sum"] = stats.get("tps_sum", 0.0) + metrics["decode_tps"]
                     stats["tps_n"] = stats.get("tps_n", 0) + 1
                 for key, value in (("wall_s", metrics.get("wall_s")), ("energy_j", metrics.get("energy_j")),
-                                   ("ttft_s", metrics.get("first_token_duration_s"))):
+                                   ("ttft_s", metrics.get("first_token_duration_s")
+                                    if llmtop_bench.timing_valid(entry) else None)):
                     if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
                         stats[key + "_sum"] = stats.get(key + "_sum", 0.0) + value
                         stats[key + "_n"] = stats.get(key + "_n", 0) + 1
@@ -2277,14 +2290,14 @@ const HELP_BENCH = {
   sd: "Streuung der Qualität über die Wiederholungen (Standardabweichung); nur bei mehreren Wiederholungen",
   judge: "Mittlere Bewertung der offenen Aufgaben durch den Judge; getrennt von der Qualität und nicht in sie eingerechnet",
   tps: "Erzeugungsgeschwindigkeit: Median der Ausgabetoken pro Sekunde über alle Aufgaben",
-  ttft: "TTFT: Median der Zeit bis zum ersten Token (Modell ist dann bereits geladen)",
+  ttft: "TTFT: Median der Zeit bis zum ersten Token (Modell ist dann bereits geladen); nur Messungen ohne Prompt-Cache",
   voll: "Anteil der Aufgaben mit voller Punktzahl",
-  prefill: "Prompt-Verarbeitung: Median der Eingabetoken pro Sekunde",
+  prefill: "Prompt-Verarbeitung: Median der Eingabetoken pro Sekunde; nur Messungen ohne Prompt-Cache",
   load: "Ladezeit des Modells im Kaltstart (Modell vorher entladen)",
   j1k: "Energie je 1000 Ausgabetoken in Joule (Median); kleiner ist effizienter",
   power: "Mittlere Leistung in Watt während der Aufgaben (Median); GPU, ersatzweise CPU",
   temp: "Höchste gemessene Temperatur in °C (GPU, ersatzweise CPU)",
-  vram: "Höchster belegter Grafikspeicher während des Laufs",
+  vram: "Höchster belegter Grafikspeicher während des Laufs (ohne iGPU neben einer eigenen Karte)",
   gpu: "Anteil des Modells im GPU-Speicher in % (100 = vollständig auf der GPU, weniger = teils im RAM/CPU)",
   qwh: "Qualität je Wattstunde: Qualität geteilt durch die gesamte gemessene Energie; größer ist effizienter"};
 const HELP_MODELS = {
@@ -2849,7 +2862,7 @@ function showTask(m, t) {
     <div class="answer">${t.answer ? esc(t.answer) : '<span class="c-dim">keine Antwort gespeichert</span>'}</div>`);
 }
 
-const PHASE = {start: "Start", baseline: "Leerlauf-Messung", model: "Kaltstart", task: "Aufgaben", judge: "Judge-Bewertung", restore: "Strata wird zurückgestellt", cancelling: "Abbruch angefordert …", done: "beendet"};
+const PHASE = {start: "Start", baseline: "Leerlauf-Messung", model: "Kaltstart", task: "Aufgaben", judge: "Judge-Bewertung", restore: "Vorheriger Zustand wird wiederhergestellt", cancelling: "Abbruch angefordert …", done: "beendet"};
 function renderRun(b, st) {
   const side = $("#side-run");
   side.classList.toggle("hidden", !b.running);

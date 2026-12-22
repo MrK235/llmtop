@@ -55,6 +55,34 @@ def normalize_host(value):
     return host.rstrip("/")
 
 
+OLLAMA_DEFAULT_PORT = 11434
+
+
+def normalize_ollama_host(value):
+    """Ollama-Adresse nach den Regeln von Ollama: ohne Schema gilt Port 11434.
+
+    `0.0.0.0` und `::` sind Lausch-Adressen; angesprochen wird dann der eigene Rechner.
+    Mit ausdrücklichem `http://` bleibt der Port wie angegeben (Standard 80).
+    """
+    text = (value or "").strip().rstrip("/")
+    explicit = text.startswith(("http://", "https://"))
+    if not explicit and text.count(":") > 1 and not text.startswith("["):
+        text = f"[{text}]"  # nackte IPv6-Adresse
+    url = normalize_host(text)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host, port = parsed.hostname or "", parsed.port
+    except ValueError:
+        return url
+    if port is None and not explicit:
+        port = OLLAMA_DEFAULT_PORT
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parsed.scheme}://{host}" + (f":{port}" if port else "") + parsed.path
+
+
 def _probe_service(url, kind, timeout=0.45):
     """Prüft eine Ollama- oder Open-WebUI-Adresse ohne Inhalte zu speichern."""
     paths = ("/api/version",) if kind == "ollama" else (
@@ -192,6 +220,112 @@ def discover_services(docker_candidates=(), include_lan=True):
     return result
 
 
+# Ollama meldet je nach Version zu kleine Größen (0.40: für ein 17-GiB-Modell 1,7 GiB). Ist die
+# Meldung kleiner als dieser Anteil der Modelldatei, zählt die Messung am Prozess.
+OLLAMA_PLAUSIBLE_SHARE = 0.7
+_OLLAMA_FILE_SIZES = {}   # Digest -> Dateigröße aus /api/tags
+_OLLAMA_MODEL_FILES = {}  # Digest -> Pfad der Gewichte aus dem Modelfile
+_OLLAMA_MEMORY_CACHE = {"time": None, "pids": {}, "runners": {}}
+
+
+def nvidia_process_memory():
+    """VRAM je Prozess laut nvidia-smi als `{pid: Bytes}`; None ohne Messung."""
+    command = _nvidia_command()
+    if not command:
+        return None
+    try:
+        result = subprocess.run([command, "--query-compute-apps=pid,used_memory",
+                                 "--format=csv,noheader,nounits"],
+                                capture_output=True, text=True, timeout=4)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    usage = {}
+    for line in result.stdout.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 2 and parts[0].isdigit():
+            try:
+                usage[int(parts[0])] = usage.get(int(parts[0]), 0) + int(float(parts[1])) * 1024 * 1024
+            except ValueError:
+                pass
+    return usage
+
+
+def _ollama_runners():
+    """Laufende Ollama-Modellprozesse als `{pid: Pfad der Gewichte}`."""
+    runners = {}
+    for path in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            with open(path, "rb") as handle:
+                args = handle.read().decode("utf-8", "replace").split("\0")
+        except OSError:
+            continue
+        name = os.path.basename(args[0])
+        if name not in ("llama-server", "ollama_llama_server") and not (name == "ollama" and "runner" in args):
+            continue
+        if "--model" in args[:-1]:
+            runners[int(path.split("/")[2])] = args[args.index("--model") + 1]
+    return runners
+
+
+def _ollama_model_file(host, model):
+    """Dateiname der Gewichte laut Modelfile (`FROM …/blobs/sha256-…`)."""
+    digest = model.get("digest") or model.get("name")
+    if digest not in _OLLAMA_MODEL_FILES:
+        try:
+            request = urllib.request.Request(
+                host.rstrip("/") + "/api/show", data=json.dumps({"model": model.get("name")}).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(request, timeout=3) as response:
+                text = json.loads(response.read().decode("utf-8")).get("modelfile") or ""
+        except (OSError, ValueError, AttributeError):
+            return None
+        match = re.search(r"^FROM\s+(\S+)", text, re.MULTILINE)
+        _OLLAMA_MODEL_FILES[digest] = os.path.basename(match.group(1)) if match else None
+    return _OLLAMA_MODEL_FILES[digest]
+
+
+def correct_ollama_memory(host, models):
+    """Ersetzt unplausible Größen aus /api/ps durch die Messung am Modellprozess.
+
+    Betroffene Einträge erhalten `size_estimated` (Gesamtgröße aus der Modelldatei, VRAM vom
+    Prozess) oder, wenn nichts messbar ist, `vram_measured: False` (Anzeige `n/a`).
+    """
+    models = [m for m in models if isinstance(m, dict)]
+    if any(m.get("digest") and m["digest"] not in _OLLAMA_FILE_SIZES for m in models):
+        try:
+            for tag in http_json(host, "/api/tags").get("models", []):
+                if isinstance(tag, dict) and tag.get("digest") and isinstance(tag.get("size"), (int, float)):
+                    _OLLAMA_FILE_SIZES[tag["digest"]] = tag["size"]
+        except Exception as exc:
+            log.debug("Modellgrößen nicht lesbar: %s", exc)
+        for m in models:  # unbekannt gebliebene Modelle nicht bei jeder Abfrage erneut suchen
+            _OLLAMA_FILE_SIZES.setdefault(m.get("digest"), None)
+    doubtful = [m for m in models if isinstance(m.get("size"), (int, float))
+                and m["size"] < OLLAMA_PLAUSIBLE_SHARE * (_OLLAMA_FILE_SIZES.get(m.get("digest")) or 0)]
+    if not doubtful:
+        return models
+    usage, runners = None, {}
+    if is_local_host(host):
+        cache, now = _OLLAMA_MEMORY_CACHE, time.monotonic()
+        if cache["time"] is None or now - cache["time"] > 5.0:
+            cache.update(time=now, pids=nvidia_process_memory(), runners=_ollama_runners())
+        usage, runners = cache["pids"], cache["runners"]
+    for model in doubtful:
+        pids = list(runners)
+        if len(models) > 1 or len(runners) > 1:
+            wanted = _ollama_model_file(host, model)
+            pids = [pid for pid, path in runners.items() if wanted and os.path.basename(path) == wanted]
+        if usage is None or not pids:
+            model["vram_measured"] = False
+            continue
+        vram = sum(usage.get(pid, 0) for pid in pids)
+        model.update(size=max(int(_OLLAMA_FILE_SIZES[model["digest"]]), vram), size_vram=vram,
+                     size_estimated=True)
+    return models
+
+
 def collect_ollama(host):
     global _LAST_OLLAMA_ERROR
     st = {"ok": False, "version": None, "models": [], "error": None}
@@ -201,7 +335,7 @@ def collect_ollama(host):
         models = http_json(host, "/api/ps").get("models", [])
         if not isinstance(models, list):
             raise ValueError("/api/ps liefert keine Modellliste")
-        st["models"] = models
+        st["models"] = correct_ollama_memory(host, models)
     except Exception as exc:
         st["error"] = f"{type(exc).__name__}: {exc}"
         now = time.monotonic()
@@ -458,7 +592,8 @@ class PrivilegedRaplReader:
         if item is None:
             return None
         _sequence, energy, _timestamp, _maximum, _limit, name = item
-        return {"scope": f"cpu-package:{name}", "energy_j": energy / 1_000_000.0}
+        return {"scope": f"cpu-package:{name}", "energy_j": energy / 1_000_000.0,
+                "range_j": _maximum / 1_000_000.0 if _maximum else None}
 
     def sample(self):
         with self._lock:
@@ -634,17 +769,17 @@ def _tcc_cpu_power():
 
 
 def _gpu_cpu_power(gpus):
-    """Nutzt die als GPU1 gemeldete AMD-APU-Leistung für die CPU-Anzeige."""
+    """Nutzt die Leistung der AMD-APU (Grafik im Prozessor) für die CPU-Anzeige."""
     if not isinstance(gpus, (list, tuple)):
         return None
-    for gpu in gpus:
+    for index, gpu in enumerate(gpus):
         if gpu.get("power_scope") != "cpu":
             continue
         watt = gpu.get("power_watt")
         if not isinstance(watt, (int, float)) or not math.isfinite(watt) or watt < 0:
             return None
         return {"watt": watt, "limit": gpu.get("power_limit"),
-                "source": "GPU1 sysfs (CPU/APU)"}
+                "source": f"GPU{index} sysfs (CPU/APU)"}
     return None
 
 
@@ -652,7 +787,7 @@ def collect_cpu_power(privileged_reader=None, gpus=None):
     """Liefert CPU-Package-Power über die definierte Fallback-Kette.
 
     RAPL bleibt bewusst die letzte direkte Quelle, da die AMD-APU-Leistung
-    lokal bereits über den als GPU1 gemeldeten sysfs-Wert verfügbar ist.
+    lokal bereits über den sysfs-Wert der APU verfügbar ist.
     """
     result = _gpu_cpu_power(gpus)
     if result is not None:
@@ -1087,6 +1222,12 @@ def _read_vram(device):
     return used, total, pct
 
 
+def _has_apu_sensor(device):
+    """AMD-APU: nur Grafik im Prozessor meldet amdgpu-seitig die Spannung `vddnb` (Northbridge)."""
+    return any(_read_text(path) == "vddnb" for hwmon in _gpu_hwmon_dirs(device)
+               for path in glob.glob(os.path.join(hwmon, "in*_label")))
+
+
 def _sysfs_gpu_layout():
     """Ermittelt stabile GPU-Metadaten und hält sie zwischen Samples vor."""
     global _SYSFS_GPU_LAYOUT, _SYSFS_GPU_SIGNATURE
@@ -1114,7 +1255,8 @@ def _sysfs_gpu_layout():
                 (f"{vendor} {pci_name}" if pci_name else None) or
                 (f"{vendor} GPU ({fallback_id})" if fallback_id else f"{vendor} GPU"))
         layout.append({"device": device, "card": _card, "name": name, "source": "sysfs",
-                       "pci_id": pci_id, "vendor": vendor, "driver": driver})
+                       "pci_id": pci_id, "vendor": vendor, "driver": driver,
+                       "apu": driver == "amdgpu" and _has_apu_sensor(device)})
     _SYSFS_GPU_SIGNATURE = signature
     _SYSFS_GPU_LAYOUT = layout
     return layout
@@ -1176,14 +1318,13 @@ def collect_gpus(use_nvidia, wake=False):
         _LAST_GPU_DEBUG_STATE = debug_state
     if not gpus:
         return [], "keine GPU-Quelle gefunden"
-    # Bei der lokalen AMD-APU ist der PPT-Wert des zweiten Eintrags die
-    # CPU-/SoC-Leistung. Er bleibt unter GPU1 sichtbar, wird aber nicht als
-    # eigenständige GPU-Leistung gewertet.
-    if len(gpus) > 1:
-        gpu1 = gpus[1]
-        if (gpu1.get("vendor") == "AMD" and gpu1.get("driver") == "amdgpu"
-                and gpu1.get("source") == "sysfs"):
-            gpu1["power_scope"] = "cpu"
+    # Bei einer AMD-APU ist der PPT-Wert die CPU-/SoC-Leistung. Er zählt als CPU-Leistung und
+    # wird nicht als eigenständige GPU-Leistung gewertet. Eine AMD-Steckkarte ist nie betroffen.
+    for gpu in gpus:
+        if (gpu.get("vendor") == "AMD" and gpu.get("driver") == "amdgpu"
+                and gpu.get("source") == "sysfs" and (gpu.get("apu") or is_uma_gpu(gpu))):
+            gpu["power_scope"] = "cpu"
+            break
     return gpus, None
 
 
@@ -1196,7 +1337,9 @@ def _read_rapl_energy():
     for directory, name in _powercap_zones():
         value = _read_float(os.path.join(directory, "energy_uj"))
         if value is not None and value >= 0:
-            return {"scope": f"cpu-package:{name}", "energy_j": value / 1_000_000.0}
+            limit = _read_float(os.path.join(directory, "max_energy_range_uj"), 1e-6)
+            return {"scope": f"cpu-package:{name}", "energy_j": value / 1_000_000.0,
+                    "range_j": limit if limit and limit > 0 else None}
     return None
 
 
@@ -1354,9 +1497,13 @@ class EnergyMonitor:
             sources.append({"source": "nvidia-smi", "scope": f"gpu:{item['pci_id']}",
                             "energy_j": item["energy_j"], "samples": item["samples"]})
         if self.rapl_start and rapl_end and self.rapl_start["scope"] == rapl_end["scope"]:
-            delta = max(0.0, rapl_end["energy_j"] - self.rapl_start["energy_j"])
-            sources.append({"source": "rapl", "scope": rapl_end["scope"],
-                            "energy_j": delta, "samples": 2})
+            delta = rapl_end["energy_j"] - self.rapl_start["energy_j"]
+            if delta < 0:  # Zähler ist übergelaufen und beginnt wieder bei 0
+                limit = rapl_end.get("range_j") or self.rapl_start.get("range_j")
+                delta = delta + limit if limit and limit >= self.rapl_start["energy_j"] else None
+            if delta is not None:
+                sources.append({"source": "rapl", "scope": rapl_end["scope"],
+                                "energy_j": delta, "samples": 2})
         if not sources:
             return None
         has_rapl = any(item["source"] == "rapl" for item in sources)
@@ -1415,8 +1562,8 @@ def model_lines(model):
     d = model.get("details") or {}
     size = max(0, model.get("size") or 0)
     vram = max(0, min(size, model.get("size_vram") or 0)) if size else 0
-    offload = (100.0 * vram / size) if size else 0.0
-    unload = "unload ?"
+    offload = (100.0 * vram / size) if size and model.get("vram_measured") is not False else None
+    unload = "" if model.get("backend") == "strata" else "unload ?"
     exp = model.get("expires_at")
     if exp:
         try:
@@ -1428,9 +1575,13 @@ def model_lines(model):
     line1 = (f"{model.get('name', '?')}  {d.get('parameter_size', '-')} "
              f"{d.get('quantization_level', '-')}  ctx {model.get('context_length', '-')}  "
              f"{model.get('runner', '-')}  {unload}")
-    line2 = (f"Speicher {fmt_bytes(vram)} VRAM / {fmt_bytes(size)} gesamt  "
-             f"GPU {offload:.0f}%  CPU {100 - offload:.0f}%")
-    return [line1, line2]
+    if offload is None:
+        line2 = f"Speicher {fmt_bytes(size)} gesamt · VRAM-Anteil n/a"
+    else:
+        line2 = (f"Speicher {fmt_bytes(vram)} VRAM / {fmt_bytes(size)} gesamt  "
+                 f"GPU {offload:.0f}%  CPU {100 - offload:.0f}%"
+                 + ("  (am Prozess gemessen)" if model.get("size_estimated") else ""))
+    return [line1.rstrip(), line2]
 
 
 def bar(pct, width):
@@ -1711,6 +1862,12 @@ def is_uma_gpu(gpu):
     """iGPU mit festem Speicherbereich (sysfs, ≤ 2 GiB): hohe Belegung ist dort normal."""
     total = gpu.get("mem_total") if isinstance(gpu, dict) else None
     return gpu.get("source") == "sysfs" and isinstance(total, (int, float)) and total <= 2048
+
+
+def compute_gpus(gpus):
+    """Karten, auf denen Modelle liegen können: ohne iGPU mit festem Speicher, falls es andere gibt."""
+    gpus = [g for g in gpus or [] if isinstance(g, dict)]
+    return [g for g in gpus if not is_uma_gpu(g)] or gpus
 
 
 def primary_gpu(gpus):

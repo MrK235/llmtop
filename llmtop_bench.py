@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 
 import llmtop_metrics
 import llmtop_sources
@@ -881,10 +882,12 @@ def suite_id(tasks, options=None, keep_alive=None, num_predict=None, think=None)
     return hashlib.sha256(data).hexdigest()
 
 
-def build_messages(task):
+def build_messages(task, marker=None):
+    """Nachrichten einer Aufgabe; `marker` steht am Anfang und verhindert Treffer im Prompt-Cache."""
+    system = f"[Lauf {marker}] {SYSTEM_PROMPT}" if marker else SYSTEM_PROMPT
     if task.get("messages"):
-        return [{"role": "system", "content": SYSTEM_PROMPT}] + [dict(m) for m in task["messages"]]
-    return [{"role": "system", "content": SYSTEM_PROMPT},
+        return [{"role": "system", "content": system}] + [dict(m) for m in task["messages"]]
+    return [{"role": "system", "content": system},
             {"role": "user", "content": task["prompt"]}]
 
 
@@ -1675,9 +1678,19 @@ def _shrink_session(session, limit):
 
 
 def load_sessions(path=None):
-    """Liest gespeicherte Sitzungen (älteste zuerst); beschädigte Zeilen entfallen."""
-    return [item for item in llmtop_metrics.read_jsonl(os.path.expanduser(path or bench_path()))
-            if item.get("schema") == BENCH_SCHEMA and isinstance(item.get("bench_id"), str)]
+    """Liest gespeicherte Sitzungen (älteste zuerst); beschädigte Zeilen entfallen.
+
+    Sitzungen vor 2.5.40 mittelten TTFT und Prefill auch über Cache-Treffer; die beiden Werte
+    werden beim Lesen aus den Aufgaben neu gebildet.
+    """
+    sessions = [item for item in llmtop_metrics.read_jsonl(os.path.expanduser(path or bench_path()))
+                if item.get("schema") == BENCH_SCHEMA and isinstance(item.get("bench_id"), str)]
+    for session in sessions:
+        for model in session.get("models") or []:
+            summary = model.get("summary") if isinstance(model, dict) else None
+            if isinstance(summary, dict) and "timing_tasks" not in summary and model.get("tasks"):
+                summary.update(timing_summary([t for t in model["tasks"] if isinstance(t, dict)]))
+    return sessions
 
 
 def save_session(session, path=None, max_sessions=MAX_SESSIONS, max_bytes=MAX_FILE_BYTES):
@@ -1755,9 +1768,9 @@ def supports_tools(info):
 def loaded_models(host):
     try:
         models = llmtop_sources.http_json(host, "/api/ps", timeout=3.0).get("models", [])
+        return llmtop_sources.correct_ollama_memory(host, models)
     except Exception:
         return []
-    return [m for m in models if isinstance(m, dict)]
 
 
 def unload_model(host, model):
@@ -1776,6 +1789,8 @@ def offload_info(host, model):
     for entry in loaded_models(host):
         if model in (entry.get("name"), entry.get("model")):
             size, vram = entry.get("size"), entry.get("size_vram")
+            if entry.get("vram_measured") is False:
+                size = None  # Ollama meldet eine unplausible Größe und nichts ist messbar
             pct = (round(100.0 * vram / size, 1)
                    if isinstance(size, (int, float)) and size > 0 and isinstance(vram, (int, float))
                    else None)
@@ -1795,6 +1810,7 @@ class SystemSampler:
         self._thread = None
         self._lock = threading.Lock()
         self._reset()
+        self.gpu_name = None
         self.latest = {}
 
     def _reset(self):
@@ -1829,9 +1845,12 @@ class SystemSampler:
             except Exception as exc:
                 log.debug("Bench-Sampler (CPU-Power/Temperatur): %s", exc)
                 cpu_watt = cpu_temp = None
-            utils = [g["util"] for g in gpus if isinstance(g.get("util"), (int, float))]
-            vram = [g["mem_used"] for g in gpus if isinstance(g.get("mem_used"), (int, float))]
-            temps = [g["temp_c"] for g in gpus if isinstance(g.get("temp_c"), (int, float))]
+            # Die iGPU zeichnet nur den Desktop: Last, Speicher und Temperatur zählen für die
+            # Karten, auf denen Modelle liegen können.
+            cards = llmtop_sources.compute_gpus(gpus)
+            utils = [g["util"] for g in cards if isinstance(g.get("util"), (int, float))]
+            vram = [g["mem_used"] for g in cards if isinstance(g.get("mem_used"), (int, float))]
+            temps = [g["temp_c"] for g in cards if isinstance(g.get("temp_c"), (int, float))]
             power = [g["power_watt"] for g in gpus
                      if isinstance(g.get("power_watt"), (int, float)) and g.get("power_scope") != "cpu"]
             with self._lock:
@@ -1851,6 +1870,7 @@ class SystemSampler:
                     self._vram_peak = max(sum(vram), self._vram_peak or 0.0)
                 if temps:
                     self._temp_max = max(max(temps), self._temp_max or 0.0)
+                self.gpu_name = ", ".join(str(g.get("name")) for g in cards) or None
                 self.latest = {"cpu_pct": cpu, "ram_pct": ram, "gpus": gpus,
                                "cpu_watt": cpu_watt, "cpu_temp": cpu_temp}
 
@@ -1880,15 +1900,14 @@ def _ram_gb():
 def task_metrics(run, system=None, wall_s=None):
     """Verdichtet einen finalen Run zu den gespeicherten Aufgabenmetriken."""
     out = {key: run.get(key) for key in (
-        "prompt_tokens", "output_tokens", "load_duration_s", "prompt_eval_duration_s",
+        "prompt_tokens", "prompt_cached_tokens", "output_tokens", "load_duration_s", "prompt_eval_duration_s",
         "eval_duration_s", "total_duration_s", "first_token_duration_s")}
     out["wall_s"] = None if wall_s is None else round(wall_s, 3)
     eval_s, tokens = run.get("eval_duration_s"), run.get("output_tokens")
     out["decode_tps"] = (round(tokens / eval_s, 2)
                          if eval_s and tokens is not None and eval_s > 0 else None)
-    prefill_s, prompt = run.get("prompt_eval_duration_s"), run.get("prompt_tokens")
-    out["prefill_tps"] = (round(prompt / prefill_s, 1)
-                          if prefill_s and prompt is not None and prefill_s > 0 else None)
+    prefill = llmtop_metrics.prefill_rate(run)
+    out["prefill_tps"] = None if prefill is None else round(prefill, 1)
     energy = run.get("energy") if isinstance(run.get("energy"), dict) else {}
     out["energy_j"] = energy.get("energy_j")
     out["energy_scope"] = energy.get("energy_scope")
@@ -1909,6 +1928,34 @@ def _median(values):
 def _max(values):
     values = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
     return round(max(values), 1) if values else None
+
+
+CACHE_SHARE_LIMIT = 0.25  # so viel darf aus dem Prompt-Cache stammen (gemeinsamer Systemprompt)
+MIN_TIMED_PROMPT = 16     # kürzer ist keine Aufgabe: dann wurde nur der Rest nach dem Cache gemeldet
+
+
+def timing_valid(entry):
+    """True, wenn Prefill und TTFT eines Eintrags das Modell messen und nicht den Prompt-Cache.
+
+    Ohne Angabe des Servers gilt jede Wiederholung einer Aufgabe als möglicher Cache-Treffer.
+    """
+    metrics = entry.get("metrics") or {}
+    prompt, cached = metrics.get("prompt_tokens"), metrics.get("prompt_cached_tokens")
+    if not isinstance(prompt, (int, float)):
+        return entry.get("rep", 1) <= 1
+    if prompt < MIN_TIMED_PROMPT:
+        return False
+    if isinstance(cached, (int, float)):
+        return cached <= CACHE_SHARE_LIMIT * prompt
+    return entry.get("rep", 1) <= 1
+
+
+def timing_summary(entries):
+    """Median von TTFT und Prefill über die Messungen ohne Cache-Treffer samt deren Zahl."""
+    valid = [e["metrics"] for e in entries if e.get("metrics") and timing_valid(e)]
+    return {"ttft_med_s": _median(m.get("first_token_duration_s") for m in valid),
+            "prefill_tps_med": _median(m.get("prefill_tps") for m in valid),
+            "timing_tasks": len(valid)}
 
 
 def summarize_model(entries):
@@ -1936,8 +1983,7 @@ def summarize_model(entries):
         "quality_per_s": (round(quality / wall, 3) if quality is not None and wall > 0 else None),
         "categories": {k: round(v, 3) for k, v in category_scores(scored).items()},
         "decode_tps_med": _median(m.get("decode_tps") for m in metrics),
-        "ttft_med_s": _median(m.get("first_token_duration_s") for m in metrics),
-        "prefill_tps_med": _median(m.get("prefill_tps") for m in metrics),
+        **timing_summary(entries),
         "j_per_1k_out_med": _median(m.get("j_per_1k_out") for m in metrics),
         "gpu_power_med_w": _median(m.get("gpu_power_mean_w") for m in metrics),
         "cpu_power_med_w": _median(m.get("cpu_power_mean_w") for m in metrics),
@@ -2003,6 +2049,46 @@ class OllamaBackend:
 
     def __init__(self, host):
         self.host = llmtop_sources.normalize_host(host)
+        self._before = []
+
+    def remember(self):
+        """Merkt sich die geladenen Modelle samt Kontext und Restzeit für `finish`."""
+        self._before = []
+        for entry in self.loaded_models():
+            expires = llmtop_metrics._parse_time(entry.get("expires_at"))
+            left = (expires - datetime.now(timezone.utc)).total_seconds() if expires else None
+            if left is None or left > 60:  # gleich ablaufende Modelle nicht eigens neu laden
+                self._before.append((entry.get("name") or entry.get("model"), entry.get("context_length"),
+                                     -1 if left is None or left > 365 * 86400 else f"{int(left)}s"))
+
+    def restore_pending(self):
+        return bool(self._before)
+
+    def finish(self):
+        """Lädt die vor dem Lauf geladenen Modelle wieder; Rückgabe: Hinweis oder None."""
+        before, self._before = self._before, []
+        loaded = {m.get("name") for m in self.loaded_models()}
+        restored, failed = [], []
+        for name, context, keep_alive in before:
+            if not name or name in loaded:
+                continue
+            payload = {"model": name, "keep_alive": keep_alive, "stream": False}
+            if isinstance(context, int) and context > 0:
+                payload["options"] = {"num_ctx": context}
+            try:
+                try:
+                    _post_json(self.host, "/api/generate", payload, timeout=180.0)
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 400:
+                        raise
+                    _post_json(self.host, "/api/embed", dict(payload, input="x"), timeout=180.0)  # Embedding-Modell
+                restored.append(name)
+            except Exception as exc:
+                log.debug("Modell %s nicht wiederhergestellt: %s", name, exc)
+                failed.append(name)
+        notes = ([f"Vorher geladene Modelle wieder geladen: {', '.join(restored)}"] if restored else []) + (
+            [f"Vorher geladene Modelle nicht wieder geladen: {', '.join(failed)}"] if failed else [])
+        return "; ".join(notes) or None
 
     def list_models(self):
         return list_models(self.host)
@@ -2043,6 +2129,7 @@ class StrataBackend:
     def __init__(self, host=None, api_key=None):
         self.control = llmtop_strata.StrataControl(host, api_key)
         self._served = {}
+        self._contexts = {}
 
     # Verbindungsdaten leben im StrataControl (ändern sich nach einem Neustart von Strata).
     host = property(lambda self: self.control.host)
@@ -2071,9 +2158,14 @@ class StrataBackend:
                 family = family or self.control.get("/health").get("family")
             except Exception:
                 pass
+        if isinstance(context, int) and context > 0:
+            self._contexts[tag["name"]] = context
         return {"model": tag["name"], "digest": None, "size_bytes": None, "params": None,
                 "quant": item.get("model"), "family": family, "capabilities": None,
                 "context_length": context if isinstance(context, int) else None}
+
+    def context_limit(self, model):
+        return self._contexts.get(model)
 
     def loaded_models(self):
         return []
@@ -2097,9 +2189,11 @@ class StrataBackend:
         return self.control.restore(cancel) if self.control.managed else None
 
     def payload(self, model, task, options, _keep_alive, num_predict, _think):
+        # Strata hält Prompts über Sitzungen hinweg im Cache und bietet dafür keinen Schalter:
+        # Eine zufällige Kennung je Anfrage macht Prefill und TTFT messbar.
         options = options or {}
         payload = {"model": self._served.get(model, model), "stream": True,
-                   "messages": _openai_messages(build_messages(task)),
+                   "messages": _openai_messages(build_messages(task, uuid.uuid4().hex[:8])),
                    "max_tokens": num_predict or task["num_predict"]}
         for key in ("temperature", "top_p", "seed"):
             if options.get(key) is not None:
@@ -2131,6 +2225,30 @@ class _SharedRapl:
         """Absichtlich ohne Wirkung; der Besitzer beendet den Leser selbst."""
 
 
+def _is_timeout(error):
+    return isinstance(error, str) and (error.startswith("TimeoutError") or "timed out" in error)
+
+
+def is_partial(model):
+    """True, wenn ein Modell nicht alle vorgesehenen Aufgaben durchlaufen hat."""
+    if not isinstance(model, dict):
+        return False
+    planned = model.get("tasks_planned")
+    if isinstance(planned, int) and planned > 0:
+        return len(model.get("tasks") or []) < planned
+    return model.get("status") in ("aborted", "failed", "running")
+
+
+def best_model(session):
+    """(Qualität, Name) des besten Modells; Teilergebnisse zählen nur, wenn es keine anderen gibt."""
+    rated = [(is_partial(m), _summary(m).get("quality"), m.get("model")) for m in session.get("models") or []
+             if isinstance(m, dict) and isinstance(_summary(m).get("quality"), (int, float))]
+    if not rated:
+        return None
+    _partial, quality, name = max(rated, key=lambda item: (not item[0], item[1]))
+    return quality, name
+
+
 class BenchRunner:
     """Führt Modelle sequenziell durch den Katalog und speichert die Sitzung.
 
@@ -2158,6 +2276,7 @@ class BenchRunner:
         self.use_nvidia = use_nvidia
         self.rapl_reader = _SharedRapl(rapl_reader) if rapl_reader is not None else None
         self.execute = execute
+        self._vram_mb = None
         self.cooldown = max(0.0, float(cooldown))
         self.baseline_s = max(0.0, float(baseline_s))
         self.cancel = cancel_event or threading.Event()
@@ -2255,7 +2374,7 @@ class BenchRunner:
                     api=self.backend.api, api_key=self.backend.api_key,
                     use_nvidia=self.use_nvidia,
                     rapl_reader=self.rapl_reader, echo=False, source="bench",
-                    extra={"session_id": bench_id}, collector=collector, cancel_event=self.cancel,
+                    extra=dict({"session_id": bench_id}, **self._context_extra(model)), collector=collector, cancel_event=self.cancel,
                     timeout=COLD_TIMEOUT if cold else 120, max_seconds=limit,
                     record_history=record)
             except llmtop_metrics.RunCancelled:
@@ -2268,6 +2387,11 @@ class BenchRunner:
             except Exception as exc:
                 return None, collector, f"{type(exc).__name__}: {exc}"[:200], time.monotonic() - started
             return run, collector, None, time.monotonic() - started
+
+    def _context_extra(self, model):
+        """Kontextlimit des Servers für Backends, die es nicht in der Anfrage festlegen (Strata)."""
+        limit = getattr(self.backend, "context_limit", lambda _model: None)(model)
+        return {"context_limit": limit, "context_limit_source": "model"} if limit else {}
 
     def _cold_start(self, model, bench_id):
         cold_task = {"id": "cold", "num_predict": 16, "prompt": COLD_PROMPT}
@@ -2291,6 +2415,10 @@ class BenchRunner:
                  "truncated": False}
         if run is None:
             entry["check"] = "Lauf fehlgeschlagen: " + (error or "unbekannt")
+            if _is_timeout(error):
+                # Keine Antwort in der vorgegebenen Zeit zählt wie eine falsche Antwort; sonst
+                # schnitte ein zu langsames Modell besser ab als eines, das falsch antwortet.
+                entry.update(score=0.0, check=f"Zeitlimit erreicht ({error})"[:200])
             return entry
         response = {"text": collector.get("text", ""), "thinking": collector.get("thinking", ""),
                     "tool_calls": collector.get("tool_calls", [])}
@@ -2310,7 +2438,8 @@ class BenchRunner:
                   "digest": info.get("digest"), "quant": info.get("quant"),
                   "params": info.get("params"), "family": info.get("family"),
                   "status": "running", "cold": None, "offload_gpu_pct": None,
-                  "vram_peak_mb": None, "scores": None, "summary": None, "tasks": []}
+                  "vram_peak_mb": None, "scores": None, "summary": None, "tasks": [],
+                  "tasks_planned": len(self.tasks) * self.repeat}
         self.session["models"].append(record)
         self._emit(type="model_start", model=model)
         prepare = getattr(self.backend, "prepare", None)
@@ -2335,6 +2464,7 @@ class BenchRunner:
         sampler.mark()
         record["cold"] = self._cold_start(model, bench_id)
         record.update(self.backend.offload(model))
+        self._warn_offload(info, record)
         errors = 0
         total = len(self.tasks) * self.repeat
         number = 0
@@ -2373,8 +2503,31 @@ class BenchRunner:
         self._persist()
         self._emit(type="model_done", model=model, record=record)
 
+    def _warn_offload(self, info, record):
+        """Warnt, wenn ein Modell trotz passender Grafikkarte (teilweise) auf der CPU läuft."""
+        share = record.get("offload_gpu_pct")
+        if not isinstance(share, (int, float)):
+            return
+        if self._vram_mb is None:
+            self._vram_mb = _dedicated_vram_mb(self.use_nvidia) or 0
+        size = info.get("size_bytes")
+        if not self._vram_mb or not isinstance(size, (int, float)):
+            return
+        fits = size / (1024 * 1024) <= self._vram_mb * 0.9
+        if share <= 1:
+            text = "läuft vollständig auf der CPU, obwohl eine Grafikkarte vorhanden ist (Ollama ohne GPU-Zugriff?)"
+        elif fits and share < 90:
+            text = f"liegt nur zu {share:.0f} % im VRAM, obwohl es passen sollte (VRAM anderweitig belegt?)"
+        else:
+            return
+        self.session["warnings"].append(f"{record['model']} {text}; Tok/s und Energie sind nicht aussagekräftig")
+
     def run(self):
-        """Führt den gesamten Benchmark aus und gibt die Sitzung zurück."""
+        """Führt den gesamten Benchmark aus und gibt die Sitzung zurück.
+
+        Ein unerwarteter Fehler wird weitergereicht; der Teilstand ist dann als `failed` gespeichert.
+        """
+        failure = None
         self.session = self._new_session()
         bench_id = self.session["bench_id"]
         sampler = self.sampler = SystemSampler(self.use_nvidia, self.sampler_interval).start()
@@ -2389,6 +2542,9 @@ class BenchRunner:
                 if (backend.name, name) not in infos:
                     self.session["warnings"].append(f"Modell {name} nicht installiert")
             for backend in {b.name: b for b, _n in self.targets}.values():
+                remember = getattr(backend, "remember", None)
+                if remember is not None:
+                    remember()  # geladene Modelle merken; der Lauf entlädt sie
                 own = {n for b, n in self.targets if b is backend}
                 foreign = [m.get("name") for m in backend.loaded_models() if m.get("name") not in own]
                 if foreign:
@@ -2401,7 +2557,8 @@ class BenchRunner:
             self.session["baseline"] = self._measure_baseline(sampler)
             idle = (self.session["baseline"] or {}).get("gpu_util_mean_pct")
             if idle is not None and idle > 10:
-                self.session["warnings"].append(f"GPU im Leerlauf zu {idle:.0f} % ausgelastet")
+                name = f" ({sampler.gpu_name})" if getattr(sampler, "gpu_name", None) else ""
+                self.session["warnings"].append(f"GPU im Leerlauf zu {idle:.0f} % ausgelastet{name}")
             for index, (backend, name) in enumerate(self.targets):
                 if self.cancel.is_set():
                     break
@@ -2414,20 +2571,26 @@ class BenchRunner:
                 self._emit(type="judge_start", model=self.judge_model,
                            **judge_event_info(self.judge_model))
                 judge_session(self.judge_host, self.session, self.judge_model, self.cancel, self.on_event)
+        except Exception as exc:
+            failure = exc
+            self.session["warnings"].append(f"Benchmark mit Fehler beendet: {type(exc).__name__}: {exc}"[:300])
+            raise
         finally:
             sampler.stop()
             for backend in {b.name: b for b, _n in self.targets}.values():
                 finish = getattr(backend, "finish", None)
-                if finish is None:
+                if finish is None or not getattr(backend, "restore_pending", lambda: True)():
                     continue
-                self._emit(type="restore", backend=backend.name)
+                self._emit(type="restore", backend=backend.name,
+                           label={"strata": "Strata", "ollama": "Ollama"}.get(backend.name, backend.name))
                 try:
                     note = finish()
                 except Exception as exc:  # Wiederherstellung darf das Ergebnis nie verlieren
                     note = f"Wiederherstellung fehlgeschlagen: {type(exc).__name__}: {exc}"
                 if note:
                     self.session["warnings"].append(note)
-            self.session["status"] = "aborted" if self.cancel.is_set() else "completed"
+            self.session["status"] = ("aborted" if self.cancel.is_set() else
+                                      "failed" if failure is not None else "completed")
             self._persist()
             self._emit(type="done", session=self.session)
         return self.session
@@ -3108,7 +3271,7 @@ CEILING_QUALITY = 99.0
 
 def ceiling_note(session):
     """Hinweis, wenn mehrere Modelle die Höchstwertung erreichen (Aufgaben zu leicht)."""
-    models = [m for m in (session or {}).get("models", []) if isinstance(m, dict)]
+    models = [m for m in (session or {}).get("models", []) if isinstance(m, dict) and not is_partial(m)]
     top = [m.get("model") for m in models
            if isinstance(_summary(m).get("quality"), (int, float)) and _summary(m)["quality"] >= CEILING_QUALITY]
     if len(top) < 2:
@@ -3121,22 +3284,46 @@ def ceiling_note(session):
             "diese Modelle zu leicht; das Profil hard (alle Aufgaben bis zu den schwersten) trennt stärker.")
 
 
-SINGLE_RUN_NOISE = 2.0  # Punkte: darunter ist ein Abstand bei einer Einzelmessung nicht belastbar
+SINGLE_RUN_NOISE = 2.0  # Punkte: kleinste Grenze, unter der eine Einzelmessung nicht belastbar ist
+
+
+def single_run_noise(models):
+    """Punkte, die eine einzige gekippte Aufgabe ausmacht (quick rund 11, hard rund 3)."""
+    counts = [_summary(m).get("tasks_scored") for m in models]
+    counts = [c for c in counts if isinstance(c, int) and c > 0]
+    return max(SINGLE_RUN_NOISE, round(100.0 / min(counts), 1)) if counts else SINGLE_RUN_NOISE
+
+
+def partial_note(session):
+    """Hinweis auf Modelle, die nur einen Teil der Aufgaben durchlaufen haben."""
+    parts = []
+    for model in (session or {}).get("models", []):
+        if is_partial(model) and isinstance(_summary(model).get("quality"), (int, float)):
+            done, planned = len(model.get("tasks") or []), model.get("tasks_planned")
+            parts.append(f"{_name(model.get('model'), 24).strip()} {done}" + (f"/{planned}" if planned else "") + " Aufgaben")
+    return f"Teilergebnis, nicht vergleichbar: {'; '.join(parts)}." if parts else None
+
+
+def timing_note(session):
+    """Hinweis, wenn für ein Modell alle Prefill-/TTFT-Messungen aus dem Prompt-Cache kamen."""
+    names = [_name(m.get("model"), 24).strip() for m in (session or {}).get("models", []) if isinstance(m, dict)
+             and _summary(m).get("timing_tasks") == 0 and any(t.get("metrics") for t in m.get("tasks") or [])]
+    return f"TTFT und Prefill n/a, alle Prompts kamen aus dem Cache: {', '.join(names)}." if names else None
 
 
 def spread_note(session):
     """Hinweis auf Abstände, die kleiner als die Streuung (oder bei einer Messung als das Rauschen) sind."""
-    ranked = sorted((m for m in (session or {}).get("models", []) if isinstance(m, dict)
+    ranked = sorted((m for m in (session or {}).get("models", []) if isinstance(m, dict) and not is_partial(m)
                      and isinstance(_summary(m).get("quality"), (int, float))),
                     key=lambda m: _summary(m)["quality"], reverse=True)
     if len(ranked) < 2:
         return None
-    close, measured = [], False
+    close, measured, noise = [], False, single_run_noise(ranked)
     for upper, lower in zip(ranked, ranked[1:]):
         a, b = _summary(upper), _summary(lower)
         sds = [x for x in (a.get("quality_sd"), b.get("quality_sd")) if isinstance(x, (int, float))]
         measured = measured or bool(sds)
-        limit = max(sds) if sds else SINGLE_RUN_NOISE
+        limit = max(sds) if sds else noise
         if a["quality"] - b["quality"] <= limit:
             close.append(f"{_name(upper.get('model'), 24).strip()} ≈ {_name(lower.get('model'), 24).strip()}")
     if not close:
@@ -3144,13 +3331,14 @@ def spread_note(session):
     shown = "; ".join(close[:3]) + (f" (+{len(close) - 3})" if len(close) > 3 else "")
     if measured:
         return f"Nicht unterscheidbar (Abstand ≤ Streuung ±): {shown}."
-    return (f"Einzelmessung: Abstände bis {SINGLE_RUN_NOISE:.0f} Punkte sind nicht belastbar ({shown}); "
-            "mehrere Wiederholungen (--bench-repeat 3, Temperatur > 0) zeigen die Streuung.")
+    return (f"Einzelmessung: Abstände bis {noise:.0f} Punkte sind nicht belastbar, so viel zählt eine Aufgabe ({shown}); "
+            "mehrere Wiederholungen (--bench-repeat 3) zeigen die Streuung.")
 
 
 def result_note(session):
     """Alle Hinweise zur Aussagekraft der Ergebnisse (Decke, Streuung) als ein Text oder None."""
-    notes = [n for n in (ceiling_note(session), spread_note(session)) if n]
+    notes = [n for n in (partial_note(session), ceiling_note(session), spread_note(session),
+                         timing_note(session)) if n]
     return " ".join(notes) if notes else None
 
 
@@ -3183,7 +3371,7 @@ def format_results(session, detail=False):
                  + ("" if options.get("execute", True) else ", Code nicht ausgeführt"))
     for warning in session.get("warnings") or []:
         lines.append(f"Warnung: {warning}")
-    for note in (ceiling_note(session), spread_note(session)):
+    for note in (partial_note(session), ceiling_note(session), spread_note(session), timing_note(session)):
         if note:
             lines.append("Hinweis: " + note)
     if not models:
@@ -3230,8 +3418,8 @@ EXPORT_FORMATS = ("csv", "json")
 _SUMMARY_FIELDS = ("quality", "judge", "decode_tps_med", "ttft_med_s", "prefill_tps_med",
                    "j_per_1k_out_med", "gpu_power_med_w", "cpu_power_med_w", "gpu_temp_max_c",
                    "cpu_temp_max_c", "energy_wh", "quality_per_wh", "quality_per_s", "wall_s",
-                   "tasks_run", "tasks_scored", "tasks_perfect", "quality_sd", "quality_reps")
-_TASK_METRICS = ("prompt_tokens", "output_tokens", "decode_tps", "prefill_tps", "first_token_duration_s",
+                   "tasks_run", "tasks_scored", "tasks_perfect", "quality_sd", "quality_reps", "timing_tasks")
+_TASK_METRICS = ("prompt_tokens", "prompt_cached_tokens", "output_tokens", "decode_tps", "prefill_tps", "first_token_duration_s",
                  "load_duration_s", "prompt_eval_duration_s", "eval_duration_s", "total_duration_s",
                  "wall_s", "energy_j", "energy_scope", "j_per_1k_out", "cpu_mean_pct", "gpu_util_mean_pct",
                  "gpu_power_mean_w", "cpu_power_mean_w", "temp_max_c", "cpu_temp_max_c", "vram_peak_mb",
@@ -3409,9 +3597,7 @@ def format_session_list(sessions):
     for item in reversed(sessions):
         suite = item.get("suite") or {}
         models = [m for m in item.get("models", []) if isinstance(m, dict)]
-        rated = [(((m.get("scores") or {}).get("quality")), m.get("model")) for m in models
-                 if isinstance((m.get("scores") or {}).get("quality"), (int, float))]
-        best = max(rated, key=lambda pair: pair[0]) if rated else None
+        best = best_model(item)
         lines.append(f"{item['bench_id'][:8]:<8} {_when(item.get('started_at')):<22} "
                      f"{str(suite.get('profile', '?')):<6} {str(suite.get('id', ''))[:8]:<8} "
                      f"{len(models):>7}  {STATUS_TEXT.get(item.get('status'), item.get('status'))}"
@@ -3446,7 +3632,8 @@ def progress_printer(stream):
         elif kind == "model_loading":
             print("   Modell wird geladen …", file=stream, flush=True)
         elif kind == "restore":
-            print("== Strata wird zurückgestellt …", file=stream, flush=True)
+            print(f"== {event.get('label') or 'Strata'}: vorheriger Zustand wird wiederhergestellt …",
+                  file=stream, flush=True)
         elif kind == "task_done":
             entry = event["entry"]
             tps = _num((entry.get("metrics") or {}).get("decode_tps"), ".1f", " tok/s")
@@ -3657,13 +3844,27 @@ def estimate_seconds(tasks, repeat, model_count, sessions=()):
 
 
 def fit_hint(size_bytes, vram_mb):
-    """Kurzer Hinweis, ob ein Modell vermutlich in den VRAM passt."""
+    """Kurzer Hinweis, ob ein Modell vermutlich in den VRAM passt.
+
+    Grundlage ist die Dateigröße plus 10 % Reserve; das deckt den Kontext des Benchmarks (8k),
+    ein deutlich größeres Kontextfenster braucht mehr.
+    """
     if not isinstance(size_bytes, (int, float)) or not vram_mb:
         return ""
     model_mb = size_bytes / (1024 * 1024)
     if model_mb <= vram_mb * 0.9:
-        return "passt in VRAM"
+        return "passt in VRAM (8k Kontext)"
     return f"Offload ~{max(0, round(100 * (1 - vram_mb * 0.9 / model_mb)))} % CPU"
+
+
+def _dedicated_vram_mb(use_nvidia):
+    """VRAM eigener Grafikkarten; None, wenn nur eine iGPU mit festem Speicher vorhanden ist."""
+    try:
+        gpus = llmtop_sources.collect_gpus(use_nvidia, wake=True)[0]
+    except Exception:
+        return None
+    return sum(g["mem_total"] for g in gpus if isinstance(g.get("mem_total"), (int, float))
+               and not llmtop_sources.is_uma_gpu(g)) or None
 
 
 def _total_vram_mb(use_nvidia):
@@ -3671,7 +3872,8 @@ def _total_vram_mb(use_nvidia):
         gpus = llmtop_sources.collect_gpus(use_nvidia, wake=True)[0]
     except Exception:
         return None
-    totals = [g["mem_total"] for g in gpus if isinstance(g.get("mem_total"), (int, float))]
+    totals = [g["mem_total"] for g in llmtop_sources.compute_gpus(gpus)
+              if isinstance(g.get("mem_total"), (int, float))]
     return sum(totals) or None
 
 
@@ -4091,7 +4293,7 @@ def queue_totals(records):
         for task in record.get("tasks", []):
             metrics = task.get("metrics") or {}
             for key, value in (("wall_s", metrics.get("wall_s")), ("energy_j", metrics.get("energy_j")),
-                               ("ttft", metrics.get("first_token_duration_s"))):
+                               ("ttft", metrics.get("first_token_duration_s") if timing_valid(task) else None)):
                 if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
                     continue
                 if key == "wall_s":
@@ -4430,9 +4632,7 @@ def draw_result(scr, state, colors):
 def _session_row(session):
     """Kurzzeile einer gespeicherten Sitzung: Zeit, Profil, Status, bestes Modell."""
     models = [m for m in session.get("models", []) if isinstance(m, dict)]
-    rated = [(_summary(m).get("quality"), m.get("model")) for m in models
-             if isinstance(_summary(m).get("quality"), (int, float))]
-    best = max(rated, key=lambda pair: pair[0]) if rated else None
+    best = best_model(session)
     suite = session.get("suite") or {}
     status = STATUS_TEXT.get(session.get("status"), session.get("status") or "?")
     best_text = f"{_name(best[1], 22)} {best[0]:.1f}" if best else "–"

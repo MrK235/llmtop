@@ -2068,7 +2068,7 @@ def test_bench_overlay_lines_and_symbols():
     assert 'a:1b' in text and 'rechnen.1 #1' in text and 'code.1 #2' in text and 'Antwort: Antwort' in text
     assert llmtop_bench.task_symbol({'score': 1.0}) == '✓' and llmtop_bench.task_symbol({'score': 0.0}) == '✗'
     assert llmtop_bench.task_symbol({'score': 0.4}) == '◐' and llmtop_bench.task_symbol({'score': None}) == '–'
-    assert llmtop_bench.fit_hint(3_000_000_000, 8192) == 'passt in VRAM'
+    assert llmtop_bench.fit_hint(3_000_000_000, 8192) == 'passt in VRAM (8k Kontext)'
     assert 'Offload' in llmtop_bench.fit_hint(20_000_000_000, 8192) and llmtop_bench.fit_hint(None, 8192) == ''
     tasks = llmtop_bench.select_tasks('quick')
     assert llmtop_bench.estimate_seconds(tasks, 1, 2) > llmtop_bench.estimate_seconds(tasks, 1, 1)
@@ -4843,6 +4843,256 @@ def test_context_backfill_writes_once_and_skips_old_runs():
             llmtop.write_jsonl = original
         stored = {r['run_id']: r.get('context_limit') for r in llmtop.load_run_history()}
         assert writes == [1] and stored['r0'] == 4096 and stored['r99'] is None and len(stored) == 21
+
+
+# ------------------------------------------------------- Review 2.5.37: Messwerte --
+
+def test_ollama_host_follows_ollama_rules():
+    norm = llmtop_sources.normalize_ollama_host
+    assert norm('0.0.0.0') == norm('127.0.0.1') == norm('0.0.0.0:11434') == 'http://127.0.0.1:11434'
+    assert norm('gpu-server') == 'http://gpu-server:11434' and norm('gpu-server:8080') == 'http://gpu-server:8080'
+    assert norm('http://gpu-server') == 'http://gpu-server' and norm('https://x.example/ollama/') == 'https://x.example/ollama'
+    assert norm('::1') == norm('[::1]') == norm('[::1]:11434') == 'http://[::1]:11434'
+    assert norm(':1234') == 'http://localhost:1234' and norm(norm('0.0.0.0')) == 'http://127.0.0.1:11434'
+
+
+def test_apu_is_recognized_by_sensor_not_by_position():
+    def card(vendor, driver, watt, apu=False, total=16000.0, source='sysfs'):
+        return {'name': driver, 'vendor': vendor, 'driver': driver, 'source': source, 'power_watt': watt, 'apu': apu,
+                'pci_id': None, 'util': 1, 'mem_used': 1.0, 'mem_total': total, 'temp_c': None, 'power_limit': None}
+    original = llmtop_sources.sysfs_gpus
+    try:
+        def scopes(cards):
+            llmtop_sources.sysfs_gpus = lambda: [dict(c) for c in cards]
+            gpus = llmtop_sources.collect_gpus(False)[0]
+            return [g.get('power_scope') for g in gpus], llmtop_sources._gpu_cpu_power(gpus)
+        assert scopes([card('Intel', 'i915', None), card('AMD', 'amdgpu', 280.0)]) == ([None, None], None)
+        assert scopes([card('AMD', 'amdgpu', 200.0), card('AMD', 'amdgpu', 100.0)]) == ([None, None], None)
+        kinds, power = scopes([card('AMD', 'amdgpu', 9.0, apu=True)])  # APU als einzige Karte
+        assert kinds == ['cpu'] and power['watt'] == 9.0 and power['source'].startswith('GPU0 ')
+        kinds, power = scopes([card('AMD', 'amdgpu', 280.0), card('AMD', 'amdgpu', 30.0, total=512.0)])
+        assert kinds == [None, 'cpu'] and power['watt'] == 30.0 and power['source'].startswith('GPU1 ')
+    finally:
+        llmtop_sources.sysfs_gpus = original
+
+
+def test_rapl_counter_overflow_is_measured():
+    def energy(start, end, limit):
+        monitor = llmtop_sources.EnergyMonitor(use_nvidia=False)
+        monitor.started_mono, monitor.started_at = time.monotonic(), 'x'
+        monitor.rapl_start = {'scope': 'cpu', 'energy_j': start, 'range_j': limit}
+        result = monitor._result((), {'scope': 'cpu', 'energy_j': end, 'range_j': limit})
+        return result and result['energy_j']
+    assert energy(100.0, 150.0, 262143.0) == 50.0
+    assert abs(energy(262000.0, 500.0, 262143.0) - 643.0) < 1e-6
+    assert energy(262000.0, 500.0, None) is None  # ohne Zählergrenze kein erfundener Wert
+
+
+def test_implausible_ollama_memory_is_measured_at_the_process():
+    src = llmtop_sources
+    saved = src.nvidia_process_memory, src._ollama_runners, dict(src._OLLAMA_MEMORY_CACHE), src.http_json
+    gib = 1024 ** 3
+
+    def models():
+        return [{'name': 'gross', 'digest': 'd-test', 'size': int(1.7 * gib), 'size_vram': int(1.3 * gib)}]
+    try:
+        src.http_json = lambda *_a, **_k: {'models': [{'digest': 'd-test', 'size': 17 * gib}]}
+        src._ollama_runners = lambda: {42: '/blobs/sha256-a'}
+        src.nvidia_process_memory = lambda: {42: 7 * gib, 99: gib}
+        src._OLLAMA_MEMORY_CACHE['time'] = None
+        fixed = src.correct_ollama_memory('http://127.0.0.1:11434', models())[0]
+        assert fixed['size_vram'] == 7 * gib and fixed['size'] == 17 * gib and fixed['size_estimated']
+        assert '41%' in src.model_lines(fixed)[1] and 'gemessen' in src.model_lines(fixed)[1]
+        # entfernter Server oder keine Messung: lieber n/a als ein falscher Anteil
+        remote = src.correct_ollama_memory('http://gpu.example:11434', models())[0]
+        assert remote['vram_measured'] is False and 'n/a' in src.model_lines(remote)[1]
+        plausible = {'name': 'ok', 'digest': 'd-test', 'size': 18 * gib, 'size_vram': 5 * gib}
+        assert src.correct_ollama_memory('http://127.0.0.1:11434', [dict(plausible)]) == [plausible]
+    finally:
+        src.nvidia_process_memory, src._ollama_runners = saved[:2]
+        src._OLLAMA_MEMORY_CACHE.update(saved[2])
+        src.http_json = saved[3]
+        src._OLLAMA_FILE_SIZES.pop('d-test', None)
+
+
+def _timed(rep, prompt, prefill, ttft, cached=None):
+    return {'category': 'a', 'rep': rep, 'score': 1.0, 'metrics': {
+        'prompt_tokens': prompt, 'prompt_cached_tokens': cached, 'prefill_tps': prefill, 'first_token_duration_s': ttft}}
+
+
+def test_cached_prompts_do_not_count_for_prefill_and_ttft():
+    summary = llmtop_bench.summarize_model([_timed(1, 276, 446.0, 0.65), _timed(2, 4, 21.0, 0.31), _timed(3, 4, 20.0, 0.26)])
+    assert (summary['prefill_tps_med'], summary['ttft_med_s'], summary['timing_tasks']) == (446.0, 0.65, 1)
+    # ohne Angabe des Servers gelten Wiederholungen als Cache-Treffer, mit Angabe entscheidet der Anteil
+    assert llmtop_bench.timing_summary([_timed(1, 225, 100.0, 2.2), _timed(2, 225, 1600.0, 0.1)])['prefill_tps_med'] == 100.0
+    assert llmtop_bench.timing_summary([_timed(2, 225, 100.0, 2.2, cached=39)])['timing_tasks'] == 1
+    assert llmtop_bench.timing_summary([_timed(1, 225, 900.0, 0.1, cached=220)]) == {
+        'ttft_med_s': None, 'prefill_tps_med': None, 'timing_tasks': 0}
+    session = {'models': [{'model': 'm', 'tasks': [_timed(1, 4, 20.0, 0.1)], 'summary': {'timing_tasks': 0}}]}
+    assert 'Cache' in llmtop_bench.timing_note(session)
+
+
+def test_old_sessions_get_corrected_timing_when_loaded():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'b.jsonl')
+        old = {'schema': llmtop_bench.BENCH_SCHEMA, 'bench_id': 'alt', 'models': [{
+            'model': 'm', 'tasks': [_timed(1, 276, 446.0, 0.65), _timed(2, 4, 21.0, 0.31)],
+            'summary': {'quality': 90.0, 'prefill_tps_med': 233.0, 'ttft_med_s': 0.48}}]}
+        llmtop.write_jsonl([old], path)
+        summary = llmtop_bench.load_sessions(path)[0]['models'][0]['summary']
+        assert summary['prefill_tps_med'] == 446.0 and summary['ttft_med_s'] == 0.65 and summary['quality'] == 90.0
+
+
+def test_openai_stream_reports_full_prompt_and_cached_part():
+    def final(usage, timings):
+        stream = llmtop.OpenAIStream()
+        stream.feed('data: ' + json.dumps({'choices': [{'delta': {'content': 'x'}, 'finish_reason': 'stop'}],
+                                           'usage': usage, 'timings': timings}))
+        return stream.feed('data: [DONE]')[0]
+    cached = final({'prompt_tokens': 415, 'completion_tokens': 10, 'prompt_tokens_details': {'cached_tokens': 411}},
+                   {'prompt_n': 4, 'prompt_ms': 100.0, 'predicted_ms': 100.0})
+    assert cached['prompt_eval_count'] == 415 and cached['prompt_eval_cached_count'] == 411
+    run = llmtop.normalize_run(llmtop.final_run({'schema': 2, 'run_id': 'r', 'source': 'bench', 'model': 'm'}, cached))
+    assert run['context_tokens'] == 425 and run['prompt_cached_tokens'] == 411 and llmtop.prefill_rate(run) is None
+    assert final({'prompt_tokens': 415, 'completion_tokens': 1}, {'prompt_n': 400})['prompt_eval_cached_count'] == 15
+    assert 'prompt_eval_cached_count' not in final({'prompt_tokens': 50, 'completion_tokens': 1}, {'prompt_n': 50})
+    fresh = dict(run, prompt_tokens=400, prompt_cached_tokens=40, prompt_eval_duration_s=1.0)
+    assert llmtop.prefill_rate(fresh) == 360.0
+
+
+def test_strata_requests_carry_a_marker_against_the_prompt_cache():
+    with _bench_environment(), _MockStrata() as mock:
+        backend = llmtop_bench.StrataBackend(mock.url, 'geheim')
+        task = llmtop_bench.SUITE[0]
+        first, second = (backend.payload('m', task, {}, None, None, None)['messages'] for _ in range(2))
+        assert first[0]['content'] != second[0]['content'] and first[0]['content'].endswith(llmtop_bench.SYSTEM_PROMPT)
+        assert first[1] == second[1] == {'role': 'user', 'content': task['prompt']}
+    # Ollama-Anfragen bleiben unverändert, die Suite-ID ebenso
+    assert llmtop_bench.build_payload('m', task)['messages'][0]['content'] == llmtop_bench.SYSTEM_PROMPT
+
+
+def test_timeouts_score_zero_and_partial_runs_are_not_best():
+    runner = llmtop_bench.BenchRunner('http://127.0.0.1:9', ['m'], llmtop_bench.select_tasks('quick'), use_nvidia=False)
+
+    class Sampler:
+        mark = staticmethod(lambda: {})
+    results = {}
+    for error in ('TimeoutError: Zeitlimit von 1 s überschritten', 'URLError: <urlopen error timed out>',
+                  'abgebrochen', 'HTTPError: 500'):
+        runner._run_one = lambda *_a, _e=error, **_k: (None, {}, _e, 1.0)
+        results[error] = runner._run_task({'model': 'm'}, llmtop_bench.SUITE[0], 1, Sampler, 'b')['score']
+    assert list(results.values()) == [0.0, 0.0, None, None]
+
+    def model(name, quality, done, planned, status='completed'):
+        return {'model': name, 'status': status, 'tasks': [{'score': 1.0}] * done, 'tasks_planned': planned,
+                'summary': {'quality': quality, 'tasks_scored': done}, 'scores': {'quality': quality}}
+    session = {'bench_id': 'abcdefgh', 'models': [model('halb', 100.0, 2, 30, 'aborted'), model('ganz', 80.0, 30, 30)]}
+    assert llmtop_bench.best_model(session) == (80.0, 'ganz')
+    assert 'halb 2/30' in llmtop_bench.result_note(session)
+    assert 'ganz 80.0' in llmtop_bench.format_session_list([session])[1]
+    assert llmtop_web.session_summary(session)['best_model'] == 'ganz'
+    assert [r['model'] for r in llmtop_web._model_results(session['models'])] == ['ganz', 'halb']
+    assert llmtop_bench.best_model({'models': session['models'][:1]}) == (100.0, 'halb')
+
+
+def test_noise_limit_follows_the_number_of_tasks():
+    def models(count):
+        return [{'model': n, 'summary': {'quality': q, 'tasks_scored': count}} for n, q in (('a', 95.0), ('b', 88.0))]
+    assert llmtop_bench.single_run_noise(models(9)) == 11.1 and llmtop_bench.single_run_noise(models(30)) == 3.3
+    assert 'a ≈ b' in llmtop_bench.spread_note({'models': models(9)})
+    assert llmtop_bench.spread_note({'models': models(30)}) is None
+
+
+def test_benchmark_failure_is_stored_as_failed():
+    class Backend(llmtop_bench.OllamaBackend):
+        def list_models(self):
+            raise RuntimeError('kaputt')
+    with _bench_environment():
+        runner = _bench_runner('http://127.0.0.1:9', ['m'], backend=Backend('http://127.0.0.1:9'))
+        try:
+            runner.run()
+            raise AssertionError('Fehler verschluckt')
+        except RuntimeError:
+            pass
+        stored = llmtop_bench.load_sessions()[0]
+        assert stored['status'] == 'failed' and any('kaputt' in w for w in stored['warnings'])
+
+
+def test_web_benchmark_start_recovers_after_failed_setup():
+    with _bench_environment():
+        bench = llmtop_web.WebBench('http://127.0.0.1:9', False)
+        bench.validate = lambda _c: ([('ollama', 'm')], [llmtop_bench.SUITE[0]], {
+            'repeat': 1, 'cooldown': 0, 'execute': True, 'judge': None, 'profile': 'quick'})
+        bench.runner_factory = lambda *_a, **_k: (_ for _ in ()).throw(OSError('Aufbau'))
+        for _ in range(2):
+            try:
+                bench.start({})
+                raise AssertionError('Start gelungen')
+            except OSError as exc:
+                assert str(exc) == 'Aufbau'  # nicht „Es läuft bereits ein Benchmark“
+        assert bench.snapshot()['running'] is False
+
+
+def test_ollama_models_are_loaded_again_after_the_benchmark():
+    with _bench_environment(), _MockOllama({'gut:1b': 'good', 'vorher:1b': 'good'}) as mock:
+        mock.loaded.add('vorher:1b')
+        session = llmtop_bench.BenchRunner(mock.url, ['gut:1b'], llmtop_bench.SUITE[:1], use_nvidia=False,
+                                           baseline_s=0, sampler_interval=0.2).run()
+        assert mock.loaded == {'vorher:1b'} and any('wieder geladen: vorher:1b' in w for w in session['warnings'])
+        reload = [b for p, b in mock.requests if p == '/api/generate' and b.get('keep_alive') != 0]
+        assert reload == [{'model': 'vorher:1b', 'keep_alive': -1, 'stream': False, 'options': {'num_ctx': 8192}}]
+
+
+def test_benchmark_warns_when_a_fitting_model_runs_on_the_cpu():
+    runner = llmtop_bench.BenchRunner('http://127.0.0.1:9', ['m'], [], use_nvidia=False)
+
+    def warnings(share, size, vram=8151):
+        runner.session, runner._vram_mb = {'warnings': []}, vram
+        runner._warn_offload({'size_bytes': size}, {'model': 'm', 'offload_gpu_pct': share})
+        return ' '.join(runner.session['warnings'])
+    assert 'vollständig auf der CPU' in warnings(0.0, 5e9) and 'nur zu 60 %' in warnings(60.0, 5e9)
+    assert warnings(100.0, 5e9) == warnings(40.0, 18e9) == warnings(None, 5e9) == warnings(0.0, 5e9, vram=0) == ''
+
+
+def test_benchmark_sampler_ignores_the_desktop_gpu():
+    def gpu(name, used, total, util, temp, source):
+        return {'name': name, 'mem_used': used, 'mem_total': total, 'util': util, 'temp_c': temp, 'source': source,
+                'power_watt': None}
+    gpus = [gpu('RTX', 7158, 8151, 3, 50.0, 'nvidia-smi'), gpu('iGPU', 498.0, 512.0, 18, 70.0, 'sysfs')]
+    original = llmtop_sources.collect_gpus
+    llmtop_sources.collect_gpus = lambda *_a, **_k: ([dict(g) for g in gpus], None)
+    try:
+        sampler = llmtop_bench.SystemSampler(False, 0.2).start()
+        time.sleep(0.5)
+        sampler.stop()
+        stats = sampler.mark()
+        assert (stats['vram_peak_mb'], stats['gpu_util_mean_pct'], stats['temp_max_c']) == (7158, 3.0, 50.0)
+        assert sampler.gpu_name == 'RTX' and llmtop_bench._total_vram_mb(False) == 8151
+        assert llmtop_sources.compute_gpus(gpus[1:]) == gpus[1:]  # nur iGPU vorhanden: sie zählt
+    finally:
+        llmtop_sources.collect_gpus = original
+
+
+def test_once_shows_strata_models_and_local_time():
+    saved = llmtop_strata.collect_strata, os.environ.get('TZ')
+    llmtop_strata.collect_strata = lambda: {'models': [{
+        'name': 'Strata-Modell', 'backend': 'strata', 'runner': 'Strata', 'size': 4 * 1024 ** 3,
+        'size_vram': 1024 ** 3, 'context_length': 131072, 'details': {}}]}
+    try:
+        with _isolated_state():
+            os.environ['TZ'] = 'UTC-3'
+            time.tzset()
+            today = datetime.now().astimezone().replace(hour=12, minute=30)
+            stamp = today.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+            llmtop.append_run_history({'schema': 2, 'event': 'completed', 'source': 'pi', 'run_id': 'r', 'model': 'm',
+                                       'finished_at': stamp, 'started_at': stamp})
+            text = '\n'.join(llmtop_cli.snapshot_lines('http://127.0.0.1:9', False, 0.01))
+        assert 'Strata-Modell' in text and 'GPU 25%' in text and 'unload' not in text.split('Strata-Modell')[1][:120]
+        assert 'Run-History 12:30' in text
+    finally:
+        llmtop_strata.collect_strata = saved[0]
+        os.environ.pop('TZ', None) if saved[1] is None else os.environ.__setitem__('TZ', saved[1])
+        time.tzset()
 
 
 def run_all():

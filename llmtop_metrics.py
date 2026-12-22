@@ -362,7 +362,7 @@ def normalize_run(run, final=False):
     for key in ("started_at", "updated_at", "finished_at"):
         if _parse_time(run.get(key)):
             out[key] = run[key]
-    for key in ("prompt_tokens", "output_tokens", "context_tokens", "context_limit",
+    for key in ("prompt_tokens", "prompt_cached_tokens", "output_tokens", "context_tokens", "context_limit",
                 "load_duration_s", "prompt_eval_duration_s", "eval_duration_s",
                 "total_duration_s", "first_token_duration_s", "tool_duration_s"):
         value = valid_number(run.get(key))
@@ -825,10 +825,19 @@ def run_metric_detail(run):
 
 
 def prefill_rate(run):
-    """Berechnet die echte Prompt-/Prefill-Rate ohne Schätzung."""
+    """Berechnet die echte Prompt-/Prefill-Rate ohne Schätzung.
+
+    Token aus dem Prompt-Cache zählen nicht mit: Sie wurden nicht verarbeitet. Kam fast der
+    ganze Prompt aus dem Cache, sagt der Rest nichts über die Geschwindigkeit aus (None).
+    """
     tokens = _token_value(run, "prompt_tokens")
     duration = _token_value(run, "prompt_eval_duration_s")
-    return tokens / duration if tokens is not None and duration and duration > 0 else None
+    if tokens is None or not duration:
+        return None
+    cached = _token_value(run, "prompt_cached_tokens") or 0
+    if cached and tokens - cached < max(16, 0.5 * tokens):
+        return None
+    return (tokens - cached) / duration
 
 
 def format_seconds(seconds):
@@ -1437,6 +1446,7 @@ def final_run(run, response=None, error=None, energy=None):
     result["status"] = "completed"
     response = response or {}
     for source, target in (("prompt_eval_count", "prompt_tokens"),
+                           ("prompt_eval_cached_count", "prompt_cached_tokens"),
                            ("eval_count", "output_tokens")):
         value = valid_number(response.get(source))
         if value is not None:
@@ -1552,12 +1562,16 @@ class OpenAIStream:
         timings, usage = self.timings, self.usage
         prompt = usage.get("prompt_tokens")
         output = usage.get("completion_tokens")
-        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-        if isinstance(prompt, (int, float)) and isinstance(cached, (int, float)) and timings.get("prompt_n") is not None:
-            prompt = timings.get("prompt_n") if timings.get("prompt_n") else prompt
+        # `prompt_tokens` ist der volle Prompt (zählt für den Kontext); was davon aus dem Cache
+        # kam, steht getrennt und fehlt in `prompt_ms`.
+        details = usage.get("prompt_tokens_details")
+        cached = valid_number(details.get("cached_tokens")) if isinstance(details, dict) else None
+        read = valid_number(timings.get("prompt_n"))
+        if cached is None and read is not None and valid_number(prompt) is not None and read < prompt:
+            cached = prompt - read
         item = {"done": True, "message": message,
                 "done_reason": "length" if self.finish == "length" else "stop",
-                "prompt_eval_count": prompt, "eval_count": output,
+                "prompt_eval_count": prompt, "prompt_eval_cached_count": cached, "eval_count": output,
                 "prompt_eval_duration": ns(timings.get("prompt_ms")),
                 "eval_duration": ns(timings.get("predicted_ms")),
                 "total_duration": int((time.monotonic() - self.started) * 1_000_000_000)}

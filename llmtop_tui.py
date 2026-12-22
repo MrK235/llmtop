@@ -1111,8 +1111,8 @@ def _draw(scr, st, host, interval):
         cpu_mem = max(0, size - vram)
         gpu_pct = 100.0 * vram / size if size else None
         name = str(model.get("name", "?"))
-        if model.get("backend") == "strata" and model.get("vram_measured") is False:
-            gpu_pct = None  # VRAM nicht messbar (kein nvidia-smi/fdinfo): nicht als 0 % ausgeben
+        if model.get("vram_measured") is False:
+            gpu_pct = None  # VRAM nicht messbar oder unplausibel gemeldet: nicht als Wert ausgeben
         unload = unload_attr = None
         exp = model.get("expires_at")
         if exp:

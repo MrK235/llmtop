@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.39** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.40** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an und trägt zwei Starter mit Symbol ins Anwendungsmenü ein: **llmtop TUI** (öffnet die Terminal-Ansicht im Terminal) und **llmtop Web** (startet `llmtop --web --web-open` im Terminal und öffnet die Oberfläche im Browser; läuft sie schon, wird nur der Browser geöffnet; das Terminal zu schließen beendet den Server). Als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.39_all.deb
+sudo apt install ./llmtop_2.5.40_all.deb
 llmtop --version
 ```
 
@@ -190,7 +190,7 @@ ohne Verzögerung.
 - CPU-Auslastung aus `/proc/stat`
 - CPU-Modell, nutzbare logische Kerne und CPU-Temperatur
 - CPU-Power mit Fallback-Kette:
-  1. interne AMD-APU-Leistung von GPU1, wenn als CPU-/SoC-Wert erkannt
+  1. Leistung der AMD-APU (Grafik im Prozessor, erkannt am Sensor `vddnb`), unabhängig von ihrer Position in der GPU-Liste
   2. eindeutig zugeordnetes CPU-hwmon
   3. TUXEDO Control Center über lesendes D-Bus
   4. optionaler privilegierter RAPL-Helper
@@ -198,8 +198,8 @@ ohne Verzögerung.
 - RAM-Auslastung und verfügbarer Speicher aus `/proc/meminfo`, unter
   Berücksichtigung geeigneter cgroup-Grenzen
 
-Wenn die interne GPU1-/APU-Leistung als CPU-Power verwendet wird, wird sie
-nicht zusätzlich als GPU1-Power dargestellt. Andere GPUs zeigen ihre eigenen
+Wenn die APU-Leistung als CPU-Power verwendet wird, wird sie
+nicht zusätzlich als GPU-Power dargestellt. Andere GPUs zeigen ihre eigenen
 verfügbaren Powerwerte weiterhin an.
 
 ### GPU und Modelle
@@ -210,12 +210,15 @@ verfügbaren Powerwerte weiterhin an.
   und ruft `nvidia-smi` nicht auf, weil das die Karte wecken würde. Ist sie untätig, pausiert die
   Abfrage nach drei Messungen bis zu 20 s, damit sie einschlafen kann; sobald sie wieder arbeitet,
   wird normal gemessen. Der Benchmark misst immer.
+- Meldet Ollama eine Speichergröße, die deutlich kleiner als die Modelldatei ist, misst llmtop den
+  VRAM am Modellprozess (`nvidia-smi --query-compute-apps`, „am Prozess gemessen“); ist das nicht
+  möglich, steht `n/a`.
 - NVIDIA bevorzugt `nvidia-smi`; AMD nutzt amdgpu-sysfs; Intel verwendet
   bekannte i915-/xe- und generische GT-Busy-Dateien; fehlen sie (typisch bei
   Intel-iGPUs), wird die Auslastung aus der RC6-Ruhezeit (`rc6_residency_ms`)
   genähert, die erste Messung bleibt `n/a`
 - GPU-Auslastung, Temperatur, VRAM und verfügbare Powerwerte
-- GPU1-/APU-Power wird nicht doppelt als GPU-Leistung angezeigt, wenn sie
+- APU-Power wird nicht doppelt als GPU-Leistung angezeigt, wenn sie
   bereits die CPU-Power liefert
 - geladene Ollama-Modelle aus `/api/ps` mit Name, Größe, VRAM-Anteil,
   Quantisierung, Kontextlimit, Runner und Ablaufzeit
@@ -404,6 +407,21 @@ eingestellter Wert bleibt) und haben ein zwei- bzw. dreifaches Zeitlimit. `quick
 dauert dadurch länger als früher; Denkmodelle mit `think an` brauchen
 entsprechend mehr Zeit.
 
+### Prompt-Cache, Zeitlimit und Teilergebnisse
+
+- **Prompt-Cache:** Server beantworten wiederholte Prompts aus dem Cache. Prefill und TTFT eines Modells
+  sind deshalb nur der Median der Messungen ohne nennenswerten Cache-Anteil (`timing_tasks`); meldet der
+  Server den Anteil nicht, zählt nur die erste Wiederholung. Strata behält Prompts auch zwischen Sitzungen:
+  Dort beginnt die Systemanweisung jeder Anfrage mit einer zufälligen Kennung (`[Lauf …]`), die Suite-ID
+  bleibt gleich. Ältere Sitzungen werden beim Lesen entsprechend korrigiert.
+- **Zeitlimit:** Eine Aufgabe ohne Antwort im Zeitlimit zählt 0 Punkte. Abbrüche und Serverfehler bleiben `n/a`.
+- **Teilergebnisse:** Modelle mit unvollständigen Aufgaben (etwa nach einem Abbruch) werden gekennzeichnet
+  („2/30 Aufgaben“) und gelten nicht als bestes Modell, solange es vollständige Ergebnisse gibt.
+- **Geladene Modelle:** Vor dem Lauf geladene Ollama-Modelle lädt der Benchmark danach mit gleichem Kontext wieder.
+- **GPU:** VRAM-Spitze, Last und Temperatur zählen nur Karten, auf denen Modelle liegen können, nicht die iGPU
+  neben einer eigenen Grafikkarte. Läuft ein passendes Modell ganz oder teilweise auf der CPU, steht eine Warnung
+  in der Sitzung. „passt in VRAM“ gilt für 8k Kontext.
+
 ### Streuung und Aussagekraft
 
 Mit `--bench-repeat N` (N ≥ 2) und Temperatur > 0 (Preset `streuung`) zeigt die
@@ -412,7 +430,8 @@ Wiederholungen. Bei Temperatur 0 mit festem Seed liefern Wiederholungen dasselbe
 Ergebnis (`±` 0). `Voll%` ist der Anteil der Aufgaben mit voller Punktzahl. Unter
 der Tabelle erscheint ein Hinweis, wenn der Abstand zweier benachbarter Modelle
 nicht größer als die Streuung ist („Nicht unterscheidbar“); ohne Wiederholungen
-gelten Abstände bis 2 Punkte als nicht belastbar („Einzelmessung“). `±` und `Voll%`
+gelten Abstände bis zum Gewicht einer Aufgabe als nicht belastbar („Einzelmessung“, `quick` rund 11,
+`full` rund 5, `hard` rund 3 Punkte). `±` und `Voll%`
 stehen auch in der Weboberfläche, im Export (`quality_sd`, `quality_reps`,
 `tasks_perfect`) und in der Sitzung.
 
@@ -784,7 +803,7 @@ an die Adresse gesendet, für die er eingegeben wurde.
 
 | Variable | Zweck |
 |---|---|
-| `OLLAMA_HOST` | Standardadresse des Ollama-Servers |
+| `OLLAMA_HOST` | Standardadresse des Ollama-Servers; wie bei Ollama gilt ohne `http://` Port 11434, `0.0.0.0` wird als `127.0.0.1` angesprochen |
 | `LLMTOP_COLLECTOR_TOKEN` | Bearer-Token für den Collector |
 | `LLMTOP_COLLECTOR_URL` | Collector-Adresse; Standard `http://127.0.0.1:11435` |
 | `LLMTOP_COLLECTOR_BIND` | Collector-Bind-Adresse |

@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.39** · Stand 22.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.40** · Stand 22.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -91,11 +91,11 @@ History normal cyan; der History-Kontext bleibt statusgrau und übernimmt bei
 aktiver Cursorzeile deren durchgehende Hervorhebung. Ollama-Modelle zeigen einen geteilten Speicherbalken im gleichen
 Raster wie die Sensoren: GPU/VRAM ist Grün oberhalb 55 %, Gelb bei 45–55 %
 und Rot darunter; CPU/RAM bleibt gedimmt grau. Beide Anteile verwenden `#`.
-CPU-Power wird zuerst aus dem lokalen AMD-APU-Powerwert von GPU1, danach
+CPU-Power wird zuerst aus dem Powerwert der AMD-APU, danach
 über eindeutig zugeordnete CPU-hwmon-Geräte und optional TUXEDO Control Center
 per lesendem D-Bus-Fallback gemessen; RAPL bleibt die letzte direkte Instanz.
-Der interne GPU1-Wert wird als CPU-/APU-Leistung verwendet und bei
-vorhandener CPU-Power nicht zusätzlich unter GPU1 dargestellt. Andere
+Der APU-Wert wird als CPU-Leistung verwendet und bei
+vorhandener CPU-Power nicht zusätzlich unter der GPU dargestellt. Andere
 vorhandene GPU-Powerwerte werden weiterhin angezeigt. Fehlende Berechtigungen oder Zählerstände bleiben als `n/a` sichtbar. History speichert begrenzte,
 datensparsame JSONL-Snapshots mit UTC-Zeitstempeln. Die Run-History hält bis zu 2000 abgeschlossene Runs als scrollbare und sortierbare Tabelle vor; instrumentierte Runs enthalten optional Kontexttoken und Kontextlimit. Die TUI gruppiert diese Anzeige quellengetrennt nach Session-, Chat- oder Message-ID, lässt Gruppen per Cursor aufklappen und zeigt beim Aufklappen weiterhin jeden einzelnen Run.
 Aktive Run-Metriken können über einen token-geschützten lokalen HTTP-Collector
@@ -121,7 +121,7 @@ Detail-Overlay stehen auch dort zur Verfügung.
 - Schwierigkeit (Suite v2): Die Aufgaben sind deutlich schwerer, aber weiterhin ein kleiner,
   deutschsprachiger Katalog; die Trennschärfe gegenüber den bisherigen Modellen ist noch
   nicht mit echten Läufen über viele Modelle abgesichert. Ohne Wiederholungen (`--bench-repeat`)
-  sind Abstände bis 2 Punkte nicht belastbar (Hinweis in der Ergebnisansicht); Kontamination ist nicht ausschließbar. Langkontext bis
+  sind Abstände bis zum Gewicht einer Aufgabe nicht belastbar (Hinweis in der Ergebnisansicht); Kontamination ist nicht ausschließbar. Langkontext bis
   32k Token braucht genug Speicher für das größere Kontextfenster und kann auf
   langsamen Systemen das (verlängerte) Zeitlimit erreichen. Die Werkzeugkette
   übergibt ein Werkzeugergebnis mit `role: tool` und `tool_name`; ältere
@@ -176,6 +176,11 @@ Detail-Overlay stehen auch dort zur Verfügung.
   Modellwechsel in Pi ohne Anfrage wird nicht gemeldet. Ein Ollama-Provider mit
   eigenem Namen gilt nur als lokal, wenn sein Modell gerade in `/api/ps` steht.
 - GPU-Auslastung ist geräteweit und nicht exklusiv Ollama zurechenbar.
+- Strata antwortet auch bei Temperatur 0 und festem Seed nicht immer gleich: Dieselbe Logikaufgabe
+  ergab in vier Läufen 27, 100, 0 und 0 Punkte (Ursache offen). Für Vergleiche mit Strata sind
+  Wiederholungen nötig.
+- Ist die Speichermeldung von Ollama unplausibel, ist die Gesamtgröße aus der Modelldatei geschätzt
+  (ohne Kontext); der VRAM-Anteil ist dann ein Näherungswert.
 - Untätige NVIDIA-Karte: Beginnt genau in der Abfragepause (höchstens 20 s, bevor die Karte
   einschläft) eine Last, erscheint sie erst mit der nächsten Messung. Schlafende Karten zeigen
   keine Temperatur, Leistung und VRAM-Belegung.

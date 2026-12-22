@@ -9,8 +9,9 @@ import os
 import subprocess
 import sys
 import urllib.error
+from datetime import datetime
 
-VERSION = "2.5.39"  # Single Source of Truth; History in version.md
+VERSION = "2.5.40"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -140,12 +141,12 @@ def snapshot_lines(host, use_nvidia, cpu_measure=1.0):
                 else:
                     power_pct = min(100.0, 100.0 * g["power_watt"] / GPU_POWER_DISPLAY_SCALE_W)
                     lines.append(f"  Power {bar(power_pct, 12)} {g['power_watt']:.1f} W (keine Grenze)")
-    if st["ok"] and not st["error"]:
-        if st["models"]:
-            for m in st["models"]:
-                lines.extend(model_lines(m))
-        else:
-            lines.append("Kein Modell geladen (/api/ps ist leer)")
+    from llmtop_strata import collect_strata
+    loaded = (list(st["models"]) if st["ok"] and not st["error"] else []) + collect_strata()["models"]
+    for m in loaded:
+        lines.extend(model_lines(m))
+    if not loaded and st["ok"] and not st["error"]:
+        lines.append("Kein Modell geladen (/api/ps ist leer)")
     for entry in pi_cloud_models(active_runs, st.get("models", [])):
         lines.append(cloud_model_text(entry))
     history_ok = write_history(snapshot_record(
@@ -161,7 +162,9 @@ def snapshot_lines(host, use_nvidia, cpu_measure=1.0):
     lines.append(f"History-Snapshots {'aktiv' if history_ok else 'nicht verfügbar'}")
     for item in runs:
         finished = _parse_time(item.get("finished_at"))
-        when = finished.strftime("%H:%M") if finished else "?"
+        local = finished.astimezone() if finished else None  # Ortszeit wie TUI und Weboberfläche
+        when = ("?" if local is None else local.strftime("%H:%M")
+                if local.date() == datetime.now().date() else local.strftime("%d.%m. %H:%M"))
         lines.append(format_run_line(item, f"Run-History {when}  {run_source_label(item)}  "
                                      f"{item['model']}  {item['status']}  ",
                                      model_for_run(item, st.get("models", []))))
@@ -338,7 +341,7 @@ def main(argv=None):
     if args.rapl_helper:
         from llmtop_sources import run_rapl_helper
         return run_rapl_helper()
-    from llmtop_sources import normalize_host
+    from llmtop_sources import normalize_ollama_host
     from llmtop_adapters import (ensure_local_collector, ensure_open_webui_adapter,
                                  ensure_pi_adapter, install_hermes_adapter,
                                  install_open_webui_adapter, print_discovery,
@@ -347,7 +350,7 @@ def main(argv=None):
                                 load_onboarding_config, onboarding_needed,
                                 read_request_payload, reset_onboarding_config,
                                 run_collector, run_ollama_request)
-    host = normalize_host(args.host or os.environ.get("OLLAMA_HOST") or
+    host = normalize_ollama_host(args.host or os.environ.get("OLLAMA_HOST") or
                          configured_ollama_host() or DEFAULT_HOST)
     if args.discover:
         print_discovery()
@@ -369,7 +372,7 @@ def main(argv=None):
             pi_active = ensure_pi_adapter()
             webui_action = ensure_open_webui_adapter()
             if setup.get("ollama_url") and not args.host and not os.environ.get("OLLAMA_HOST"):
-                host = normalize_host(setup["ollama_url"])
+                host = normalize_ollama_host(setup["ollama_url"])
             print(f"Pi-Adapter: {'aktiv' if pi_active else 'nicht aktiv'}")
             print(f"Open-WebUI-Adapter: {webui_action or 'nicht eingerichtet'}")
             return 0
@@ -495,7 +498,7 @@ def main(argv=None):
     refresh_services = True
     while True:
         if setup.get("ollama_url") and not args.host and not os.environ.get("OLLAMA_HOST"):
-            host = normalize_host(setup["ollama_url"])
+            host = normalize_ollama_host(setup["ollama_url"])
         if refresh_services:
             local_collector = ensure_local_collector()
             pi_adapter_active = ensure_pi_adapter()

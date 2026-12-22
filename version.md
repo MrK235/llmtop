@@ -17,6 +17,17 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.40 — 22.12.2026
+
+- Benchmark, Prompt-Cache: Prefill und TTFT werden nur noch aus Messungen ohne Cache-Treffer gebildet (`prompt_eval_cached_count` von Ollama, `cached_tokens` von Strata; sonst nur die erste Wiederholung). Strata-Anfragen beginnen mit einer zufälligen Kennung, weil Strata Prompts über Sitzungen hinweg behält. Gespeicherte Sitzungen werden beim Lesen korrigiert. Bisher zeigte Strata bei Wiederholungen rund 20 statt 450 Tok/s, Ollama bis zum 16-Fachen zu viel.
+- Benchmark, Wertung: Aufgaben im Zeitlimit zählen 0 Punkte statt `n/a`; unvollständige Modelle sind gekennzeichnet und nicht mehr „bestes Modell“; die Rauschgrenze einer Einzelmessung richtet sich nach der Aufgabenzahl (quick rund 11 statt 2 Punkte); ein interner Fehler speichert den Status „fehlgeschlagen“ statt „abgeschlossen“.
+- Benchmark, Umgebung: VRAM-Spitze, GPU-Last, Temperatur und Leerlaufwarnung zählen nicht mehr die iGPU neben einer eigenen Karte; Warnung, wenn ein passendes Modell auf der CPU läuft; vorher geladene Ollama-Modelle werden danach wieder geladen; „passt in VRAM“ rechnet ohne iGPU und nennt den Kontext (8k). Scheitert der Aufbau eines Webbenchmarks, blockiert er den nächsten Start nicht mehr.
+- Ollama-Speicher: Unplausibel kleine Größen aus `/api/ps` (Ollama 0.40) werden durch die Messung am Modellprozess ersetzt, ohne Messung steht `n/a`.
+- Strata-Runs enthalten die vollen Prompt-Tokens (Cache-Anteil getrennt als `prompt_cached_tokens`) und das Kontextlimit.
+- `OLLAMA_HOST` ohne Schema nutzt wie Ollama Port 11434; `0.0.0.0` wird als `127.0.0.1` angesprochen.
+- Sensoren: AMD-APU wird am Sensor `vddnb` erkannt statt an Position 1, auch mit `--no-nvidia`; die Leistung einer AMD-Steckkarte zählt nicht mehr als CPU-Leistung. Ein Überlauf des RAPL-Zählers ergibt nicht mehr 0 J.
+- `--once` zeigt laufende Strata-Modelle und Ortszeit statt UTC.
+
 ### 2.5.39 — 22.12.2026
 
 - NVIDIA-Stromsparmodus: llmtop liest den Zustand der Karte aus sysfs und ruft `nvidia-smi` für eine schlafende Karte nicht mehr auf (Anzeige „schläft“ in TUI, `--once` und Weboberfläche). Bei einer untätigen Karte pausiert die Abfrage kurz, damit sie einschlafen kann. Bisher hielt eine offene TUI oder Weboberfläche die Karte dauerhaft wach (gemessen rund 4 W auf einem Notebook mit RTX 5070). Der Benchmark misst weiterhin durchgehend.

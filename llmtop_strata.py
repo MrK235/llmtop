@@ -562,24 +562,9 @@ def _process_ram(pids):
 
 def _process_vram(pids):
     """VRAM der Prozesse in Bytes: nvidia-smi je PID, sonst DRM-fdinfo (AMD/Intel); None ohne Messung."""
-    command = llmtop_sources._nvidia_command()
-    if command:
-        try:
-            result = subprocess.run([command, "--query-compute-apps=pid,used_memory",
-                                     "--format=csv,noheader,nounits"],
-                                    capture_output=True, text=True, timeout=4)
-        except (OSError, subprocess.TimeoutExpired):
-            result = None
-        if result is not None and result.returncode == 0:
-            total = 0
-            for line in result.stdout.splitlines():
-                parts = [p.strip() for p in line.split(",")]
-                if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) in pids:
-                    try:
-                        total += int(float(parts[1])) * 1024 * 1024
-                    except ValueError:
-                        pass
-            return total
+    usage = llmtop_sources.nvidia_process_memory()
+    if usage is not None:
+        return sum(value for pid, value in usage.items() if pid in pids)
     total, measured, clients = 0, False, set()
     for pid in pids:
         try:
