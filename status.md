@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.42** · Stand 22.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.43** · Stand 22.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -90,7 +90,8 @@ Orange von 60 bis 90 % und Rot über 90 %. Balkenklammern sind außerhalb der
 History normal cyan; der History-Kontext bleibt statusgrau und übernimmt bei
 aktiver Cursorzeile deren durchgehende Hervorhebung. Ollama-Modelle zeigen einen geteilten Speicherbalken im gleichen
 Raster wie die Sensoren: GPU/VRAM ist Grün oberhalb 55 %, Gelb bei 45–55 %
-und Rot darunter; CPU/RAM bleibt gedimmt grau. Beide Anteile verwenden `#`.
+und Rot darunter; CPU/RAM bleibt gedimmt grau. Der VRAM-Anteil verwendet `#`, der RAM-Anteil `·`;
+Strata-Modelle sind neutral cyan, weil ihre Aufteilung gewollt ist.
 CPU-Power wird zuerst aus dem Powerwert der AMD-APU, danach
 über eindeutig zugeordnete CPU-hwmon-Geräte und optional TUXEDO Control Center
 per lesendem D-Bus-Fallback gemessen; RAPL bleibt die letzte direkte Instanz.

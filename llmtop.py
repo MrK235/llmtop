@@ -11,7 +11,7 @@ import sys
 import urllib.error
 from datetime import datetime
 
-VERSION = "2.5.42"  # Single Source of Truth; History in version.md
+VERSION = "2.5.43"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -261,7 +261,7 @@ def main(argv=None):
                     help="Ausgabelimit in Tokens für alle Aufgaben (1-131072); Standard je Aufgabe")
     ap.add_argument("--bench-preset", metavar="NAME",
                     help="Vorbelegung für --bench: standard, ohne-denken, mit-denken, belastbar, "
-                         "streuung, schnelltest; ausdrückliche --bench-*-Optionen haben Vorrang")
+                         "streuung, schwer, schnelltest; ausdrückliche --bench-*-Optionen haben Vorrang")
     ap.add_argument("--web-open", action="store_true",
                     help="mit --web: die Weboberfläche im Standardbrowser öffnen (läuft sie schon, nur öffnen)")
     ap.add_argument("--web-bind", metavar="ADRESSE", help="Bind-Adresse der Weboberfläche (Default 127.0.0.1)")

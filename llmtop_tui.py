@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime, timezone
 
 VERSION = "?"
@@ -15,9 +16,9 @@ PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚
 HISTORY_WRITE_INTERVAL = 60.0  # Sekunden; je Eintrag wird eine Zeile angehängt
 # Fußzeile: (Taste, Bezeichnung, Priorität). Bei wenig Platz entfallen zuerst die
 # Einträge mit der höchsten Prioritätszahl; q und h bleiben immer sichtbar.
-FOOTER_ITEMS = (("q", "quit", 0), ("h", "help", 0), ("b", "bench", 3), ("r", "reload", 4),
-                ("o", "setup", 5), ("x", "sudo", 5), ("c", "clear", 4), ("↵", "details", 1),
-                ("↑↓", "cursor", 1), ("a", "fokus", 2), ("s ▴▾", "sort", 2))
+FOOTER_ITEMS = (("q", "Ende", 0), ("h", "Hilfe", 0), ("b", "Bench", 1), ("r", "Neustart", 4),
+                ("o", "Setup", 5), ("x", "sudo", 5), ("c", "löschen", 4), ("↵", "Details", 1),
+                ("↑↓", "Cursor", 1), ("a", "Fokus", 2), ("s ▴▾", "Sortierung", 2))
 FOOTER_SEPARATOR = "   "
 
 
@@ -52,7 +53,7 @@ from llmtop_sources import (
     CPU_POWER_DISPLAY_SCALE_W, GPU_POWER_DISPLAY_SCALE_W, PrivilegedRaplReader,
     bar, collect_cpu_power, is_uma_gpu, primary_gpu,
     collect_gpus, collect_ollama, cpu_count, cpu_name, cpu_percent,
-    cpu_temperature, get_ram_pct, read_cpu_totals,
+    cpu_temperature, get_ram_pct, read_cpu_totals, unload_text,
 )
 def _add(scr, y, x, text, attr=0, indent=True):
     """Zeichnet normalen Inhalt mit einem linken Leerzeichen-Rand."""
@@ -61,7 +62,7 @@ def _add(scr, y, x, text, attr=0, indent=True):
         x += 1
     if y < 0 or y >= h or x >= w:
         return
-    s = text[: w - x - 1]
+    s = cut_width(text, w - x - 1)
     if not s:
         return
     try:
@@ -70,19 +71,49 @@ def _add(scr, y, x, text, attr=0, indent=True):
         pass
 
 
+def text_width(text):
+    """Breite in Terminalspalten: ostasiatische Zeichen und Emojis belegen zwei, Akzente keine."""
+    if text.isascii():
+        return len(text)
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1
+               for c in text)
+
+
+def cut_width(text, width):
+    """Längster Anfang von `text`, der in `width` Spalten passt."""
+    if width <= 0:
+        return ""
+    if text_width(text) <= width:
+        return text
+    used = 0
+    for index, char in enumerate(text):
+        used += text_width(char)
+        if used > width:
+            return text[:index]
+    return text
+
+
+def pad_width(text, width):
+    """Schneidet auf `width` Spalten zu und füllt mit Leerzeichen auf."""
+    text = cut_width(text, width)
+    return text + " " * (width - text_width(text))
+
+
 def _fit(text, width):
     """Kürzt sichtbar mit „…“, statt Werte stillschweigend abzuschneiden."""
     text = str(text)
     if width <= 0:
         return ""
-    return text if len(text) <= width else (text[:width - 1] + "…" if width > 1 else text[:width])
+    if text_width(text) <= width:
+        return text
+    return cut_width(text, width - 1) + "…" if width > 1 else cut_width(text, width)
 
 
 def _context_text(pct, width):
     """Kontextzelle passend zur Spaltenbreite; der Prozentwert bleibt immer sichtbar."""
-    pct_text = f"{pct:.0f}%" if pct is not None else "n/a"
+    pct_text = (f"{pct:.0f}%" if pct is not None else "n/a").rjust(4)  # Klammern bleiben untereinander
     bar_w = min(12, width - len(pct_text) - 3)
-    return f"{bar(pct, bar_w)} {pct_text}" if bar_w >= 3 else pct_text
+    return f"{bar(pct, bar_w)} {pct_text}" if bar_w >= 3 else pct_text.strip()
 
 
 def _local_time(value):
@@ -160,19 +191,6 @@ def _offload_color(colors, gpu_pct):
 
 RUN_STATUS_LABELS = {"running": "aktiv", "completed": "erledigt",
                      "cancelled": "abgebrochen", "error": "Fehler"}
-
-
-def unload_text(secs):
-    """Formatiert die Restzeit bis zum Entladen; sehr lange keep_alive gilt als dauerhaft."""
-    if secs < 0:
-        return "unload jetzt"
-    if secs >= 365 * 24 * 3600:
-        return "dauerhaft geladen"
-    if secs >= 24 * 3600:
-        return f"unload in {secs // 86400} d {secs % 86400 // 3600} h"
-    if secs >= 3600:
-        return f"unload in {secs // 3600}:{secs % 3600 // 60:02d} h"
-    return f"unload in {secs // 60}:{secs % 60:02d}"
 
 
 def _rate_color(colors, rate):
@@ -490,7 +508,7 @@ def draw_history_overlay(scr, overlay, colors, offset=0):
     # Breiter als das klassische Overlay, aber bewusst nicht fensterfüllend.
     chart_width = min(96, max(8, w - 16))
     lines = history_overlay_lines(overlay, chart_width)
-    content_width = max((len(text) for text, _attr in lines), default=1)
+    content_width = max((text_width(text) for text, _attr in lines), default=1)
     bw = max(1, min(w - 2, 112, max(50, content_width + 4)))
     visible = max(1, min(len(lines), h - 4))
     max_offset = max(0, len(lines) - visible)
@@ -499,14 +517,14 @@ def draw_history_overlay(scr, overlay, colors, offset=0):
     x0 = max(0, (w - bw) // 2)
     y0 = max(0, (h - bh) // 2)
     runs = overlay.get("group", {}).get("runs", [])
-    title = " Session-Metadaten " if len(runs) > 1 else " Run-Details "
+    title = (" Session-Metadaten" if len(runs) > 1 else " Run-Details") + " · Esc schließt "
     inner = max(0, bw - 2)
     top = "╭" + title + "─" * max(0, inner - len(title)) + "╮"
     bottom = "╰" + "─" * inner + "╯"
     _add(scr, y0, x0, top[:bw], colors["structure"], indent=False)
     for row, (text, heading) in enumerate(lines[offset:offset + visible], 1):
         attr = colors["structure"] if heading else colors["secondary"]
-        body = text[:max(0, inner - 2)].ljust(max(0, inner - 2))
+        body = pad_width(text, max(0, inner - 2))
         _add(scr, y0 + row, x0, "│ " + body + " │", attr, indent=False)
     _add(scr, y0 + bh - 1, x0, bottom[:bw], colors["structure"], indent=False)
     return offset
@@ -632,10 +650,11 @@ def _init_colors():
 
 
 NARROW_COLUMNS = ("zeit", "quelle", "modell", "status")
-MID_COLUMNS = NARROW_COLUMNS + ("tokens", "komp", "kontext")
-WIDE_COLUMNS = MID_COLUMNS + ("rate", "dauer", "prefill", "ttft", "wh")
+MID_COLUMNS = NARROW_COLUMNS + ("tokens", "komp", "kontext", "rate", "dauer")
+WIDE_COLUMNS = MID_COLUMNS + ("prefill", "ttft", "wh")
 # Bei Platzmangel entfallen Spalten in dieser Reihenfolge; Zahlen werden nie gekürzt.
-DROP_ORDER = ("wh", "ttft", "prefill", "dauer", "rate", "komp", "kontext", "tokens")
+# Der Kontextbalken wiederholt nur das Verhältnis aus der Tokenspalte und entfällt vor Tok/s.
+DROP_ORDER = ("wh", "ttft", "prefill", "komp", "kontext", "dauer", "rate", "tokens")
 NUMERIC_COLUMNS = frozenset(("tokens", "komp", "rate", "dauer", "prefill", "ttft", "wh"))
 
 
@@ -643,7 +662,7 @@ def fit_columns(widths, names, available, header_width):
     """Verteilt die Breite: Quelle und Kontext zuerst kürzen, Modell erst danach,
     dann ganze Zahlenspalten weglassen; Zahlen selbst werden nie abgeschnitten."""
     names = list(names)
-    widths = dict(widths)
+    natural, widths = dict(widths), dict(widths)
 
     def total():
         return sum(widths[n] for n in names) + len(names) - 1
@@ -656,6 +675,8 @@ def fit_columns(widths, names, available, header_width):
     shrink("quelle", 18)
     shrink("kontext", 11)   # kürzerer Balken, Prozentwert bleibt
     shrink("modell", 18)
+    shrink("quelle", 12)    # Tok/s und Uhrzeit sind wichtiger als die volle Kennung
+    shrink("modell", 16)
     for name in DROP_ORDER:
         if total() <= available:
             break
@@ -665,6 +686,10 @@ def fit_columns(widths, names, available, header_width):
     shrink("modell", 8)
     shrink("kontext", 5)
     shrink("status", 8)
+    # Durch weggelassene Spalten frei gewordenen Platz zurückgeben.
+    for name in ("modell", "quelle"):
+        if name in names:
+            widths[name] += max(0, min(natural[name] - widths[name], available - total()))
     return tuple((name, widths[name]) for name in names)
 
 
@@ -682,7 +707,7 @@ def _draw(scr, st, host, interval):
     label_w = 9
     bar_w = max(8, min(24, w - 50))
     oll = st["ollama"]
-    wide_time = w >= 118
+    wide_time = w >= 80  # Datum und Uhrzeit; darunter heute HH:MM, sonst Tag.Monat
     run_focus = bool(st.get("run_focus"))
     row_map = st["_row_map"] = {}
 
@@ -764,8 +789,12 @@ def _draw(scr, st, host, interval):
         """Zeichnet Identitaet und Dienste als nebeneinanderliegende Statuspunkte."""
         version = ollama["version"] if ollama["ok"] else "?"
         collector_active = st.get("collector_status", "nicht aktiv").startswith("aktiv")
-        services = (("Ollama", ollama["ok"]), ("Collector", collector_active),
-                    ("Pi", bool(st.get("pi_adapter_active"))), ("Hermes", hermes_adapter_status()))
+        # Zustand auch ohne Farbe erkennbar: ● läuft, ○ nicht eingerichtet, ✗ Fehler
+        collector_missing = st.get("collector_status", "nicht konfiguriert") in ("nicht konfiguriert", "nicht aktiv")
+        services = (("Ollama", "ok" if ollama["ok"] else "error"),
+                    ("Collector", "ok" if collector_active else "off" if collector_missing else "error"),
+                    ("Pi", "ok" if st.get("pi_adapter_active") else "off"),
+                    ("Hermes", "ok" if hermes_adapter_status() else "off"))
         icon = tuple(PIXEL_ICON) if isinstance(PIXEL_ICON, (tuple, list)) else (PIXEL_ICON,) * 4
         icon = (icon + (icon[-1],) * 4)[:4]
         for row, pixel in enumerate(icon):
@@ -774,10 +803,11 @@ def _draw(scr, st, host, interval):
         _add(scr, 0, x, f"llmtop {VERSION}", colors["structure"], indent=False)
         _add(scr, 1, x, f"Ollama v{version}", colors["secondary"], indent=False)
         cursor = x
-        for index, (label, active) in enumerate(services):
+        marks = {"ok": ("●", colors["status_green"]), "off": ("○", colors["secondary"]), "error": ("✗", colors["error"])}
+        for index, (label, status) in enumerate(services):
             if index:
                 cursor += 2 if w >= 72 else 1
-            _add(scr, 2, cursor, "●", colors["status_green"] if active else colors["error"], indent=False)
+            _add(scr, 2, cursor, *marks[status], indent=False)
             # Abkürzungen halten die Statuszeile auch im Mindestterminal sichtbar.
             text = label if w >= 72 else label[0]
             _add(scr, 2, cursor + 2, text, colors["secondary"], indent=False)
@@ -785,7 +815,7 @@ def _draw(scr, st, host, interval):
 
     def draw_footer():
         """Zeichnet Navigation grau; Tasten und Steuersymbole bleiben Cyan."""
-        interval_text = f"-/+ intervall {interval:.1f}s"
+        interval_text = f"-/+ Intervall {interval:.1f}s"
         interval_x = max(0, w - len(interval_text) - 1)
 
         def footer_part(value, x):
@@ -902,11 +932,11 @@ def _draw(scr, st, host, interval):
             else:
                 text = (current_run_cell if live else history_cell)(run, name)
                 cell_attr = (_rate_color(colors, token_rate(run)) if live and name == "rate" else attr)
-                if name == "modell" and len(text) > width and " ×" in text:
+                if name == "modell" and text_width(text) > width and " ×" in text:
                     # Gruppenanzahl (×N) bleibt sichtbar; gekürzt wird der Modellname.
                     base, count = text.rsplit(" ×", 1)
                     text = _fit(base, max(1, width - len(count) - 2)) + " ×" + count
-                _add(scr, row, x, _fit(text, width).ljust(width), cell_attr)
+                _add(scr, row, x, pad_width(_fit(text, width), width), cell_attr)
             x += width + 1
 
     def draw_history_table(row, max_rows, columns, focused=True):
@@ -990,9 +1020,9 @@ def _draw(scr, st, host, interval):
             key_width = 14  # längste Beschriftung: "Hermes Adapter"
             source_limit = max(8, body_width - key_width - 3)
             control_rows = (
-                ("q/Q", "Beenden"),
+                ("q/Q", "Fenster schließen, Beenden"),
                 ("h/H", "Hilfe ein/aus"),
-                ("r/R", "Neu laden"),
+                ("r/R", "Programm neu starten"),
                 ("b/B", "Benchmark öffnen"),
                 ("o/O", "Onboarding neu starten"),
                 ("x/X", "CPU-Power mit sudo"),
@@ -1004,7 +1034,7 @@ def _draw(scr, st, host, interval):
                 ("Pos1", "Erster Eintrag"),
                 ("Ende", "Letzter Eintrag"),
                 ("Enter", "Details anzeigen"),
-                ("Esc", "Details schließen"),
+                ("Esc", "Details/Hilfe schließen"),
                 ("Leertaste", "Gruppe auf/zu"),
                 ("←/→", "Gruppe zu/auf"),
                 ("Tab/Shift-Tab", "Sortierspalte"),
@@ -1040,7 +1070,7 @@ def _draw(scr, st, host, interval):
             x0 = max(0, (w - bw) // 2)
             if bw >= 8 and y0 + bh <= h - 1:
                 inner_width = bw - 2
-                title = " Hilfe "
+                title = " Hilfe · Esc schließt "
                 top = "╭" + title + "─" * max(0, inner_width - len(title)) + "╮"
                 bottom = "╰" + "─" * inner_width + "╯"
                 _add(scr, y0, x0, top[:bw], colors["structure"], indent=False)
@@ -1064,31 +1094,36 @@ def _draw(scr, st, host, interval):
         row = sensor(row, "RAM", ram_pct, ram_value)
         row = section(row, "GPU")
         index, g = primary_gpu(st["gpus"])
-        if g is not None:
-            # Wichtigste GPU (eigene Karte, sonst iGPU) samt VRAM in einer Zeile.
-            util = g["util"]
-            vram = g.get("vram_pct")
-            vram_attr = (colors["context_label"] if is_uma_gpu(g) else _util_color(colors, vram))
-            row = sensor(row, f"GPU{index}", util, f"{util:d} %" if util is not None else "schläft" if g.get("asleep") else "n/a",
-                         "VRAM " if vram is not None else "",
-                         accent=f"{vram:.0f} %" if vram is not None else "", accent_attr=vram_attr)
-        else:
+        if g is None:
             _add(scr, row, 0, st["gpu_err"] or "Keine GPU-Daten", colors["secondary"])
             row += 1
-        model_count = len(oll.get("models", []))
-        model_text = f"Geladene Modelle: {model_count}"
+        else:
+            # Wichtigste GPU (eigene Karte, sonst iGPU) samt VRAM; ab 24 Zeilen auch eine zweite.
+            shown = [(index, g)] + [(i, other) for i, other in enumerate(st["gpus"]) if i != index]
+            for index, g in shown[:2 if h >= 24 else 1]:
+                util, vram = g["util"], g.get("vram_pct")
+                vram_attr = (colors["context_label"] if is_uma_gpu(g) else _util_color(colors, vram))
+                row = sensor(row, f"GPU{index}", util,
+                             f"{util:d} %" if util is not None else "schläft" if g.get("asleep") else "n/a",
+                             "VRAM " if vram is not None else "",
+                             accent=f"{vram:.0f} %" if vram is not None else "", accent_attr=vram_attr)
+        loaded = list(oll.get("models") or []) + list((st.get("strata") or {}).get("models") or [])
+        model_text = f"Geladene Modelle: {len(loaded)}"
         cloud_count = len(pi_cloud_models(displayed_runs, oll.get("models", [])))
         if cloud_count:
             model_text += f" + {cloud_count} Pi-Cloud"
+        if loaded:
+            model_text += "  ·  " + ", ".join(str(m.get("name", "?")) for m in loaded)
         source_order = ("pi", "open-webui", "hermes", "ollama-cli", "bench")
         compact_groups = [(source, [item for item in displayed_runs if item.get("source") == source])
                           for source in source_order]
         compact_groups = [(source, items) for source, items in compact_groups if items]
         if not compact_groups:
-            _add(scr, row, 0, f"{model_text}  ·  Keine instrumentierten Runs", colors["secondary"])
+            _add(scr, row, 0, _fit(model_text + ("" if loaded else "  ·  Keine instrumentierten Runs"), w - 3),
+                 colors["secondary"])
             row += 1
         else:
-            _add(scr, row, 0, model_text, colors["secondary"])
+            _add(scr, row, 0, _fit(model_text, w - 3), colors["secondary"])
             row += 1
             # Jede vorhandene Quelle erhält exakt eine Kurzzeile.
             for source, items in compact_groups[:max(1, h - row - 2)]:
@@ -1133,6 +1168,15 @@ def _draw(scr, st, host, interval):
         else:
             meta_fields += [(20, f"ctx {model.get('context_length') or '-'}"),
                             (32, str(model.get("runner", "-")))]
+        # Lange Angaben (Strata: Familie und Quantisierung) schieben die folgenden Spalten nach rechts.
+        placed, next_free = [], 0
+        for offset, value in meta_fields:
+            offset = max(offset, next_free)
+            placed.append((offset, value))
+            next_free = offset + len(value) + 2
+        meta_fields = placed
+        while len(meta_fields) > 1 and meta_x + meta_fields[-1][0] + len(meta_fields[-1][1]) > w - 2:
+            meta_fields.pop()
         unload_x = w - len(unload) - 2 if unload else w
         # Runner bzw. Kontext entfallen, bevor sie sich mit der Entladezeit überschneiden.
         while unload and len(meta_fields) > 2 and meta_x + meta_fields[-1][0] + len(meta_fields[-1][1]) + 2 > unload_x:
@@ -1158,10 +1202,12 @@ def _draw(scr, st, host, interval):
             _add(scr, row, x + bar_w + 1, "]", bracket_attr)
         else:
             gpu_width = max(0, min(bar_w, int(round(gpu_pct * bar_w / 100.0))))
-            gpu_attr = _offload_color(colors, gpu_pct)
+            # Strata teilt große Modelle absichtlich auf: keine Warnfarbe
+            split_attr = colors["structure"] if model.get("backend") == "strata" else _offload_color(colors, gpu_pct)
+            gpu_attr = split_attr
             _add(scr, row, x, "[", bracket_attr)
             _add(scr, row, x + 1, "#" * gpu_width, gpu_attr)
-            _add(scr, row, x + 1 + gpu_width, "#" * (bar_w - gpu_width), colors["secondary"])
+            _add(scr, row, x + 1 + gpu_width, "·" * (bar_w - gpu_width), colors["secondary"])  # RAM-Anteil
             _add(scr, row, x + bar_w + 1, "]", bracket_attr)
         x += len(bar(None, bar_w)) + 1
         if gpu_pct is None:
@@ -1170,7 +1216,9 @@ def _draw(scr, st, host, interval):
         else:
             sizes = (f"{vram / (1024 ** 2):.0f} MiB VRAM · "
                      f"{cpu_mem / (1024 ** 2):.0f} MiB RAM")
-            _add(scr, row, x, f"{gpu_pct:.0f} %".rjust(7), _offload_color(colors, gpu_pct))
+            if model.get("size_estimated"):
+                sizes += " · am Prozess gemessen"
+            _add(scr, row, x, f"{gpu_pct:.0f} %".rjust(7), split_attr)
         _add(scr, row, x + 8, sizes, colors["secondary"])
         if unload and not unload_inline and x + 8 + len(sizes) + 2 <= unload_x:
             _add(scr, row, unload_x, unload, unload_attr)
@@ -1577,9 +1625,9 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                 except curses.error:
                     pass
 
-    def confirm_clear_history(scr):
+    def confirm_clear_history(scr, count):
         """Verlangt eine explizite Bestätigung vor dem Löschen der History."""
-        return confirm_action(scr, "Run-History wirklich löschen? [j/N]")
+        return confirm_action(scr, f"{count} Runs löschen? Sicherung in runs.jsonl.bak [j/N]")
 
     def confirm_action(scr, prompt):
         """Zeigt eine Bestätigungsfrage am unteren Bildschirmrand."""
@@ -1703,7 +1751,13 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                 with lock:
                     handle_mouse()
                 continue
-            if key in (ord("q"), ord("Q")):
+            if key in (ord("q"), ord("Q"), 27):
+                # Erst ein offenes Fenster schließen; beenden nur mit q ohne Fenster.
+                with lock:
+                    open_window = bool(state.get("history_overlay") or state["help"])
+                    state.update(history_overlay=None, history_overlay_offset=0, help=False)
+                if open_window or key == 27:
+                    continue
                 return 0
             if key in (ord("r"), ord("R")):
                 return "reload"
@@ -1718,7 +1772,9 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                 request_refresh()
                 continue
             if key in (ord("c"), ord("C")):
-                if confirm_clear_history(scr) and clear_run_history():
+                with lock:
+                    count = len(state["run_history"])
+                if confirm_clear_history(scr, count) and clear_run_history():
                     with lock:
                         state["run_history"] = []
                         state["history_offset"] = 0
@@ -1739,6 +1795,8 @@ def _run_tui(host, interval, use_nvidia, version, pixel_icon, pi_adapter_active=
                                  curses.KEY_PPAGE: -5, curses.KEY_NPAGE: 5}[key]
                         state["history_overlay_offset"] = max(
                             0, state.get("history_overlay_offset", 0) + delta)
+                    elif key in (curses.KEY_HOME, curses.KEY_END):
+                        state["history_overlay_offset"] = 0 if key == curses.KEY_HOME else 10 ** 6
                     continue
                 if key in (ord("h"), ord("H")):
                     state["help"] = not state["help"]

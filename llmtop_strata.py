@@ -627,7 +627,7 @@ def collect_strata():
             vram_bytes = vram or 0
             total = (ram or 0) + vram_bytes if ram is not None or vram is not None else 0
             out["models"].append({
-                "name": preset.get("name") or entry["name"], "model": preset.get("name") or entry["name"],
+                "name": entry["name"], "model": entry["name"], "display": preset.get("name") or entry["name"],
                 "backend": "strata", "runner": "Strata" if entry["ready"] else "Strata · startet",
                 "state": entry["state"] or "ready", "size": total, "size_vram": vram_bytes,
                 "vram_measured": vram is not None, "context_length": context,

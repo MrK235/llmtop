@@ -780,18 +780,18 @@ def test_tui_draws_loaded_model():
     assert [text for text, x in screen.positions if x == 1][:4] == ["╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝"]
     assert any(text.startswith("llmtop ") and x == 11 for text, x in screen.positions)
     assert not any(text == "LLM Terminal Monitor" for text in screen.text)
-    interval_text = "-/+ intervall 2.0s"
+    interval_text = "-/+ Intervall 2.0s"
     assert (interval_text, 120 - len(interval_text) - 1) in screen.positions
     footer = llmtop_tui.fit_footer(llmtop_tui.FOOTER_ITEMS, 120 - len(interval_text) - 2)
-    assert footer.startswith("q quit   h help") and any(text == footer for text in screen.text)
+    assert footer.startswith("q Ende   h Hilfe") and any(text == footer for text in screen.text)
     assert ("▴", colors["structure"]) in screen.calls
     assert ("▾", colors["structure"]) in screen.calls
     assert ("↑", colors["structure"]) in screen.calls
     assert ("↓", colors["structure"]) in screen.calls
     assert ("Ollama vtest", 17) in screen.calls
-    # Statuszeile: Ollama verbunden (grün), WebUI-Collector nicht aktiv (rot).
+    # Statuszeile: Ollama verbunden (●), Collector nicht eingerichtet (○, kein Fehler).
     assert ("●", 18) in screen.calls
-    assert ("●", 19) in screen.calls
+    assert ("○", 17) in screen.calls
     assert ("Ollama", 17) in screen.calls
     assert ("Collector", 17) in screen.calls
     assert ("↵", colors["structure"]) in screen.calls
@@ -814,10 +814,11 @@ def test_tui_draws_loaded_model():
     assert ("[", 22) in screen.calls
     assert ("##          ", 18) in screen.calls
     assert ("]", 22) in screen.calls
-    assert (" 20%", 18) in screen.calls
+    assert ("  20%", 18) in screen.calls
     assert ("20/100", colors["structure"]) in screen.calls
-    assert ("[            ] n/a", 20) in screen.calls
-    assert ("n/a               ", 21) in screen.calls
+    assert ("[            ]  n/a", 20) in screen.calls
+    # leere Kontextzelle der Cursorzeile: über die ganze Spaltenbreite hinterlegt
+    assert any(text.strip() == "n/a" and len(text) >= 18 and attr == 21 for text, attr in screen.calls)
     local = datetime(2030, 1, 1, tzinfo=timezone.utc).astimezone().strftime("%d.%m %H:%M")
     assert any(text.startswith(local) and attr == 21 for text, attr in screen.calls)
 
@@ -2729,10 +2730,10 @@ def _layout_state(**extra):
 
 
 def test_unload_text_handles_long_keep_alive():
-    assert llmtop_tui.unload_text(-1) == "unload jetzt"
-    assert llmtop_tui.unload_text(125) == "unload in 2:05"
-    assert llmtop_tui.unload_text(3 * 3600 + 7 * 60) == "unload in 3:07 h"
-    assert llmtop_tui.unload_text(2 * 86400 + 5 * 3600) == "unload in 2 d 5 h"
+    assert llmtop_tui.unload_text(-1) == "wird entladen"
+    assert llmtop_tui.unload_text(125) == "entlädt in 2:05"
+    assert llmtop_tui.unload_text(3 * 3600 + 7 * 60) == "entlädt in 3:07 h"
+    assert llmtop_tui.unload_text(2 * 86400 + 5 * 3600) == "entlädt in 2 d 5 h"
     assert llmtop_tui.unload_text(10 ** 10) == "dauerhaft geladen"
 
 
@@ -2882,7 +2883,7 @@ def test_minimum_terminal_shows_history_rows():
     screen = _SizedScreen(18, 40)
     llmtop_tui._draw(screen, _layout_state(), 'http://localhost:11434', 0.5)
     assert any('erledigt' in text for text in screen.text)
-    assert any(text.startswith('q quit   h help') for text in screen.text)
+    assert any(text.startswith('q Ende   h Hilfe') for text in screen.text)
 
 
 def test_tui_key_b_opens_bench_and_returns():
@@ -2933,8 +2934,8 @@ def test_tui_key_b_opens_bench_and_returns():
 
 
 def test_tui_footer_and_help_offer_bench_key():
-    assert 'b bench' in llmtop_tui.FOOTER_TEXT
-    assert llmtop_tui.FOOTER_TEXT.index('b bench') < 30
+    assert 'b Bench' in llmtop_tui.FOOTER_TEXT
+    assert llmtop_tui.FOOTER_TEXT.index('b Bench') < 30
     screen = _SizedScreen(40, 120)
     llmtop_tui._draw(screen, _layout_state(help=True), 'http://localhost:11434', 0.5)
     assert any('b/B' in text and 'Benchmark öffnen' in text for text in screen.text)
@@ -3515,11 +3516,11 @@ def test_web_page_accessibility_markers():
 
 def test_tui_footer_keeps_quit_and_help_by_priority():
     full = llmtop_tui.fit_footer(llmtop_tui.FOOTER_ITEMS, 1000)
-    assert full == llmtop_tui.FOOTER_TEXT and 'a fokus' in full
+    assert full == llmtop_tui.FOOTER_TEXT and 'a Fokus' in full
     narrow = llmtop_tui.fit_footer(llmtop_tui.FOOTER_ITEMS, 40)
-    assert narrow.startswith('q quit   h help') and len(narrow) <= 40
-    assert '↵ details' in llmtop_tui.fit_footer(llmtop_tui.FOOTER_ITEMS, 60)
-    assert 'o setup' not in llmtop_tui.fit_footer(llmtop_tui.FOOTER_ITEMS, 80)
+    assert narrow.startswith('q Ende   h Hilfe') and len(narrow) <= 40
+    assert '↵ Details' in llmtop_tui.fit_footer(llmtop_tui.FOOTER_ITEMS, 60)
+    assert 'o Setup' not in llmtop_tui.fit_footer(llmtop_tui.FOOTER_ITEMS, 80)
 
 
 def test_tui_columns_protect_model_and_numbers():
@@ -3533,7 +3534,7 @@ def test_tui_columns_protect_model_and_numbers():
                                        ('zeit', 'quelle', 'modell', 'status'), 38, lambda n: 4))
     assert set(tiny) == {'zeit', 'quelle', 'modell', 'status'} and sum(tiny.values()) + 3 <= 38
     assert llmtop_tui._fit('270/8.2k', 6) == '270/8…' and llmtop_tui._fit('abc', 5) == 'abc'
-    assert llmtop_tui._context_text(3, 19).endswith('] 3%') and llmtop_tui._context_text(55, 5) == '55%'
+    assert llmtop_tui._context_text(3, 19).endswith(']   3%') and llmtop_tui._context_text(55, 5) == '55%'
 
 
 def test_tui_time_column_uses_local_time_and_date_for_older_runs():
@@ -3572,7 +3573,7 @@ def test_tui_layout_keeps_models_and_history_visible():
         llmtop_tui._draw(screen, state, 'http://localhost:11434', 0.5)
         text = screen.dump()
         assert 'qwen3.6:35b-a3b-coding' in text.split('Aktuelle Runs')[0], (height, width)
-        assert 'llamacpunload' not in text and 'unload in' in text, (height, width)
+        assert 'llamacpentlädt' not in text and 'entlädt in' in text, (height, width)
         history_rows = [line for line in text.splitlines() if 'erledigt' in line]
         assert len(history_rows) >= 3, (height, width, text)
         assert 'iGPU fest' in text
@@ -4342,7 +4343,7 @@ def test_collect_strata_reports_running_model_like_ollama_ps():
         result = llmtop_strata.collect_strata()
         assert result['ok'] and result['available'] and result['error'] is None
         (model,) = result['models']
-        assert model['backend'] == 'strata' and model['name'] == 'Alpha 128K'
+        assert model['backend'] == 'strata' and model['name'] == 'alpha-128k' and model['display'] == 'Alpha 128K'
         assert model['context_length'] == 131072  # aus dem Preset (keine Engine-Kommandozeile)
         assert model['size'] > 0 and model['pids']  # Mock-Server lauscht in diesem Prozess: RAM messbar
         assert 0 <= model['size_vram'] <= model['size']
@@ -5387,6 +5388,124 @@ def test_vram_history_ignores_igpu_while_the_card_sleeps():
     sleeping = {'name': 'RTX', 'source': 'nvidia-smi', 'asleep': True, 'mem_total': None, 'vram_pct': None}
     igpu = {'name': 'iGPU', 'source': 'sysfs', 'mem_total': 512.0, 'vram_pct': 97.0}
     assert llmtop_web._vram_values([sleeping, igpu]) == [] and llmtop_web._vram_values([igpu]) == [97.0]
+
+
+# ------------------------------------------------------- Review 2.5.37: Terminal --
+
+def test_text_width_counts_terminal_columns():
+    tui = llmtop_tui
+    assert tui.text_width('abc') == 3 and tui.text_width('开始') == 4 and tui.text_width('e\u0301') == 1
+    assert tui.cut_width('a开始b', 4) == 'a开' and tui.pad_width('开', 4) == '开  ' and tui.pad_width('abcd', 2) == 'ab'
+    assert tui._fit('开始时间', 5) == '开始…' and tui.text_width(tui._fit('开始时间', 6)) <= 6
+    screen = BenchScreen(12, 60)
+    colors = {'structure': 0, 'secondary': 0}
+    llmtop_bench.draw_box(screen, 'T', [('Antwort: Salz开始时: 40 ' + 'x' * 80, False), ('kurz', False)], colors)
+    rows = [text for _y, _x, text, _a in screen.current]
+    assert len({tui.text_width(text) for text in rows}) == 1 and all(text[-1] in '╮│╯' for text in rows)
+
+
+def _tui_text(height, width, **changes):
+    screen = _SizedScreen(height, width)
+    llmtop_tui._draw(screen, _layout_state(**changes), 'http://localhost:11434', 0.5)
+    return screen.text
+
+
+def test_header_marks_status_without_color():
+    marks = lambda text: [t for t in text if t in ('●', '○', '✗')]
+    original = llmtop_tui.hermes_adapter_status
+    llmtop_tui.hermes_adapter_status = lambda: False
+    try:
+        down = {'ok': False, 'version': None, 'models': [], 'error': 'weg'}
+        assert marks(_tui_text(40, 120, ollama=down, collector_status='extern/Port belegt',
+                               pi_adapter_active=True)) == ['✗', '✗', '●', '○']
+        assert marks(_tui_text(40, 120, collector_status='nicht konfiguriert', pi_adapter_active=False))[1:] == ['○'] * 3
+    finally:
+        llmtop_tui.hermes_adapter_status = original
+
+
+def test_standard_terminal_shows_rate_time_and_strata():
+    strata = {'models': [{'name': 'alpha-128k', 'backend': 'strata', 'size': 100, 'size_vram': 30}]}
+    gpus = [{'name': n, 'util': 5, 'vram_pct': 10.0, 'mem_total': t, 'mem_used': 1.0, 'temp_c': 40.0, 'power_watt': None,
+             'source': s} for n, t, s in (('RTX', 8151, 'nvidia-smi'), ('iGPU', 512.0, 'sysfs'))]
+    text = _tui_text(24, 80, strata=strata, gpus=gpus)
+    assert any('alpha-128k' in t and 'Geladene Modelle: ' in t for t in text)
+    assert any(t.startswith('Tok/s') for t in text) and {'GPU0', 'GPU1'} <= {t.strip() for t in text}
+    assert any('b Bench' in t for t in text)
+
+
+def test_model_card_keeps_long_strata_fields_apart():
+    model = {'name': 'ukisai-128k', 'backend': 'strata', 'runner': 'Strata', 'size': 100 * 2 ** 20, 'size_vram': 26 * 2 ** 20,
+             'context_length': 131072, 'details': {'parameter_size': 'qwen4-35b-a3b', 'quantization_level': 'UkisAI-GSQ-RCO-IQ3_S'}}
+    screen = BenchScreen(40, 130)
+    llmtop_tui._draw(screen, _layout_state(strata={'models': [model]}), 'http://localhost:11434', 0.5)
+    spans = {}
+    for y, x, text, _attr in screen.current:
+        for part in ('qwen4-35b-a3b', 'UkisAI-GSQ-RCO-IQ3_S', 'ctx 131072'):
+            if text == part:
+                spans[part] = (y, x, x + len(text))
+    order = [spans[p] for p in ('qwen4-35b-a3b', 'UkisAI-GSQ-RCO-IQ3_S', 'ctx 131072')]
+    assert all(a[0] == b[0] and a[2] < b[1] for a, b in zip(order, order[1:]))
+    bar = [text for _y, _x, text, _a in screen.current if text and set(text) == {'·'} and len(text) > 5]
+    assert bar == ['·' * 18]  # 26 % von 24 Zeichen sind VRAM, der Rest ist sichtbar anders
+
+
+def test_clear_history_keeps_a_backup():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'runs.jsonl')
+        llmtop.append_run_history({'schema': 2, 'event': 'completed', 'source': 'pi', 'run_id': 'r', 'model': 'm',
+                                   'finished_at': llmtop._utc_now()}, path)
+        assert llmtop.clear_run_history(path) and llmtop.load_run_history(path) == []
+        assert llmtop.load_run_history(path + '.bak')[0]['run_id'] == 'r'
+        assert llmtop.clear_run_history(path) and llmtop.load_run_history(path + '.bak')  # leer: Sicherung bleibt
+
+
+def test_q_closes_windows_before_leaving():
+    state = llmtop_bench.new_state('http://x', False, None, [])
+    state['help'] = True
+    assert llmtop_bench.handle_select_key(state, ord('q')) is None and not state['help']
+    assert llmtop_bench.handle_select_key(state, ord('q')) == 'quit'
+    state.update(session={'models': [{'model': 'm', 'tasks': [], 'summary': {}}]}, overlay='m')
+    assert llmtop_bench.handle_result_key(state, ord('q')) is None and state['overlay'] is None
+    assert llmtop_bench.handle_result_key(state, ord('q')) == 'quit'
+
+
+def test_main_tui_closes_windows_with_q_and_esc():
+    """Echte Hauptschleife mit Tasten-Skript: Hilfe und Details schließen, erst danach beendet q."""
+    seen = []
+
+    class Screen(BenchScreen):
+        def keypad(self, _on):
+            pass
+
+        def getch(self):
+            seen.append(any('Esc schließt' in text for _y, _x, text, _a in self.current))
+            return self.keys.pop(0) if self.keys else ord('q')
+    screen = Screen(40, 120, [ord('h'), 27, ord('h'), ord('q'), 27, ord('q')])
+    names = ('collect_gpus', 'collect_ollama', 'collect_strata', '_init_colors')
+    saved = {name: getattr(llmtop_tui, name) for name in names}
+    curses_saved = curses.wrapper, curses.curs_set, curses.mousemask, curses.mouseinterval
+    colors = _layout_state()['colors']
+    try:
+        llmtop_tui.collect_gpus = lambda *_a: ([], None)
+        llmtop_tui.collect_ollama = lambda _h: {'ok': True, 'version': '1', 'models': [], 'error': None}
+        llmtop_tui.collect_strata = lambda: {'ok': False, 'available': False, 'models': [], 'error': None}
+        llmtop_tui._init_colors = lambda: colors
+        curses.wrapper = lambda fn: fn(screen)
+        curses.curs_set = curses.mousemask = curses.mouseinterval = lambda *_a: None
+        with _isolated_state():
+            collector = llmtop.CollectorService(token='')
+            assert llmtop_tui._run_tui('http://127.0.0.1:9', 1.0, False, 'test', ('x',), collector=collector) == 0
+        assert seen == [False, True, False, True, False, False] and not screen.keys
+    finally:
+        for name, value in saved.items():
+            setattr(llmtop_tui, name, value)
+        curses.wrapper, curses.curs_set, curses.mousemask, curses.mouseinterval = curses_saved
+
+
+def test_preset_option_help_lists_every_preset():
+    source = Path(llmtop_cli.__file__).read_text(encoding='utf-8')
+    text = source[source.index('"--bench-preset", metavar'):][:300]
+    assert all(name in text for name in llmtop_bench.PRESETS)
 
 
 def run_all():

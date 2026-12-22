@@ -17,6 +17,16 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.43 — 22.12.2026
+
+- Fenster: `q` und `Esc` schließen zuerst Details oder Hilfe, erst danach beendet `q` das Programm (Haupt-TUI und Benchmark). Der Fenstertitel nennt `Esc`; `Pos1`/`Ende` springen in Details an Anfang und Ende.
+- 80×24: Tok/s sowie Datum und Uhrzeit sind sichtbar, die zweite GPU hat eine eigene Zeile, geladene Modelle stehen mit Namen da und Strata-Modelle zählen mit. Bei wenig Platz entfällt der Kontextbalken vor Tok/s und Dauer.
+- Status ohne Farbe erkennbar: `●` läuft, `○` nicht eingerichtet, `✗` Fehler. Der Balken eines Modells zeigt VRAM als `#` und RAM als `·`; Strata erscheint nicht mehr in Warnfarbe.
+- Modellkarte: Lange Strata-Angaben laufen nicht mehr ineinander. Ein Strata-Modell heißt überall gleich (Preset-Kennung), auch in neuen Benchmark-Runs.
+- Breite Zeichen (z. B. Chinesisch) sprengen Rahmen und Spalten nicht mehr.
+- History löschen legt vorher `runs.jsonl.bak` an und nennt die Anzahl; ohne Sicherung wird nichts gelöscht.
+- Texte durchgehend deutsch (Fußzeile, „entlädt in“); `--bench-preset` nennt auch `schwer`.
+
 ### 2.5.42 — 22.12.2026
 
 - Runs: Der Modellfilter berechnet Gruppen aus den passenden Runs neu (Modell, Anzahl, Dauer, Energie, Tokens); bisher zeigte er die Werte der ganzen Gruppe. Bei Fensterbreiten bis 1600 Pixel passt die Tabelle ohne Querscrollen.

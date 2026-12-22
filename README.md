@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.42** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.43** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -21,7 +21,7 @@ festen Benchmark-Aufgaben in `bench.jsonl` (siehe [Benchmark](#benchmark-für-lo
 
 - keine pip-Abhängigkeiten; Konfiguration nur über die optionale `.env`, die
   Umgebung oder das Onboarding (private `config.json` unter `$XDG_STATE_HOME/llmtop/`)
-- TUI mit Live-Sensoren, Modellstatus, aktuellen Runs und Run-History; Dienste in der Kopfzeile mit roten/grünen Statuspunkten (Ollama, Collector, Pi-Adapter installiert, Hermes-Adapter installiert)
+- TUI mit Live-Sensoren, Modellstatus, aktuellen Runs und Run-History; Dienste in der Kopfzeile mit Statuszeichen: `●` läuft, `○` nicht eingerichtet, `✗` Fehler (Ollama, Collector, Pi-Adapter installiert, Hermes-Adapter installiert)
 - `--once` für Skripte, SSH-Sitzungen und Diagnose ohne curses
 - GPU-Erfassung über `nvidia-smi` und sysfs-Fallbacks
 - token-geschützter lokaler Collector für Pi, Open WebUI und Hermes Agent
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an und trägt zwei Starter mit Symbol ins Anwendungsmenü ein: **llmtop TUI** (öffnet die Terminal-Ansicht im Terminal) und **llmtop Web** (startet `llmtop --web --web-open` im Terminal und öffnet die Oberfläche im Browser; läuft sie schon, wird nur der Browser geöffnet; das Terminal zu schließen beendet den Server). Als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.42_all.deb
+sudo apt install ./llmtop_2.5.43_all.deb
 llmtop --version
 ```
 
@@ -146,8 +146,9 @@ aus einer Datei oder mit `-` von stdin.
 
 | Taste | Wirkung |
 |---|---|
-| `q` / `Q` | beenden |
-| `r` / `R` | Programm mit denselben Optionen neu laden |
+| `q` / `Q` | offenes Fenster (Details, Hilfe) schließen, sonst beenden |
+| `Esc` | Details oder Hilfe schließen |
+| `r` / `R` | Programm mit denselben Optionen neu starten |
 | `o` / `O` | Onboarding nach Bestätigung neu starten und die Konfiguration neu laden |
 | `x` / `X` | sichtbare sudo-Abfrage für CPU-RAPL öffnen |
 | `h` / `H` | Hilfe und Sensorquellen ein-/ausblenden |
@@ -157,24 +158,24 @@ aus einer Datei oder mit `-` von stdin.
 | `a` / `A` | Fokus zwischen aktuellen Runs und History wechseln; der fokussierte Bereich ist im Abschnittstitel hervorgehoben |
 | `Tab` / `Shift-Tab` | History-Sortierspalte wechseln |
 | `s` / `S` | Sortierrichtung wechseln |
-| `Enter` | Metadaten des History-Eintrags als Overlay anzeigen; `Enter`, `Esc` oder `Leertaste` schließen es |
+| `Enter` | Metadaten des History-Eintrags als Overlay anzeigen; `Enter`, `Esc`, `q` oder `Leertaste` schließen es, `Pos1`/`Ende` springen an Anfang und Ende |
 | `Leertaste` | History-Gruppe auf- oder zuklappen |
 | `←` / `→` | Gruppe zu- oder aufklappen |
 | `↑` / `↓` | Cursor bewegen |
 | `Bild↑` / `Bild↓` | seitenweise bewegen |
 | `Pos1` / `Ende` | ersten oder letzten History-Eintrag wählen |
-| `c` / `C` | Run-History nach Bestätigung leeren |
+| `c` / `C` | Run-History nach Bestätigung leeren; der vorige Stand bleibt als `runs.jsonl.bak` |
 | Maus | Rad scrollt History, aktuelle Runs oder Detailfenster; Klick wählt eine History-Zeile, erneuter Klick klappt eine Gruppe auf bzw. öffnet die Details, Doppelklick öffnet sie direkt. Text markieren im Terminal weiterhin mit gedrückter Umschalttaste |
 
 Die Mindestgröße beträgt `40×18`. Kleine Terminals (unter 26 Zeilen) verwenden
 eine kompakte Ansicht mit der wichtigsten GPU (eigene Grafikkarte vor iGPU) samt
-VRAM. In der vollen Ansicht verteilt die TUI die Höhe nach Inhalt: leere Bereiche
+VRAM, ab 24 Zeilen auch der zweiten, und den Namen der geladenen Modelle (Ollama und Strata). In der vollen Ansicht verteilt die TUI die Höhe nach Inhalt: leere Bereiche
 belegen eine Zeile, geladene Modelle bleiben immer sichtbar (bei wenig Platz als
 Kurzzeile) und die History erhält den Rest. Tabellenspalten werden nach Priorität
 verteilt: Quelle und Kontextbalken werden zuerst gekürzt, das Modell erst danach,
-Zahlen nie (dann entfällt lieber eine Spalte); Kürzungen zeigen `…`. Zeiten
-erscheinen in Ortszeit, in schmalen Terminals heute als `HH:MM`, sonst als
-`TT.MM`. Die Fußzeile zeigt je nach Breite die wichtigsten Tasten, `q` und `h`
+Zahlen nie (dann entfällt lieber eine Spalte, der Kontextbalken vor Dauer und Tok/s);
+Kürzungen zeigen `…`. Zeiten erscheinen in Ortszeit mit Datum, unter 80 Spalten heute
+als `HH:MM`, sonst als `TT.MM`. Die Fußzeile zeigt je nach Breite die wichtigsten Tasten, `q` und `h`
 immer. Hilfe (`h`) und Detail-Overlay (Enter) sind überall verfügbar; das Overlay
 zeigt je Lauf zuerst beschriftete Kernwerte und darunter die Rohdaten.
 

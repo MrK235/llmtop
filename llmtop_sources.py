@@ -1558,18 +1558,31 @@ def fmt_bytes(n):
         step /= 1024.0
 
 
+def unload_text(secs):
+    """Restzeit bis zum Entladen; sehr lange keep_alive gilt als dauerhaft."""
+    if secs < 0:
+        return "wird entladen"
+    if secs >= 365 * 24 * 3600:
+        return "dauerhaft geladen"
+    if secs >= 24 * 3600:
+        return f"entlädt in {secs // 86400} d {secs % 86400 // 3600} h"
+    if secs >= 3600:
+        return f"entlädt in {secs // 3600}:{secs % 3600 // 60:02d} h"
+    return f"entlädt in {secs // 60}:{secs % 60:02d}"
+
+
 def model_lines(model):
     d = model.get("details") or {}
     size = max(0, model.get("size") or 0)
     vram = max(0, min(size, model.get("size_vram") or 0)) if size else 0
     offload = (100.0 * vram / size) if size and model.get("vram_measured") is not False else None
-    unload = "" if model.get("backend") == "strata" else "unload ?"
+    unload = "" if model.get("backend") == "strata" else "Entladezeit unbekannt"
     exp = model.get("expires_at")
     if exp:
         try:
             dt = datetime.fromisoformat(exp.replace("Z", "+00:00"))
             secs = int((dt - datetime.now(dt.tzinfo)).total_seconds())
-            unload = f"unload in {secs // 60}:{secs % 60:02d}" if secs >= 0 else "unload jetzt"
+            unload = unload_text(secs)
         except ValueError:
             pass
     line1 = (f"{model.get('name', '?')}  {d.get('parameter_size', '-')} "

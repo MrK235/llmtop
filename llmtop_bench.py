@@ -2395,7 +2395,10 @@ class BenchRunner:
     def _context_extra(self, model):
         """Kontextlimit des Servers für Backends, die es nicht in der Anfrage festlegen (Strata)."""
         limit = getattr(self.backend, "context_limit", lambda _model: None)(model)
-        return {"context_limit": limit, "context_limit_source": "model"} if limit else {}
+        extra = {"context_limit": limit, "context_limit_source": "model"} if limit else {}
+        if self.backend.name == "strata":
+            extra["model"] = model  # Preset-Kennung statt des Namens am Server (überall gleich)
+        return extra
 
     def _cold_start(self, model, bench_id):
         cold_task = {"id": "cold", "num_predict": 16, "prompt": COLD_PROMPT}
@@ -4020,8 +4023,7 @@ def handle_select_key(state, key):
     in_models = state["focus"] == "models"
     if state.get("help"):
         state["help"] = False  # jede Taste schließt die Hilfe
-        if key not in (ord("q"), ord("Q")):
-            return None
+        return None
     if key in (ord("q"), ord("Q")):
         return "quit"
     if key in _MOVE_KEYS or key in (curses.KEY_HOME, curses.KEY_END):
@@ -4155,17 +4157,16 @@ def handle_result_key(state, key):
     models = sorted_models(session, state["sort"], state["descending"])
     state["message"] = ""
     if state["overlay"] is not None:
-        if key in KEY_ENTER_CODES or key in (27, ord(" ")):
+        if key in KEY_ENTER_CODES or key in (27, ord(" "), ord("q"), ord("Q")):
             state["overlay"], state["overlay_offset"] = None, 0
         elif key in _MOVE_KEYS:
             state["overlay_offset"] = max(0, state["overlay_offset"] + _MOVE_KEYS[key])
-        elif key in (ord("q"), ord("Q")):
-            return "quit"
+        elif key in (curses.KEY_HOME, curses.KEY_END):
+            state["overlay_offset"] = 0 if key == curses.KEY_HOME else 10 ** 6
         return None
     if state.get("help"):
         state["help"] = False
-        if key not in (ord("q"), ord("Q")):
-            return None
+        return None
     if key in (ord("q"), ord("Q")):
         return "quit"
     if key in (ord("n"), ord("N")):
@@ -4348,7 +4349,7 @@ HELP_LINES = {
     "result": (("↑↓", "Modell wählen"), ("Enter", "Modell-Details"), ("Tab/Shift-Tab", "Sortierspalte"),
                ("s", "Sortierrichtung"), ("v", "Vergleich mit voriger Sitzung"),
                ("e", "Export als CSV (Modelle, Aufgaben, Antworten) und JSON ins Arbeitsverzeichnis"), ("l", "gespeicherte Sitzungen"),
-               ("n", "neuer Lauf"), ("Esc", "Details schließen"), ("q", "zurück bzw. beenden")),
+               ("n", "neuer Lauf"), ("Esc", "Details schließen"), ("q", "Details schließen, zurück bzw. beenden")),
 }
 
 
@@ -4631,7 +4632,7 @@ def draw_result(scr, state, colors):
     if state["overlay"] is not None:
         model = next((m for m in models if m.get("model") == state["overlay"]), None)
         if model:
-            state["overlay_offset"] = draw_box(scr, "Modell-Details", model_overlay_lines(model),
+            state["overlay_offset"] = draw_box(scr, "Modell-Details · Esc schließt", model_overlay_lines(model),
                                                colors, state["overlay_offset"])
     elif state.get("help"):
         _draw_help(scr, state, colors, "result")
@@ -4681,7 +4682,8 @@ def draw_box(scr, title, lines, colors, offset=0):
     """Scrollbares Overlay; Rückgabe ist der begrenzte Offset."""
     add = _tui()._add
     h, w = scr.getmaxyx()
-    content = max((len(text) for text, _heading in lines), default=1)
+    tui = _tui()
+    content = max((tui.text_width(text) for text, _heading in lines), default=1)
     box_w = max(1, min(w - 2, 112, max(50, content + 4)))
     visible = max(1, min(len(lines), h - 4))
     offset = max(0, min(offset, max(0, len(lines) - visible)))
@@ -4690,7 +4692,7 @@ def draw_box(scr, title, lines, colors, offset=0):
     label = f" {title} "
     add(scr, y0, x0, ("╭" + label + "─" * max(0, inner - len(label)) + "╮")[:box_w], colors["structure"], indent=False)
     for row, (text, heading) in enumerate(lines[offset:offset + visible], 1):
-        body = text[:max(0, inner - 2)].ljust(max(0, inner - 2))
+        body = tui.pad_width(text, max(0, inner - 2))
         add(scr, y0 + row, x0, "│ " + body + " │",
             colors["structure"] if heading else colors["secondary"], indent=False)
     add(scr, y0 + visible + 1, x0, ("╰" + "─" * inner + "╯")[:box_w], colors["structure"], indent=False)

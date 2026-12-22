@@ -614,9 +614,15 @@ def append_run_history(run, path=None, limit=DEFAULT_RUN_HISTORY_LIMIT):
 
 
 def clear_run_history(path=None):
-    """Leert ausschließlich die persistierte Run-History atomar."""
+    """Leert ausschließlich die persistierte Run-History; der alte Stand bleibt als `<datei>.bak`.
+
+    Lässt sich die Sicherung nicht schreiben, wird nichts gelöscht (Rückgabe False).
+    """
     target = os.path.expanduser(path or run_history_path())
     with run_file_lock(target):
+        records = list(read_jsonl(target))
+        if records and not write_jsonl(records, target + ".bak"):
+            return False
         return write_jsonl([], target)
 
 
