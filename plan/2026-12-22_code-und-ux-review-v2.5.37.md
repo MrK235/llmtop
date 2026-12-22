@@ -4,6 +4,32 @@ Stand: Commit `46f0f66`, 22.12.2026. Reiner Befund, am Code wurde nichts geände
 Ergänzt am selben Tag um einen Livetest mit echtem Strata- und Ollama-Modell. Neu sind B21 bis B31,
 U19 bis U26, E10 und E11. A3, A5 und B17 sind überarbeitet; A5 war zuvor zu eng beschrieben.
 
+## Umsetzungsstand (2.5.44)
+
+Alle Befunde aus A, B und C sind umgesetzt, die Erweiterungen aus E bewusst nicht. Die Abschnitte unten
+beschreiben den Stand **vor** der Umsetzung.
+
+| Version | Inhalt | Befunde |
+|---|---|---|
+| 2.5.38 | Datenverlust und Sicherheit | A4, A5, A6, B10, B11, U2, Verbindungszeitlimits |
+| 2.5.39 | Ressourcen | A1, A2, B15 |
+| 2.5.40 | Messwerte und Benchmark | A3, B1, B7, B8, B9, B12, B13, B14, B21 bis B26, B28, B30, B31 |
+| 2.5.41 | Runs, Adapter, Gateway, Abbruch | B2 bis B6, B16 bis B20, B27, B29, U19, Netztrennung der Code-Aufgaben, begrenzte Merker |
+| 2.5.42 | Weboberfläche | U1, U3 bis U9, U20 bis U22, U14 (Web) |
+| 2.5.43 | Terminal | U10 bis U18, U23 bis U26 |
+| 2.5.44 | Tests unabhängig vom Zustand des Rechners | – |
+
+**Gegengeprüft mit echter Hardware:** RTX 5070 schläft bei offener TUI nach 12 s ein. Strata meldet über
+Wiederholungen und Sitzungen hinweg 440 bis 574 Tok/s Prefill (vorher rund 20). Das Gateway braucht 0,09 s
+statt 0,82 s je Anfrage. `gemma4:26b-a4b` zeigt 41 % statt 79 % GPU-Anteil.
+
+**Bewusst offen**
+- Weboberfläche im Netz ohne Anmeldung (Abschnitt D): Die Lösung ist Erweiterung E8.
+- Ursache der schwankenden Strata-Antworten (B21): unbekannt; geändert ist nur die Bewertung der Abstände.
+- Modellname `strata` in Pi-Runs (U26): kommt aus der Pi-Konfiguration.
+- Lange Funktionen: wie empfohlen nicht eigens umgebaut.
+- Nicht mit echten Programmen getestet: Open WebUI, Pi, Hermes. Ihre Adapter sind nur mit Testdoppeln geprüft.
+
 ## Ergebnis in Kürze
 
 Der Code ist solide: 163 von 163 Tests laufen durch, die Adapter-Tests ebenso, Modulgrenzen und

@@ -17,6 +17,11 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.44 — 22.12.2026
+
+- Tests: unabhängig von einem laufenden Strata und von der Reihenfolge der Testfälle.
+- Bericht `plan/2026-12-22_code-und-ux-review-v2.5.37.md` um den Umsetzungsstand ergänzt.
+
 ### 2.5.43 — 22.12.2026
 
 - Fenster: `q` und `Esc` schließen zuerst Details oder Hilfe, erst danach beendet `q` das Programm (Haupt-TUI und Benchmark). Der Fenstertitel nennt `Esc`; `Pos1`/`Ende` springen in Details an Anfang und Ende.

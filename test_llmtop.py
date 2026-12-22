@@ -5241,6 +5241,15 @@ def test_gateway_skips_cli_calls_for_the_confirmed_model():
 
 
 def test_stopped_strata_model_disappears_at_once():
+    engine_pids = llmtop_strata._engine_pids
+    llmtop_strata._engine_pids = lambda _table: set()  # ein echtes Strata auf diesem Rechner zählt hier nicht
+    try:
+        _check_stopped_strata_model()
+    finally:
+        llmtop_strata._engine_pids = engine_pids
+
+
+def _check_stopped_strata_model():
     with _strata_world() as world:
         llmtop_strata._live.update(status=(0.0, []), presets=(0.0, []))
         assert len(llmtop_strata.collect_strata()['models']) == 1
@@ -5481,7 +5490,7 @@ def test_main_tui_closes_windows_with_q_and_esc():
             seen.append(any('Esc schließt' in text for _y, _x, text, _a in self.current))
             return self.keys.pop(0) if self.keys else ord('q')
     screen = Screen(40, 120, [ord('h'), 27, ord('h'), ord('q'), 27, ord('q')])
-    names = ('collect_gpus', 'collect_ollama', 'collect_strata', '_init_colors')
+    names = ('collect_gpus', 'collect_ollama', 'collect_strata', '_init_colors', 'PIXEL_ICON', 'VERSION')
     saved = {name: getattr(llmtop_tui, name) for name in names}
     curses_saved = curses.wrapper, curses.curs_set, curses.mousemask, curses.mouseinterval
     colors = _layout_state()['colors']
