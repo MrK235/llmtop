@@ -17,6 +17,16 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.6.0 — 22.12.2026
+
+Zusammenfassung der Versionen 2.5.38 bis 2.5.45 als Release; gegenüber 2.5.45 ohne Programmänderung.
+
+- Ressourcen: Eine schlafende NVIDIA-Karte wird nicht mehr geweckt, System-Snapshots werden angehängt statt ständig neu geschrieben.
+- Messwerte: Prefill und TTFT ohne Prompt-Cache, Zeitüberschreitungen zählen 0 Punkte, korrekter GPU-Anteil und VRAM, Warnung bei CPU-Betrieb. Benchmark-Ergebnisse sind mit Sitzungen vor 2.5.40 nur eingeschränkt vergleichbar.
+- Sicherheit und Datenerhalt: begrenzte `.env`-Schlüssel, gespeicherte Keys nur an ihre Adresse, Rejudge und History-Löschen ohne Datenverlust.
+- Bedienung: Abbruch wirkt sofort, Live-Werte während des Laufs, überarbeitete Weboberfläche (Filter, Handy, Barrierefreiheit) und TUI (`q`/`Esc` schließen erst Fenster, mehr Werte bei 80×24).
+- Adapter und Gateway: Open WebUI ohne Bremse durch den Collector, Hermes ohne verlorene Abschlüsse, Pi mit allen Modellschritten, Strata-Gateway rund 0,7 s schneller je Anfrage.
+
 ### 2.5.45 — 22.12.2026
 
 - Tests: Der Test der TUI-Hauptschleife wartet auf das Ende der Erfassungsthreads und schreibt keine Messzeile mehr in die echte `history.jsonl`.

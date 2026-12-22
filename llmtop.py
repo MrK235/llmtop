@@ -11,7 +11,7 @@ import sys
 import urllib.error
 from datetime import datetime
 
-VERSION = "2.5.45"  # Single Source of Truth; History in version.md
+VERSION = "2.6.0"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
