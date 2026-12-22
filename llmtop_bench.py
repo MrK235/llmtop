@@ -1819,7 +1819,7 @@ class SystemSampler:
                 cpu = llmtop_sources.cpu_percent(previous, current)
                 previous = current
                 ram = llmtop_sources.get_ram_pct()[0]
-                gpus = llmtop_sources.collect_gpus(self.use_nvidia)[0]
+                gpus = llmtop_sources.collect_gpus(self.use_nvidia, wake=True)[0]
             except Exception as exc:  # Sensorfehler dürfen den Lauf nie stören
                 log.debug("Bench-Sampler: %s", exc)
                 continue
@@ -3668,7 +3668,7 @@ def fit_hint(size_bytes, vram_mb):
 
 def _total_vram_mb(use_nvidia):
     try:
-        gpus = llmtop_sources.collect_gpus(use_nvidia)[0]
+        gpus = llmtop_sources.collect_gpus(use_nvidia, wake=True)[0]
     except Exception:
         return None
     totals = [g["mem_total"] for g in gpus if isinstance(g.get("mem_total"), (int, float))]

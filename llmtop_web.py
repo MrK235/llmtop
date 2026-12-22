@@ -2142,7 +2142,8 @@ function renderSystem(st) {
   if (!gpus.length) { $("#gpus").morphHTML = `<div class="empty">${esc(s.gpu_error || "keine GPU-Quelle gefunden")}</div>`; return; }
   $("#gpus").morphHTML = gpus.map((g, i) => {
     let b = `<div class="block"><div class="bhead"><span class="c-dim mono">GPU${i}</span><b>${esc(g.name)}</b><span class="src">${esc(g.source || "")}</span></div>`;
-    b += meter("Last", g.util, isNum(g.util) ? g.util + "%" : "n/a", utilCls(g.util));
+    b += meter("Last", g.util, isNum(g.util) ? g.util + "%" : g.asleep ? "schläft" : "n/a", utilCls(g.util));
+    if (g.asleep) return b + `<div class="meta">Stromsparmodus · wird nicht geweckt</div></div>`;
     if (isNum(g.mem_total)) b += meter("VRAM", g.vram_pct, isNum(g.vram_pct) ? g.vram_pct.toFixed(1) + "%" : "n/a", vramCls(g),
         isUma(g) ? "fester iGPU-Speicher (UMA); hohe Belegung ist normal" : "") +
       `<div class="meta">${fx(g.mem_used, 0)} / ${fx(g.mem_total, 0)} MiB${isUma(g) ? " · fester iGPU-Bereich" : ""}</div>`;

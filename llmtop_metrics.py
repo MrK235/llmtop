@@ -591,15 +591,16 @@ def load_run_history(path=None, limit=DEFAULT_RUN_HISTORY_LIMIT):
 
 
 def append_run_history(run, path=None, limit=DEFAULT_RUN_HISTORY_LIMIT):
-    """Fügt einen finalen Run dedupliziert zur begrenzten Run-Historie hinzu."""
-    normalized = normalize_run(run, final=True)
-    if not normalized:
+    """Fügt einen finalen Run (oder eine Liste) dedupliziert zur begrenzten Run-Historie hinzu."""
+    added = [normalize_run(item, final=True) for item in (run if isinstance(run, list) else [run])]
+    added = [item for item in added if item]
+    if not added:
         return False
     target = os.path.expanduser(path or run_history_path())
     with run_file_lock(target):
         runs = {(item["source"], item["run_id"]): item
                 for item in load_run_history(target, limit=10 ** 9)}
-        runs[(normalized["source"], normalized["run_id"])] = normalized
+        runs.update({(item["source"], item["run_id"]): item for item in added})
         records = sorted(runs.values(), key=lambda item: _parse_time(item["finished_at"]))[-max(1, int(limit)):]
         return write_jsonl(records, target)
 
@@ -966,18 +967,34 @@ def model_for_run(run, models):
                  (model.get("name") == name or model.get("model") == name)), None)
 
 
+BACKFILL_MAX_AGE = 600.0  # Sekunden: ältere Runs können mit einem anderen Limit gelaufen sein
+
+
 def backfill_context_limits(runs, models):
-    """Übernimmt das aktuelle, explizit von /api/ps gelieferte Modelllimit."""
+    """Übernimmt das von /api/ps gelieferte Modelllimit in laufende und gerade beendete Runs.
+
+    Ältere Runs bleiben unverändert: Das heutige Limit sagt nichts über ihren damaligen
+    Kontext. Alle Ergänzungen landen in einem einzigen Schreibvorgang.
+    """
+    now, changed = datetime.now(timezone.utc), []
     for run in runs:
         if _token_value(run, "context_limit") is not None:
             continue
         model = model_for_run(run, models)
-        limit = model.get("context_length") if model else None
-        if isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit > 0:
-            run["context_limit"] = limit
-            run["context_limit_source"] = "model"
-            if run.get("status") in FINAL_RUN_EVENTS:
-                append_run_history(run)
+        limit = valid_number(model.get("context_length")) if model else None
+        if not limit:
+            continue
+        final = run.get("status") in FINAL_RUN_EVENTS
+        if final:
+            finished = _parse_time(run.get("finished_at"))
+            if finished is None or (now - finished).total_seconds() > BACKFILL_MAX_AGE:
+                continue
+        run["context_limit"] = limit
+        run["context_limit_source"] = "model"
+        if final:
+            changed.append(run)
+    if changed:
+        append_run_history(changed)
     return runs
 
 
@@ -1677,44 +1694,30 @@ def snapshot_record(host, ollama, cpu, ram, gpus, gpu_error, run=None, cpu_power
 
 
 def write_history(record, path=None, limit=DEFAULT_HISTORY_LIMIT):
-    """Schreibt atomar begrenzte JSONL-History; defekte Zeilen werden verworfen."""
+    """Hängt einen Snapshot an; erst beim Doppelten der Grenze wird die Datei gekürzt.
+
+    Der Normalfall schreibt nur eine Zeile. Anhängen und Kürzen laufen unter `run_file_lock`,
+    damit TUI und `--once` sich nicht gegenseitig Einträge überschreiben.
+    """
     target = os.path.expanduser(path or history_path())
-    directory = os.path.dirname(target) or "."
-    records = []
+    limit = max(1, int(limit))
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
     try:
-        with open(target, encoding="utf-8") as fh:
-            for line in fh:
-                try:
-                    item = json.loads(line)
-                    if isinstance(item, dict):
-                        records.append(item)
-                except (json.JSONDecodeError, TypeError):
-                    continue
-    except FileNotFoundError:
-        pass
-    except OSError:
-        return False
-    records = (records + [record])[-max(1, int(limit)):]
-    try:
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=".history-", dir=directory, text=True)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                for item in records:
-                    fh.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
+        os.makedirs(os.path.dirname(target) or ".", mode=0o700, exist_ok=True)
+        with run_file_lock(target):
+            fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "r+b") as fh:
+                size = fh.seek(0, os.SEEK_END)
+                if size:  # eine abgebrochene letzte Zeile nicht mit dem neuen Eintrag verbinden
+                    fh.seek(size - 1)
+                    if fh.read(1) != b"\n":
+                        line = "\n" + line
+                fh.write(line.encode("utf-8"))
                 fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(temporary, target)
-        except Exception:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
-            raise
-        try:
-            os.chmod(target, 0o600)
-        except OSError:
-            pass
+                fh.seek(0)
+                count = sum(1 for _line in fh)
+            if count > 2 * limit:
+                return write_jsonl(list(read_jsonl(target))[-limit:], target)
     except OSError:
         return False
     return True

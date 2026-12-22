@@ -77,7 +77,7 @@ Die vorhandene Suite läuft mit `python3 test_llmtop.py` (nur Standardbibliothek
 
 ### History
 - Path: `$XDG_STATE_HOME/llmtop/history.jsonl` (fallback `~/.local/state/llmtop/history.jsonl`).
-- Begrenzte JSONL-Snapshots mit UTC-Zeitstempeln; atomisches Schreiben.
+- Begrenzte JSONL-Snapshots mit UTC-Zeitstempeln; Anhängen unter `run_file_lock()`, Kürzen atomar.
 - Alte Zeilen werden beim Überschreiten der Maximalgröße automatisch abgeschnitten.
 
 ## 6. Versions- und Git-Management

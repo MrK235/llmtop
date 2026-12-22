@@ -17,6 +17,12 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.39 — 22.12.2026
+
+- NVIDIA-Stromsparmodus: llmtop liest den Zustand der Karte aus sysfs und ruft `nvidia-smi` für eine schlafende Karte nicht mehr auf (Anzeige „schläft“ in TUI, `--once` und Weboberfläche). Bei einer untätigen Karte pausiert die Abfrage kurz, damit sie einschlafen kann. Bisher hielt eine offene TUI oder Weboberfläche die Karte dauerhaft wach (gemessen rund 4 W auf einem Notebook mit RTX 5070). Der Benchmark misst weiterhin durchgehend.
+- System-Snapshots (`history.jsonl`): Die TUI hängt höchstens einmal pro Minute eine Zeile an, statt alle 5 s die ganze Datei neu zu schreiben (bisher hochgerechnet rund 9 GB pro Tag). Gekürzt wird erst bei der doppelten Grenze; Schreiben läuft unter der gemeinsamen Dateisperre.
+- Kontextlimit-Nachtrag: ein einziger Schreibvorgang statt einem je Run, und nur noch für laufende oder in den letzten 10 Minuten beendete Runs. Alte Runs erhalten nicht mehr das heutige Limit.
+
 ### 2.5.38 — 22.12.2026
 
 - Sicherheit: Aus der `.env` des aktuellen Ordners werden nur noch bekannte Schlüssel übernommen. Programmpfade (`LLMTOP_STRATA_BIN`, `LLMTOP_CODEX_BIN`) gelten nur aus der Umgebung oder der eigenen `~/.config/llmtop/.env`, Datei-Variablen nur mit Endung `.jsonl`. Ein fremder Ordner kann damit kein Programm mehr starten lassen.

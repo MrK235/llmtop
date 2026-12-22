@@ -849,7 +849,85 @@ def _nvidia_command():
     return None
 
 
-def nvidia_gpus():
+# Jeder nvidia-smi-Aufruf weckt eine schlafende Grafikkarte und hält eine untätige wach (auf
+# Notebooks mehrere Watt). Der Energiezustand steht in sysfs und lässt sich ohne Wecken lesen.
+NVIDIA_IDLE_POLLS = 3           # so viele untätige Messungen, dann Pause, damit die Karte einschlafen kann
+NVIDIA_IDLE_PAUSE = 20.0        # Länge dieser Pause in Sekunden
+NVIDIA_AWAKE_HOLD = 300.0       # schläft die Karte in der Pause nicht ein, so lange normal weitermessen
+NVIDIA_IDLE_MEMORY_MB = 64
+_NVIDIA_STATE = {"gpus": [], "idle": 0, "last": None, "hold": 0.0}
+_NVIDIA_STATE_LOCK = threading.Lock()
+
+
+def _nvidia_power_states(root="/sys/bus/pci/devices"):
+    """Laufzeitzustand der NVIDIA-Grafikkarten: `{pci_id: "active"|"suspended"}`.
+
+    Leer ohne passende Geräte (z. B. WSL); Karten ohne automatisches Einschlafen
+    (`power/control` ungleich `auto`) gelten als `active`.
+    """
+    states = {}
+    for device in glob.glob(os.path.join(root, "*")):
+        if (_read_text(os.path.join(device, "vendor")) or "").lower() != "0x10de":
+            continue
+        if not (_read_text(os.path.join(device, "class")) or "").startswith("0x03"):
+            continue
+        automatic = _read_text(os.path.join(device, "power", "control")) == "auto"
+        status = _read_text(os.path.join(device, "power", "runtime_status"))
+        states[_normalize_pci_id(os.path.basename(device))] = (
+            "suspended" if automatic and status == "suspended" else "active" if automatic else "on")
+    return states
+
+
+def _nvidia_model(pci_id):
+    """Modellname aus `/proc/driver/nvidia` (weckt die Karte nicht)."""
+    for line in (_read_text(f"/proc/driver/nvidia/gpus/{pci_id}/information") or "").splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() == "Model" and value.strip():
+            return value.strip()
+    return None
+
+
+def _sleeping_gpu(pci_id, known):
+    """Eintrag einer schlafenden Karte: Name und VRAM-Größe bekannt, keine Messwerte."""
+    previous = next((g for g in known if g.get("pci_id") == pci_id), {})
+    return {"name": previous.get("name") or _nvidia_model(pci_id) or "NVIDIA GPU", "util": None,
+            "mem_total": previous.get("mem_total"), "mem_used": None, "vram_pct": None,
+            "power_watt": None, "power_limit": previous.get("power_limit"), "temp_c": None,
+            "temp_source": None, "source": "nvidia-smi", "pci_id": pci_id, "vendor": "NVIDIA",
+            "asleep": True}
+
+
+def nvidia_gpus(wake=False):
+    """NVIDIA-Karten über nvidia-smi; schlafende Karten bleiben ohne `wake` ungestört.
+
+    Ist die Karte untätig, pausiert die Abfrage kurz, damit sie überhaupt einschlafen kann;
+    bis dahin gilt die letzte Messung. `wake=True` misst immer (Benchmark, VRAM-Größe).
+    """
+    if not _nvidia_command():
+        return []
+    states = _nvidia_power_states()
+    now = time.monotonic()
+    with _NVIDIA_STATE_LOCK:
+        state = _NVIDIA_STATE
+        if not wake and states and all(value == "suspended" for value in states.values()):
+            state.update(idle=0, last=None, hold=0.0)
+            return [_sleeping_gpu(pci_id, state["gpus"]) for pci_id in sorted(states)]
+        can_sleep = bool(states) and all(value != "on" for value in states.values())
+        if (not wake and can_sleep and state["idle"] >= NVIDIA_IDLE_POLLS and state["last"] is not None
+                and now >= state["hold"]):
+            if now - state["last"] < NVIDIA_IDLE_PAUSE:
+                return [dict(g) for g in state["gpus"]]
+            state.update(idle=0, hold=now + NVIDIA_AWAKE_HOLD)  # blieb wach: etwas anderes nutzt sie
+    gpus = _query_nvidia()
+    with _NVIDIA_STATE_LOCK:
+        if gpus:
+            idle = all(not g["util"] and (g["mem_used"] or 0) < NVIDIA_IDLE_MEMORY_MB for g in gpus)
+            _NVIDIA_STATE.update(gpus=[dict(g) for g in gpus], last=now,
+                                 idle=_NVIDIA_STATE["idle"] + 1 if idle else 0)
+    return gpus
+
+
+def _query_nvidia():
     command = _nvidia_command()
     if not command:
         return []
@@ -1069,10 +1147,11 @@ def _merge_gpu(primary, fallback):
     return merged
 
 
-def collect_gpus(use_nvidia):
+def collect_gpus(use_nvidia, wake=False):
+    """Alle Grafikkarten; `wake` misst auch eine schlafende NVIDIA-Karte (weckt sie)."""
     global _LAST_GPU_DEBUG_STATE
     sysfs = sysfs_gpus()
-    external = nvidia_gpus() if use_nvidia else []
+    external = nvidia_gpus(wake) if use_nvidia else []
     remaining = list(sysfs)
     gpus = []
     for item in external:

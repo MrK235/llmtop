@@ -331,6 +331,7 @@ def test_live_webui_energy_is_written_before_completion():
             assert llmtop.load_run_events()[0]['energy']['energy_j'] == 1.5
     finally:
         llmtop.EnergyMonitor = original_monitor
+        llmtop._WEBUI_ENERGY_MONITORS.clear()  # Run ohne Abschluss: keinen Sampler hinterlassen
         if original_run is None:
             os.environ.pop('LLMTOP_RUN_FILE', None)
         else:
@@ -4712,6 +4713,136 @@ def test_judge_warning_names_the_real_cause():
     reasons = {'429 Too Many Requests': 3, llmtop_bench._JUDGE_SKIPPED: 64}
     assert llmtop_bench._judge_failure(reasons) == '429 Too Many Requests'
     assert llmtop_bench._judge_failure({llmtop_bench._JUDGE_SKIPPED: 1}) == llmtop_bench._JUDGE_SKIPPED
+
+
+# ------------------------------------------------------- Review 2.5.37: Ressourcen --
+
+@contextlib.contextmanager
+def _fake_nvidia(states):
+    """Ersetzt nvidia-smi und den sysfs-Zustand; liefert die Zahl der Abfragen."""
+    src = llmtop_sources
+    saved = src._nvidia_command, src._nvidia_power_states, src._query_nvidia, dict(src._NVIDIA_STATE), src.time
+    calls, clock = [], {'now': 1000.0}
+    card = {'name': 'RTX', 'util': 0, 'mem_total': 8151, 'mem_used': 2, 'vram_pct': 0.0, 'power_watt': 4.0,
+            'power_limit': 100.0, 'temp_c': 37.0, 'temp_source': 'nvidia-smi', 'source': 'nvidia-smi',
+            'pci_id': '0000:65:00.0', 'vendor': 'NVIDIA'}
+
+    class Clock:
+        monotonic = staticmethod(lambda: clock['now'])
+    src._nvidia_command = lambda: '/bin/true'
+    src._nvidia_power_states = lambda *_a: dict(states)
+    src._query_nvidia = lambda: (calls.append(clock['now']), [dict(card)])[1]
+    src._NVIDIA_STATE.update(gpus=[], idle=0, last=None, hold=0.0)
+    src.time = Clock
+    try:
+        yield calls, clock, card
+    finally:
+        src._nvidia_command, src._nvidia_power_states, src._query_nvidia = saved[:3]
+        src._NVIDIA_STATE.clear()
+        src._NVIDIA_STATE.update(saved[3])
+        src.time = saved[4]
+
+
+def test_sleeping_nvidia_card_is_not_woken():
+    states = {'0000:65:00.0': 'suspended'}
+    with _fake_nvidia(states) as (calls, _clock, _card):
+        gpu = llmtop_sources.nvidia_gpus()[0]
+        assert gpu['asleep'] and gpu['util'] is None and not calls
+        assert llmtop_sources.nvidia_gpus(wake=True)[0]['util'] == 0 and len(calls) == 1
+        # Name und VRAM-Größe bleiben nach dem Einschlafen bekannt.
+        gpu = llmtop_sources.nvidia_gpus()[0]
+        assert gpu['asleep'] and gpu['name'] == 'RTX' and gpu['mem_total'] == 8151 and len(calls) == 1
+
+
+def test_idle_nvidia_card_gets_a_pause_to_fall_asleep():
+    states = {'0000:65:00.0': 'active'}
+    with _fake_nvidia(states) as (calls, clock, card):
+        def tick(seconds):
+            for _ in range(seconds):
+                clock['now'] += 1.0
+                llmtop_sources.nvidia_gpus()
+        tick(3 + 15)
+        assert len(calls) == llmtop_sources.NVIDIA_IDLE_POLLS  # danach Pause mit letzter Messung
+        states['0000:65:00.0'] = 'suspended'
+        tick(1)
+        states['0000:65:00.0'] = 'active'   # Arbeit weckt die Karte: sofort wieder messen
+        card.update(util=90, mem_used=7000)
+        tick(5)
+        assert len(calls) == 3 + 5
+        card.update(util=0, mem_used=2)     # bleibt trotz Pause wach: normal weitermessen
+        before = len(calls)
+        tick(3 + 20 + 30)
+        assert len(calls) - before > 25
+    with _fake_nvidia({'0000:01:00.0': 'on'}) as (calls, clock, _card):  # Desktop ohne Stromsparmodus
+        for _ in range(10):
+            clock['now'] += 1.0
+            llmtop_sources.nvidia_gpus()
+        assert len(calls) == 10
+
+
+def test_nvidia_power_states_read_sysfs():
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, vendor, klass, control, status in (
+                ('0000:65:00.0', '0x10de', '0x030000', 'auto', 'suspended'),
+                ('0000:65:00.1', '0x10de', '0x040300', 'auto', 'active'),   # Audiogerät der Karte
+                ('0000:66:00.0', '0x10de', '0x030200', 'on', 'active'),
+                ('0000:67:00.0', '0x1002', '0x030000', 'auto', 'active')):
+            power = Path(tmp, name, 'power')
+            power.mkdir(parents=True)
+            Path(tmp, name, 'vendor').write_text(vendor)
+            Path(tmp, name, 'class').write_text(klass)
+            (power / 'control').write_text(control)
+            (power / 'runtime_status').write_text(status)
+        assert llmtop_sources._nvidia_power_states(tmp) == {'0000:65:00.0': 'suspended', '0000:66:00.0': 'on'}
+
+
+def test_history_snapshots_are_appended_and_trimmed():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'h.jsonl')
+        rewrites = []
+        original = llmtop.write_jsonl
+        llmtop.write_jsonl = lambda *a: (rewrites.append(1), original(*a))[1]
+        try:
+            for i in range(10):
+                assert llmtop.write_history({'i': i}, path, limit=5)
+            assert not rewrites and len(list(llmtop.read_jsonl(path))) == 10
+            assert llmtop.write_history({'i': 10}, path, limit=5)
+            assert rewrites == [1] and [r['i'] for r in llmtop.read_jsonl(path)] == [6, 7, 8, 9, 10]
+        finally:
+            llmtop.write_jsonl = original
+        with open(path, 'a') as fh:
+            fh.write('{"abgebrochen')
+        llmtop.write_history({'i': 11}, path, limit=5)
+        assert [r['i'] for r in llmtop.read_jsonl(path)][-1] == 11
+        assert os.stat(path).st_mode & 0o777 == 0o600
+
+        def writer(n):
+            for i in range(40):
+                llmtop.write_history({'w': n, 'n': i}, path, limit=200)
+        threads = [threading.Thread(target=writer, args=(n,)) for n in range(3)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        assert sum(1 for r in llmtop.read_jsonl(path) if 'w' in r) == 120
+
+
+def test_context_backfill_writes_once_and_skips_old_runs():
+    with _isolated_state():
+        now = datetime.now(timezone.utc)
+
+        def run(number, age):
+            stamp = (now - timedelta(seconds=age)).isoformat().replace('+00:00', 'Z')
+            return {'schema': 2, 'event': 'completed', 'source': 'pi', 'run_id': f'r{number}', 'model': 'm',
+                    'started_at': stamp, 'finished_at': stamp, 'prompt_tokens': 1, 'output_tokens': 1}
+        assert llmtop.append_run_history([run(i, 5) for i in range(20)] + [run(99, 86400)])
+        writes = []
+        original = llmtop.write_jsonl
+        llmtop.write_jsonl = lambda *a: (writes.append(1), original(*a))[1]
+        try:
+            llmtop.backfill_context_limits(llmtop.load_run_history(), [{'name': 'm', 'context_length': 4096}])
+        finally:
+            llmtop.write_jsonl = original
+        stored = {r['run_id']: r.get('context_limit') for r in llmtop.load_run_history()}
+        assert writes == [1] and stored['r0'] == 4096 and stored['r99'] is None and len(stored) == 21
 
 
 def run_all():

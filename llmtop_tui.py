@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 VERSION = "?"
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")
-HISTORY_WRITE_INTERVAL = 5.0
+HISTORY_WRITE_INTERVAL = 60.0  # Sekunden; je Eintrag wird eine Zeile angehängt
 # Fußzeile: (Taste, Bezeichnung, Priorität). Bei wenig Platz entfallen zuerst die
 # Einträge mit der höchsten Prioritätszahl; q und h bleiben immer sichtbar.
 FOOTER_ITEMS = (("q", "quit", 0), ("h", "help", 0), ("b", "bench", 3), ("r", "reload", 4),
@@ -1067,7 +1067,7 @@ def _draw(scr, st, host, interval):
             util = g["util"]
             vram = g.get("vram_pct")
             vram_attr = (colors["context_label"] if is_uma_gpu(g) else _util_color(colors, vram))
-            row = sensor(row, f"GPU{index}", util, f"{util:d} %" if util is not None else "n/a",
+            row = sensor(row, f"GPU{index}", util, f"{util:d} %" if util is not None else "schläft" if g.get("asleep") else "n/a",
                          "VRAM " if vram is not None else "",
                          accent=f"{vram:.0f} %" if vram is not None else "", accent_attr=vram_attr)
         else:
@@ -1193,9 +1193,12 @@ def _draw(scr, st, host, interval):
         row += 1
     for i, g in enumerate(st["gpus"]):
         util = g["util"]
-        util_value = f"{util:d} %" if util is not None else "n/a"
+        util_value = f"{util:d} %" if util is not None else "schläft" if g.get("asleep") else "n/a"
         temp_c = g.get("temp_c")
         gpu_name = g["name"].replace("NVIDIA GeForce ", "NVIDIA ").replace(" Laptop GPU", "")
+        if g.get("asleep"):
+            row = sensor(row, f"GPU{i}", util, util_value, f"{gpu_name}  ·  Stromsparmodus, wird nicht geweckt")
+            continue
         row = sensor(row, f"GPU{i}", util, util_value, f"{gpu_name}  ·  Temp ",
                      accent=f"{temp_c:.1f} °C" if temp_c is not None else "n/a",
                      accent_attr=_temp_color(colors, temp_c))

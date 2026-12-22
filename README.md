@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.38** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.39** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an und trägt zwei Starter mit Symbol ins Anwendungsmenü ein: **llmtop TUI** (öffnet die Terminal-Ansicht im Terminal) und **llmtop Web** (startet `llmtop --web --web-open` im Terminal und öffnet die Oberfläche im Browser; läuft sie schon, wird nur der Browser geöffnet; das Terminal zu schließen beendet den Server). Als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.38_all.deb
+sudo apt install ./llmtop_2.5.39_all.deb
 llmtop --version
 ```
 
@@ -206,6 +206,10 @@ verfügbaren Powerwerte weiterhin an.
 
 - mehrere DRM-GPUs bleiben sichtbar und werden über PCI-Bus-ID bzw. sysfs
   zusammengeführt
+- Schläft eine NVIDIA-Karte (Stromsparmodus, sysfs `power/runtime_status`), zeigt llmtop „schläft“
+  und ruft `nvidia-smi` nicht auf, weil das die Karte wecken würde. Ist sie untätig, pausiert die
+  Abfrage nach drei Messungen bis zu 20 s, damit sie einschlafen kann; sobald sie wieder arbeitet,
+  wird normal gemessen. Der Benchmark misst immer.
 - NVIDIA bevorzugt `nvidia-smi`; AMD nutzt amdgpu-sysfs; Intel verwendet
   bekannte i915-/xe- und generische GT-Busy-Dateien; fehlen sie (typisch bei
   Intel-iGPUs), wird die Auslastung aus der RC6-Ruhezeit (`rc6_residency_ms`)
@@ -818,7 +822,7 @@ Ohne `XDG_STATE_HOME` verwendet llmtop `~/.local/state/llmtop/`. Ist
 Variable); `hermes-collector.json` und `llmtop.log` bleiben unter
 `$XDG_STATE_HOME/llmtop/`. Dateien werden
 begrenzt, atomar und – soweit von llmtop erstellt – mit privaten Rechten
-geschrieben. Die System-Snapshot-History ist auf 500 Einträge begrenzt; die
+geschrieben. Die System-Snapshot-History erhält von der TUI höchstens einen Eintrag pro Minute (angehängt, nicht neu geschrieben) und wird beim Überschreiten von 1000 auf 500 Einträge gekürzt; die
 Run-History auf 2000 abgeschlossene Runs (jede Benchmark-Anfrage zählt einzeln). Aktive Runs verfallen nach
 90 Sekunden ohne Lebenszeichen, abgeschlossene Live-Einträge nach 10 Sekunden;
 die dauerhafte Run-History bleibt erhalten.

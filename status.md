@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.38** · Stand 22.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.39** · Stand 22.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -176,6 +176,9 @@ Detail-Overlay stehen auch dort zur Verfügung.
   Modellwechsel in Pi ohne Anfrage wird nicht gemeldet. Ein Ollama-Provider mit
   eigenem Namen gilt nur als lokal, wenn sein Modell gerade in `/api/ps` steht.
 - GPU-Auslastung ist geräteweit und nicht exklusiv Ollama zurechenbar.
+- Untätige NVIDIA-Karte: Beginnt genau in der Abfragepause (höchstens 20 s, bevor die Karte
+  einschläft) eine Last, erscheint sie erst mit der nächsten Messung. Schlafende Karten zeigen
+  keine Temperatur, Leistung und VRAM-Belegung.
 - NVIDIA-SMI und sysfs werden nacheinander als ergänzende Quellen abgefragt und über
   PCI-Bus-ID beziehungsweise Hersteller-Reihenfolge zusammengeführt. Sehr alte
   NVIDIA-Treiber ohne `pci.bus_id` können bei mehreren identischen Karten nur
