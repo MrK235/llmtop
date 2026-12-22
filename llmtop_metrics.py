@@ -1,10 +1,12 @@
 """Run-Metriken, JSONL-Historie, Collector und Open-WebUI-Integration."""
 import contextlib
+import http.client
 import hmac
 import json
 import logging
 import math
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -368,6 +370,12 @@ def normalize_run(run, final=False):
         value = valid_number(run.get(key))
         if value is not None:
             out[key] = value
+    if status == "running" and run.get("tokens_estimated") is True:
+        out["tokens_estimated"] = True  # Zwischenstand; der Abschluss trägt die Zahlen des Servers
+    # Alle Modellschritte eines Agentenlaufs; `output_tokens` ist nur die letzte Antwort (Pi).
+    agent_tokens = valid_number(run.get("agent_output_tokens"))
+    if agent_tokens is not None:
+        out["agent_output_tokens"] = agent_tokens
     compactions = valid_number(run.get("compactions"))
     if compactions is not None and float(compactions).is_integer():
         out["compactions"] = int(compactions)
@@ -627,7 +635,8 @@ def energy_metrics(run):
         return result
     incremental = energy.get("energy_incremental_j")
     result["energy_incremental_j"] = incremental if isinstance(incremental, (int, float)) else None
-    output = _token_value(run, "output_tokens")
+    # Die Energie gilt für den ganzen Lauf, also zählen die Tokens aller Modellschritte.
+    output = _token_value(run, "agent_output_tokens") or _token_value(run, "output_tokens")
     total = total_tokens(run)
     if isinstance(gross, (int, float)) and output:
         result["joule_per_output_token"] = gross / output
@@ -1427,6 +1436,15 @@ def _stream_has_first_token(item, endpoint):
     return isinstance(tool_calls, list) and bool(tool_calls)
 
 
+def _stream_text_length(item):
+    """Zeichenzahl der Modellausgabe eines Stream-Stücks (Text, Denken, Werkzeugaufrufe)."""
+    message = item.get("message") if isinstance(item.get("message"), dict) else {}
+    size = sum(len(text) for text in (message.get("content"), message.get("thinking"), item.get("response"))
+               if isinstance(text, str))
+    calls = message.get("tool_calls")
+    return size + (len(json.dumps(calls, default=str)) if isinstance(calls, list) and calls else 0)
+
+
 def final_run(run, response=None, error=None, energy=None):
     """Erzeugt aus der finalen Ollama-Antwort ein persistierbares Run-Ereignis."""
     result = dict(run)
@@ -1578,6 +1596,111 @@ class OpenAIStream:
         return [{k: v for k, v in item.items() if v is not None}]
 
 
+LIVE_UPDATE_SECONDS = 1.0
+
+
+class _TrackedConnection:
+    """Merkt sich den Socket einer urllib-Anfrage, damit ein anderer Thread sie beenden kann.
+
+    Beim Laden eines Modells und beim Verarbeiten langer Prompts sendet der Server minutenlang
+    nichts. Ein blockierter Lesezugriff endet dann nur, wenn der Socket geschlossen wird.
+    """
+
+    def __init__(self):
+        self.sock = None
+        self.aborted = False
+        tracker = self
+
+        def remember(base):
+            class Connection(base):
+                def connect(self):
+                    super().connect()
+                    tracker.sock = self.sock
+                    if tracker.aborted:
+                        tracker.abort()
+            return Connection
+
+        class Http(urllib.request.HTTPHandler):
+            def http_open(self, request):
+                return self.do_open(remember(http.client.HTTPConnection), request)
+
+        class Https(urllib.request.HTTPSHandler):
+            def https_open(self, request):
+                return self.do_open(remember(http.client.HTTPSConnection), request, context=self._context)
+
+        self._opener = urllib.request.build_opener(Http, Https)
+
+    def open(self, request, timeout):
+        return self._opener.open(request, timeout=timeout)
+
+    def abort(self):
+        self.aborted = True
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # bereits geschlossen
+
+
+class _StreamWatch:
+    """Begleitet eine laufende Anfrage: Abbruch, Zeitlimit und regelmäßige Lebenszeichen."""
+
+    def __init__(self, connection, cancel_event=None, max_seconds=None, on_tick=None):
+        self.connection, self.cancel_event, self.max_seconds = connection, cancel_event, max_seconds
+        self.on_tick = on_tick
+        self.started = time.monotonic()
+        self.reason = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="llmtop-stream-watch", daemon=True)
+
+    def _exceeded(self):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            return RunCancelled("abgebrochen")
+        if self.max_seconds is not None and time.monotonic() - self.started > self.max_seconds:
+            return TimeoutError(f"Zeitlimit von {self.max_seconds:g} s überschritten")
+        return None
+
+    def _loop(self):
+        ticked = self.started
+        while not self._stop.wait(0.2):
+            self.reason = self.reason or self._exceeded()
+            if self.reason is not None:
+                self.connection.abort()
+                return
+            if self.on_tick is not None and time.monotonic() - ticked >= LIVE_UPDATE_SECONDS:
+                ticked = time.monotonic()
+                try:
+                    self.on_tick()
+                except Exception as exc:  # die Anzeige darf die Anfrage nie stören
+                    log.debug("Live-Stand nicht geschrieben: %s", exc)
+
+    def check(self):
+        self.reason = self.reason or self._exceeded()
+        if self.reason is not None:
+            raise self.reason
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, kind, _exc, _trace):
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        if self.reason is not None and kind is not None and issubclass(kind, Exception):
+            raise self.reason from None  # der Verbindungsfehler ist nur die Folge des Abbruchs
+        return False
+
+
+def cancellable_json(request, timeout, cancel_event=None):
+    """Sendet eine Anfrage und liest JSON; `cancel_event` beendet sie auch während des Wartens."""
+    connection = _TrackedConnection()
+    with _StreamWatch(connection, cancel_event) as watch:
+        with connection.open(request, timeout) as response:
+            raw = response.read()
+        watch.check()
+    return json.loads(raw.decode("utf-8"))
+
+
 def run_ollama_request(host, endpoint, payload, use_nvidia=True, rapl_reader=None, *,
                        echo=True, source="ollama-cli", extra=None, collector=None,
                        cancel_event=None, timeout=600, max_seconds=None,
@@ -1588,7 +1711,11 @@ def run_ollama_request(host, endpoint, payload, use_nvidia=True, rapl_reader=Non
     Verhalten von `--chat`/`--generate` zu ändern: `echo` steuert die Ausgabe des
     Rohstreams, `extra` ergänzt Run-Felder (z. B. `session_id`), `collector`
     erhält Antworttext, Thinking, Tool-Calls und `done_reason` (nie in der
-    History), `cancel_event` und `max_seconds` begrenzen den Lauf.
+    History), `cancel_event` und `max_seconds` begrenzen den Lauf (auch während der
+    Server noch lädt oder den Prompt verarbeitet).
+
+    Während des Laufs steht jede Sekunde ein Zwischenstand in der Live-Datei. Seine
+    Tokenzahl ist aus dem Stream geschätzt (`tokens_estimated`), am Ende zählt der Server.
     """
     model = payload.get("model")
     if not isinstance(model, str) or not model:
@@ -1607,19 +1734,31 @@ def run_ollama_request(host, endpoint, payload, use_nvidia=True, rapl_reader=Non
                      **({"Authorization": "Bearer " + api_key} if api_key else {})),
         method="POST")
     final = None
-    first_token_seen = False
     translator = None
+    progress = {"chunks": 0, "chars": 0, "first": None}
+    live_lock, finished = threading.Lock(), threading.Event()
+
+    def write_progress():
+        first = progress["first"]
+        live = dict(run, updated_at=_utc_now())
+        if first is not None:
+            # Ein Stück enthält meist ein Token, bei Entwurfsdekodierung (Strata) mehrere.
+            live.update(output_tokens=max(progress["chunks"], progress["chars"] // 4), tokens_estimated=True,
+                        eval_duration_s=max(0.001, time.monotonic() - first))
+        with live_lock:
+            if not finished.is_set():
+                write_live_run(live)
+
     energy_monitor = EnergyMonitor(use_nvidia=use_nvidia, rapl_reader=rapl_reader).start()
+    connection = _TrackedConnection()
+    watch = _StreamWatch(connection, cancel_event, max_seconds, write_progress)
     try:
-        request_started = time.monotonic()
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        request_started = watch.started = time.monotonic()
+        with watch, connection.open(request, timeout) as response:
             if api == "openai":
                 translator = OpenAIStream(request_started)
             for raw in response:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise RunCancelled("abgebrochen")
-                if max_seconds is not None and time.monotonic() - request_started > max_seconds:
-                    raise TimeoutError(f"Zeitlimit von {max_seconds:g} s überschritten")
+                watch.check()
                 if echo:
                     sys.stdout.buffer.write(raw)
                     sys.stdout.buffer.flush()
@@ -1637,16 +1776,21 @@ def run_ollama_request(host, endpoint, payload, use_nvidia=True, rapl_reader=Non
                         _collect_stream_item(collector, item)
                     if on_chunk is not None:
                         on_chunk(item)
-                    if not first_token_seen and _stream_has_first_token(item, endpoint):
-                        first_token_seen = True
-                        run["first_token_duration_s"] = max(0.0, time.monotonic() - request_started)
-                        run["updated_at"] = _utc_now()
-                        write_live_run(run)
+                    if not item.get("done"):
+                        size = _stream_text_length(item)
+                        progress["chunks"] += 1 if size else 0
+                        progress["chars"] += size
+                    if progress["first"] is None and _stream_has_first_token(item, endpoint):
+                        progress["first"] = time.monotonic()
+                        run["first_token_duration_s"] = max(0.0, progress["first"] - request_started)
+                        write_progress()
                     if item.get("done"):
                         final = item
                         break
                 if final is not None:
                     break
+            if final is None:
+                watch.check()  # Verbindung wegen Abbruch oder Zeitlimit beendet
             if final is None and translator is not None and translator.finish and not translator.closed:
                 final = translator._final()[0]  # Strom ohne [DONE], aber mit Abschlussgrund
                 if collector is not None:
@@ -1655,15 +1799,20 @@ def run_ollama_request(host, endpoint, payload, use_nvidia=True, rapl_reader=Non
             raise ValueError("Ollama lieferte kein finales done-Objekt")
         energy = energy_monitor.stop()
         result = final_run(run, final, energy=energy)
+        with live_lock:
+            finished.set()
         if record_history:
             append_run_history(result)
         write_live_run(result)
         return result
-    except Exception as exc:
+    except BaseException as exc:  # auch Strg-C: Run abschließen und Energiemessung beenden
+        with live_lock:
+            finished.set()
         energy = energy_monitor.stop()
         result = final_run(run, error=exc, energy=energy)
-        if isinstance(exc, RunCancelled):
+        if isinstance(exc, (RunCancelled, KeyboardInterrupt)):
             result["status"] = "cancelled"
+            result["error"] = "abgebrochen"
         if record_history:
             append_run_history(result)
         write_live_run(result)

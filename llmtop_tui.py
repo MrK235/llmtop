@@ -822,7 +822,9 @@ def _draw(scr, st, host, interval):
             if used is None:
                 used = total_tokens(run)
             if used is None:
-                return "n/a"
+                output = _token_value(run, "output_tokens")
+                # Laufend: bisherige Ausgabe, aus dem Stream geschätzt
+                return f"~{compact_tokens(output)}" if output is not None and run.get("tokens_estimated") else "n/a"
             if limit is None:
                 return compact_tokens(used)
             used_text = compact_tokens(used)
@@ -836,7 +838,7 @@ def _draw(scr, st, host, interval):
             return context_table_cell(run, model)
         if column == "rate":
             rate = token_rate(run)
-            return f"{rate:.1f}" if rate is not None else "n/a"
+            return ("~" if run.get("tokens_estimated") else "") + f"{rate:.1f}" if rate is not None else "n/a"
         if column == "dauer":
             return format_duration(live_duration(run))
         if column == "prefill":

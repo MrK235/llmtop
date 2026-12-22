@@ -1199,6 +1199,10 @@ try:
             pass
 except ImportError:
     pass
+try:  # eigener Netzwerk-Namensraum: Modellcode erreicht weder Internet noch lokale Dienste
+    os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+except (AttributeError, OSError):
+    pass  # Python vor 3.12 oder vom System gesperrt: weiter ohne Netztrennung
 limit = int(sys.argv[1])
 tests = json.load(open("tests.json", encoding="utf-8"))
 def _emitter(_nonce=sys.stdin.readline().strip()):
@@ -3012,8 +3016,13 @@ def judge_answer(host, judge_model, task, answer, timeout=300.0, cancel=None, us
     backend, model = split_judge_spec(judge_model)
     if backend is not None:
         return cli_judge_answer(backend, model, task, answer, cancel=cancel, usage=usage, info=info)
-    response = _post_json(host, "/api/chat", build_judge_payload(model, task, answer),
-                          timeout=timeout)
+    request = urllib.request.Request(
+        host.rstrip("/") + "/api/chat",
+        data=json.dumps(build_judge_payload(model, task, answer)).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    response = llmtop_metrics.cancellable_json(request, timeout, cancel)
+    if not isinstance(response, dict):
+        raise ValueError("/api/chat liefert kein JSON-Objekt")
     message = response.get("message") if isinstance(response.get("message"), dict) else {}
     content = message.get("content")
     result = parse_judge(content)

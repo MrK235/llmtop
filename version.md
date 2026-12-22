@@ -17,6 +17,17 @@ Reine Dokumentationskorrekturen ändern die Version nicht.
 
 ## Changelog
 
+### 2.5.41 — 22.12.2026
+
+- Abbruch und Zeitlimit wirken sofort, auch während ein Modell lädt oder einen langen Prompt verarbeitet (bisher erst mit dem nächsten Datenpaket, im Test nach über 60 s noch nicht). Das gilt auch für Ollama-Judges.
+- `--chat`, `--generate` und Benchmark melden jede Sekunde einen Live-Stand: Ausgabe und Tok/s sind bis zum Ende geschätzt (`~`), lange Runs verschwinden nicht mehr nach 90 s aus „Aktuelle Runs“. Strg-C beendet einen Run sauber (Status abgebrochen, Exit 130) statt mit Traceback.
+- Open-WebUI-Adapter: Ereignisse gehen im Hintergrund an den Collector; ein hängender Collector bremst die Antwort nicht mehr, Abschlüsse werden bis zu dreimal versucht. Kompaktierungen im laufenden Stream zählen einfach statt doppelt. Der Speicher je Chat ist begrenzt.
+- Hermes-Plugin: Beim Prozessende werden offene Ereignisse noch übertragen (höchstens 1 s); lange Anfragen senden alle 30 s ein Lebenszeichen; Merklisten sind begrenzt. Nach dem Update einmal `--install-hermes-adapter` ausführen.
+- Pi-Adapter: meldet die Ausgabe aller Modellschritte (`agent_output_tokens`); J je 1000 Token bezieht sich damit auf den ganzen Lauf statt nur auf die letzte Antwort.
+- Strata-Gateway: Für ein bestätigt laufendes Modell entfallen die CLI-Aufrufe je Anfrage; bei neuem Key oder gewechseltem Modell wird einmal mit frischen Angaben wiederholt und jeder Fehler beantwortet. Ein beendetes Strata-Modell verschwindet sofort aus der Anzeige.
+- Weboberfläche: Downloads, „Alle aktualisieren“ und neue Varianten sind während eines Benchmarks gesperrt, umgekehrt startet kein Benchmark während eines Downloads. `--web-open` prüft, ob auf dem belegten Port wirklich llmtop läuft. Laden ohne Angabe nutzt die Verweildauer des Ollama-Servers.
+- Code-Aufgaben des Benchmarks laufen ohne Netzwerkzugriff, wo das System es erlaubt.
+
 ### 2.5.40 — 22.12.2026
 
 - Benchmark, Prompt-Cache: Prefill und TTFT werden nur noch aus Messungen ohne Cache-Treffer gebildet (`prompt_eval_cached_count` von Ollama, `cached_tokens` von Strata; sonst nur die erste Wiederholung). Strata-Anfragen beginnen mit einer zufälligen Kennung, weil Strata Prompts über Sitzungen hinweg behält. Gespeicherte Sitzungen werden beim Lesen korrigiert. Bisher zeigte Strata bei Wiederholungen rund 20 statt 450 Tok/s, Ollama bis zum 16-Fachen zu viel.

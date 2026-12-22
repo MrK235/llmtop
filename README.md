@@ -8,7 +8,7 @@
 <sub>Beispielansicht aus Version 2.2.4; Kopfzeile, Fußzeile und einige Spalten
 sehen in der aktuellen Version anders aus (siehe [TUI-Bedienung](#tui-bedienung)).</sub>
 
-> **Version 2.5.40** · Python-Anwendung aus der Standardbibliothek für Linux.
+> **Version 2.5.41** · Python-Anwendung aus der Standardbibliothek für Linux.
 
 `llmtop` zeigt den Ollama-Status, lokale CPU-/RAM-/GPU-Sensoren sowie laufende
 und abgeschlossene Modell-Runs in einer curses-TUI oder als einmaligen
@@ -62,7 +62,7 @@ Hermes sowie README und Changelog), installiert sie nach `/usr/lib/llmtop` und
 legt den Befehl `llmtop` an und trägt zwei Starter mit Symbol ins Anwendungsmenü ein: **llmtop TUI** (öffnet die Terminal-Ansicht im Terminal) und **llmtop Web** (startet `llmtop --web --web-open` im Terminal und öffnet die Oberfläche im Browser; läuft sie schon, wird nur der Browser geöffnet; das Terminal zu schließen beendet den Server). Als Abhängigkeit genügt `python3` (ab 3.9).
 
 ```bash
-sudo apt install ./llmtop_2.5.40_all.deb
+sudo apt install ./llmtop_2.5.41_all.deb
 llmtop --version
 ```
 
@@ -140,7 +140,7 @@ aus einer Datei oder mit `-` von stdin.
 | `0` | Erfolg |
 | `1` | kein Terminal für TUI oder `--setup`, `--reset-setup` ohne Bestätigung, Benchmark-Fehler |
 | `2` | ungültige Argumente sowie Fehler bei Collector, `--emit`, `--chat`/`--generate`, Adapter-Installation, Onboarding oder Logging |
-| `130` | Benchmark abgebrochen; der Teilstand ist gespeichert |
+| `130` | Benchmark oder `--chat`/`--generate` mit Strg-C abgebrochen; der Stand ist gespeichert |
 
 ## TUI-Bedienung
 
@@ -284,7 +284,9 @@ aktiver Runs läuft lokal sekündlich weiter; WebUI-Lebenszeichen aktualisieren
 sie ebenfalls jede Sekunde. Pro WebUI-Chat wird nur der neueste aktive Run
 angezeigt, sodass ein frisches Ergebnis nicht parallel als Doppelzeile stehen
 bleibt. Fehlt ein vorheriger Kontextwert, steht zu Beginn `n/a`. Es werden nur
-explizite Usage-/Kontextzähler verwendet, keine Textschätzungen. Dadurch übernimmt die History
+explizite Usage-/Kontextzähler verwendet, keine Textschätzungen. Einzige Ausnahme sind
+laufende `--chat`-, `--generate`- und Benchmark-Anfragen: Ollama und Strata melden Token
+erst am Ende, daher zeigt llmtop bis dahin eine Schätzung aus dem Stream mit `~`. Dadurch übernimmt die History
 den letzten verfügbaren Live-Stand. Fehlen Providerwerte, zeigt llmtop `n/a`
 statt einer Schätzung. Die TTFT wird beim ersten inhaltlichen Stream-Delta
 gemessen; die Prefill-Dauer wird nur aus echten Providerwerten übernommen.
@@ -338,8 +340,8 @@ in die Felder, die danach frei änderbar sind.
 | `schnelltest` | nur Rechnen, JSON, Werkzeug | Funktionsprüfung in unter einer Minute je Modell |
 
 Beispiel: `llmtop --bench --bench-models qwen3.5:4b --bench-preset mit-denken`.
-Bei Temperatur 0 mit festem Seed sind die Antworten reproduzierbar; Wiederholungen
-mitteln dann nur Tok/s, TTFT und Energie. Für Qualitätsstreuung braucht es
+Bei Temperatur 0 mit festem Seed sind die Antworten mit Ollama in der Regel reproduzierbar;
+Wiederholungen mitteln dann nur Tok/s und Energie. Strata antwortet auch dann nicht immer gleich. Für Qualitätsstreuung braucht es
 `streuung` (Temperatur > 0 ohne Seed).
 
 ### Aufgaben und Fairness
@@ -868,8 +870,9 @@ sie sperren gleichzeitige Schreibzugriffe mehrerer llmtop-Prozesse (`fcntl.flock
   Benchmarks; Thinking-Modelle können ihr Ausgabelimit beim Nachdenken
   aufbrauchen und erhalten dann 0 Punkte. Ein Judge ist selbst ein Modell und
   kann irren; ein CLI-Judge (`codex`) ist extern, nicht auf Temperatur 0 festlegbar
-  und verbraucht Kontingent des CLI-Tarifs. Die Code-Sandbox begrenzt Ressourcen, isoliert aber weder Netzwerk
-  noch Dateisystem.
+  und verbraucht Kontingent des CLI-Tarifs. Die Code-Sandbox begrenzt Ressourcen und
+  trennt das Netzwerk ab, wo das System es erlaubt (Python ab 3.12 und freie Benutzer-Namensräume);
+  das Dateisystem isoliert sie nicht.
 - Der Datenbank-Fallback für Open WebUI ergänzt nur eindeutig zuordenbare Werte.
 
 ## Projektstruktur

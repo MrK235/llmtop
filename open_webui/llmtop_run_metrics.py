@@ -1,7 +1,7 @@
 """
 title: llmtop Run Metrics
 author: llmtop
-version: 2.2.16
+version: 2.5.41
 required_open_webui_version: 0.12.3
 description: Meldet datensparsame Provider-Runmetriken an den lokalen llmtop-Collector.
 """
@@ -9,6 +9,7 @@ description: Meldet datensparsame Provider-Runmetriken an den lokalen llmtop-Col
 import asyncio
 import hashlib
 import json
+import math
 import os
 import time
 import urllib.error
@@ -36,7 +37,12 @@ def utc_now() -> str:
 
 
 def number(value: Any) -> Optional[float]:
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return value if math.isfinite(value) and value >= 0 else None
+    except OverflowError:
+        return None
 
 
 def _context_usage(value: Any) -> Optional[float]:
@@ -235,6 +241,14 @@ def _consume_compaction_metrics(run: dict, metrics: dict) -> int:
     return delta
 
 
+FINAL_EVENTS = ("completed", "cancelled", "error")
+OUTBOX_LIMIT = 64       # Ereignisse, die auf den Collector warten dürfen
+COLLECTOR_PAUSE = 10.0  # Sekunden ohne Live-Ereignisse nach einem Sendefehler
+FINAL_ATTEMPTS = 3      # so oft wird ein Abschluss versucht
+RETRY_SECONDS = 2.0
+CONTEXT_LIMIT = 500     # so viele Chats behalten ihren letzten Kontextstand
+
+
 class Filter:
     class Valves(BaseModel):
         priority: int = 0
@@ -251,6 +265,16 @@ class Filter:
         self._completed_runs: dict[str, tuple[dict, float]] = {}
         self._session_context: dict[str, float] = {}
         self._lock = asyncio.Lock()
+        self._outbox: deque[list] = deque()  # [Ereignis, Versuche]
+        self._sender: Optional[asyncio.Task] = None
+        self._paused_until = 0.0
+
+    def _remember_context(self, key: str, tokens: float) -> None:
+        """Merkt den letzten Kontext eines Chats; die ältesten Einträge fallen heraus."""
+        self._session_context.pop(key, None)
+        self._session_context[key] = tokens
+        while len(self._session_context) > CONTEXT_LIMIT:
+            self._session_context.pop(next(iter(self._session_context)))
 
     def _provider(self, model: Optional[dict]) -> Optional[str]:
         """Liefert nur vorhandene, kurze Provider-Metadaten ohne Chatinhalte."""
@@ -322,9 +346,9 @@ class Filter:
             key: item for key, item in self._completed_runs.items() if item[1] >= cutoff
         }
 
-    def _send_sync(self, event: dict) -> None:
+    def _send_sync(self, event: dict) -> bool:
         if not self.valves.collector_token or not self.valves.collector_url:
-            return
+            return True
         request = urllib.request.Request(
             self.valves.collector_url.rstrip("/") + "/v1/runs/open-webui",
             data=json.dumps(event, separators=(",", ":")).encode("utf-8"),
@@ -337,17 +361,40 @@ class Filter:
         try:
             with urllib.request.urlopen(request, timeout=max(0.05, self.valves.timeout_seconds)) as response:
                 response.read(1)
+            return True
+        except urllib.error.HTTPError:
+            return True  # der Collector lebt und hat das Ereignis abgelehnt
         except (OSError, urllib.error.URLError, ValueError):
-            pass
+            return False
 
     async def _send(self, event: dict) -> None:
-        try:
-            await asyncio.wait_for(
-                asyncio.to_thread(self._send_sync, event),
-                timeout=max(0.1, self.valves.timeout_seconds + 0.2),
-            )
-        except (asyncio.TimeoutError, OSError):
-            pass
+        """Stellt ein Ereignis zum Senden bereit, ohne die Antwort des Modells aufzuhalten.
+
+        Eine einzige Hintergrundaufgabe sendet in Reihenfolge. Antwortet der Collector nicht,
+        entfallen Zwischenstände für einige Sekunden; Abschlüsse werden weiter versucht.
+        """
+        if event.get("event") not in FINAL_EVENTS and time.monotonic() < self._paused_until:
+            return
+        if len(self._outbox) >= OUTBOX_LIMIT:
+            old = next((item for item in self._outbox if item[0].get("event") not in FINAL_EVENTS), self._outbox[0])
+            self._outbox.remove(old)
+        self._outbox.append([event, 0])
+        sender, loop = self._sender, asyncio.get_running_loop()
+        if sender is None or sender.done() or sender.get_loop() is not loop:
+            self._sender = loop.create_task(self._drain())
+
+    async def _drain(self) -> None:
+        while self._outbox:
+            item = self._outbox.popleft()
+            if await asyncio.to_thread(self._send_sync, item[0]):
+                self._paused_until = 0.0
+                continue
+            self._paused_until = time.monotonic() + COLLECTOR_PAUSE
+            self._outbox = deque(entry for entry in self._outbox if entry[0].get("event") in FINAL_EVENTS)
+            item[1] += 1
+            if item[0].get("event") in FINAL_EVENTS and item[1] < FINAL_ATTEMPTS:
+                self._outbox.appendleft(item)
+                await asyncio.sleep(RETRY_SECONDS)
 
     async def request(
         self,
@@ -514,14 +561,14 @@ class Filter:
             0.0, time.monotonic() - run.get("started_mono", time.monotonic())))
         changed = {key: value for key, value in metrics.items() if run.get(key) != value}
         if delta:
-            changed["compactions"] = run.get("compactions", 0) + delta
+            changed["compactions"] = run["compactions"]  # `_consume_…` hat bereits hochgezählt
         if not changed:
             return
         run.update(changed)
         if "context_tokens" in changed:
             context_key = self._context_key(run)
             if context_key:
-                self._session_context[context_key] = run["context_tokens"]
+                self._remember_context(context_key, run["context_tokens"])
         now = utc_now()
         await self._send({
             "schema": 2, "event": "updated", "run_id": run["run_id"],
@@ -590,7 +637,7 @@ class Filter:
         metrics.setdefault("total_duration_s", max(
             0.0, time.monotonic() - run.get("started_mono", time.monotonic())))
         if context_key and run.get("context_tokens") is not None:
-            self._session_context[context_key] = run["context_tokens"]
+            self._remember_context(context_key, run["context_tokens"])
         now = utc_now()
         event = {
             "schema": 2,

@@ -3969,8 +3969,11 @@ def test_web_open_browser_and_running_server():
     original = llmtop_web._open_browser
     llmtop_web._open_browser = opened.append
     try:
-        blocker = ThreadingHTTPServer(('127.0.0.1', 0), BaseHTTPRequestHandler)  # belegt den Port
-        port = blocker.server_address[1]
+        app = llmtop_web.WebApp('http://127.0.0.1:1', 'test', False, '127.0.0.1', 0,
+                                bench=llmtop_web.WebBench('http://127.0.0.1:1', False))
+        blocker = llmtop.QuietHTTPServer(('127.0.0.1', 0), llmtop_web.make_handler(app))  # belegt den Port
+        app.port = port = blocker.server_address[1]
+        threading.Thread(target=blocker.serve_forever, daemon=True).start()
         out = io.StringIO()
         assert llmtop_web.serve('http://127.0.0.1:1', 'test', '127.0.0.1', port, use_nvidia=False,
                                 out=out, open_browser=True) == 0  # läuft bereits: nur Browser öffnen
@@ -3981,7 +3984,22 @@ def test_web_open_browser_and_running_server():
             pass  # ohne --web-open bleibt der Fehler wie bisher
         else:
             raise AssertionError('belegter Port ohne open_browser muss scheitern')
+        blocker.shutdown()
         blocker.server_close()
+        # Fremder Dienst auf dem Port: nicht behaupten, llmtop laufe bereits
+        foreign = llmtop.QuietHTTPServer(('127.0.0.1', 0), type('Fremd', (BaseHTTPRequestHandler,), {
+            'log_message': lambda *_args: None}))
+        threading.Thread(target=foreign.serve_forever, daemon=True).start()
+        try:
+            llmtop_web.serve('http://127.0.0.1:1', 'test', '127.0.0.1', foreign.server_address[1], use_nvidia=False,
+                             out=io.StringIO(), open_browser=True)
+        except OSError:
+            assert len(opened) == 1
+        else:
+            raise AssertionError('fremder Dienst als llmtop erkannt')
+        finally:
+            foreign.shutdown()
+            foreign.server_close()
         started = {}
 
         def ready(app, server):
@@ -5093,6 +5111,217 @@ def test_once_shows_strata_models_and_local_time():
         llmtop_strata.collect_strata = saved[0]
         os.environ.pop('TZ', None) if saved[1] is None else os.environ.__setitem__('TZ', saved[1])
         time.tzset()
+
+
+# ------------------------------------------------------- Review 2.5.37: Runs, Adapter, Abbruch --
+
+@contextlib.contextmanager
+def _slow_ollama(before=0.0, chunks=(), pause=0.0):
+    """Server, der vor den Kopfzeilen (`before`) und zwischen den Stücken (`pause`) wartet."""
+    release = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            release.wait(before)
+            self.send_response(200)
+            self.end_headers()
+            for chunk in chunks:
+                self.wfile.write(json.dumps(chunk).encode() + b'\n')
+                self.wfile.flush()
+                release.wait(pause)
+    server = llmtop.QuietHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f'http://127.0.0.1:{server.server_address[1]}'
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+
+
+def _piece(text):
+    return {'message': {'role': 'assistant', 'content': text}, 'done': False}
+
+
+def test_cancel_and_time_limit_work_before_the_first_byte():
+    payload = {'model': 'm', 'messages': []}
+    with _bench_environment(), _slow_ollama(before=20.0) as url:
+        for kwargs, expected in (({'max_seconds': 0.5}, TimeoutError), ({}, llmtop.RunCancelled)):
+            cancel = threading.Event()
+            if not kwargs:
+                threading.Timer(0.5, cancel.set).start()
+            started = time.monotonic()
+            try:
+                llmtop.run_ollama_request(url, '/api/chat', payload, use_nvidia=False, echo=False, source='bench',
+                                          cancel_event=cancel, **kwargs)
+                raise AssertionError('kein Abbruch')
+            except expected:
+                assert time.monotonic() - started < 3.0
+        assert [r['status'] for r in llmtop.load_run_history()] == ['cancelled', 'error']
+        cancel = threading.Event()
+        threading.Timer(0.4, cancel.set).start()
+        started = time.monotonic()
+        try:  # auch ein wartender Judge lässt sich abbrechen
+            llmtop_bench.judge_answer(url, 'judge', llmtop_bench.SUITE[0], 'x', cancel=cancel)
+            raise AssertionError('kein Abbruch')
+        except llmtop.RunCancelled:
+            assert time.monotonic() - started < 3.0
+
+
+def test_running_requests_show_estimated_live_tokens():
+    chunks = [_piece('abcd')] * 12 + [{'done': True, 'eval_count': 99, 'prompt_eval_count': 7, 'eval_duration': 10 ** 9}]
+    seen = []
+    with _bench_environment(), _slow_ollama(chunks=chunks, pause=0.15) as url:
+        worker = threading.Thread(target=lambda: llmtop.run_ollama_request(
+            url, '/api/chat', {'model': 'm', 'messages': []}, use_nvidia=False, echo=False, source='bench'))
+        worker.start()
+        while worker.is_alive():
+            seen += [r for r in llmtop.load_run_events() if r['status'] == 'running' and r.get('tokens_estimated')]
+            time.sleep(0.1)
+        worker.join()
+        live = [r['output_tokens'] for r in seen]
+        assert live and live == sorted(live) and 2 <= live[-1] <= 12 and llmtop.token_rate(seen[-1]) > 0
+        final = llmtop.load_run_events()[0]
+        assert final['output_tokens'] == 99 and 'tokens_estimated' not in final
+        assert 'tokens_estimated' not in llmtop.load_run_history()[0]
+
+
+def test_ctrl_c_finishes_the_direct_run():
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+    original = llmtop._TrackedConnection.open
+    llmtop._TrackedConnection.open = interrupt
+    try:
+        with _isolated_state():
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = llmtop_cli.main(['--host', 'http://127.0.0.1:9', '--no-nvidia', '--chat', '{"model":"m","messages":[]}'])
+            assert code == 130 and 'abgebrochen' in err.getvalue()
+            assert llmtop.load_run_events()[0]['status'] == 'cancelled'
+    finally:
+        llmtop._TrackedConnection.open = original
+
+
+def test_agent_energy_uses_tokens_of_all_turns():
+    run = llmtop.normalize_run({'schema': 2, 'event': 'completed', 'source': 'pi', 'run_id': 'r', 'model': 'm',
+                                'prompt_tokens': 5, 'output_tokens': 100, 'agent_output_tokens': 1000,
+                                'energy': {'energy_j': 2000.0}})
+    assert llmtop.energy_metrics(run)['joule_per_1000_output_tokens'] == 2000.0
+    run.pop('agent_output_tokens')
+    assert llmtop.energy_metrics(run)['joule_per_1000_output_tokens'] == 20000.0
+
+
+def test_gateway_skips_cli_calls_for_the_confirmed_model():
+    with _strata_world() as world:
+        control = llmtop_strata.StrataControl()
+        _gateway_state, server, base = _gateway(control)
+        calls = []
+        original = control.cli.call
+        control.cli.call = lambda *a, **k: (calls.append(a), original(*a, **k))[1]
+        chat = {'model': 'alpha-128k', 'messages': [{'role': 'user', 'content': 'x'}], 'stream': False}
+        try:
+            assert _http(base + '/v1/chat/completions', chat)[0] == 200
+            first = len(calls)
+            assert first > 0 and _http(base + '/v1/chat/completions', chat)[0] == 200 and len(calls) == first
+            # Anderes Modell und neuer Key: wieder vollständig prüfen, die Anfrage gelingt trotzdem.
+            assert _http(base + '/v1/chat/completions', dict(chat, model='beta-64k'))[0] == 200
+            assert len(calls) > first and world['running']() == 'beta-64k'
+            control.api_key = 'veraltet'
+            assert _http(base + '/v1/chat/completions', dict(chat, model='beta-64k'))[0] == 200
+            assert _gateway_state.active == 0
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_stopped_strata_model_disappears_at_once():
+    with _strata_world() as world:
+        llmtop_strata._live.update(status=(0.0, []), presets=(0.0, []))
+        assert len(llmtop_strata.collect_strata()['models']) == 1
+        world['mock'].server.shutdown()
+        world['mock'].server.server_close()
+        assert llmtop_strata.collect_strata()['models'] == []  # der CLI-Status im Speicher sagt noch „ready“
+        llmtop_strata._live.update(status=(0.0, []), presets=(0.0, []))
+        world['mock'].server = ThreadingHTTPServer(('127.0.0.1', 0), BaseHTTPRequestHandler)  # für das Aufräumen
+        threading.Thread(target=world['mock'].server.serve_forever, daemon=True).start()
+
+
+def test_downloads_and_benchmark_exclude_each_other():
+    busy = {'value': True}
+    admin = llmtop_web.OllamaAdmin('http://127.0.0.1:9', busy=lambda: busy['value'])
+    for action in (lambda: admin.pull('m:1b'), admin.update_all, lambda: admin.create('n:1b', 'm:1b', {'top_k': 1})):
+        try:
+            action()
+            raise AssertionError('während des Benchmarks erlaubt')
+        except RuntimeError as exc:
+            assert 'gesperrt' in str(exc)
+    assert not admin.busy_pulling()
+    admin._new_job('m:1b')
+    assert admin.busy_pulling()
+
+
+def test_model_code_has_no_network():
+    if not hasattr(os, 'unshare'):
+        return
+    pid = os.fork()
+    if pid == 0:  # Vorprüfung im Kindprozess: manche Systeme sperren Namensräume
+        try:
+            os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+            os._exit(0)
+        except OSError:
+            os._exit(1)
+    if os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]):
+        return
+    with socket.create_server(('127.0.0.1', 0)) as listener:
+        code = ('import socket\ndef f():\n    try:\n        socket.create_connection(("127.0.0.1", %d), 1)\n'
+                '        return "offen"\n    except OSError:\n        return "zu"\n' % listener.getsockname()[1])
+        assert llmtop_bench.run_python_tests(code, [['f()', "'zu'"]])['passed'] == 1
+
+
+def _hermes_plugin():
+    import importlib.util
+    path = Path(llmtop_adapters.__file__).with_name('hermes') / 'llmtop-hermes-metrics' / '__init__.py'
+    spec = importlib.util.spec_from_file_location('llmtop_hermes_test', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_hermes_plugin_flushes_at_exit_and_keeps_long_runs_alive():
+    plugin, sent = _hermes_plugin(), []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    def urlopen(request, timeout=None):
+        time.sleep(0.05)
+        sent.append(json.loads(request.data)['event'])
+        return Response()
+    original = plugin.urllib.request.urlopen
+    plugin.urllib.request.urlopen = urlopen
+    plugin._state = lambda: ('http://collector', 't')
+    plugin._HEARTBEAT_SECONDS = 0.2
+    try:
+        ids = {'session_id': 's', 'task_id': 't', 'turn_id': 'u', 'model': 'm'}
+        plugin._start_main(**ids)
+        time.sleep(0.6)
+        assert sent[0] == 'started' and 'updated' in sent  # Lebenszeichen ohne neues Ereignis
+        plugin._post_main(**ids)
+        plugin._flush()
+        assert sent[-1] == 'completed'
+        for number in range(plugin._MEMORY_LIMIT + 50):
+            plugin._remember(plugin._finished, number)
+        assert len(plugin._finished) == plugin._MEMORY_LIMIT
+    finally:
+        plugin.urllib.request.urlopen = original
 
 
 def run_all():

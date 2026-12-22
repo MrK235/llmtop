@@ -1,4 +1,4 @@
-/* llmtop 2.5.4 – globale Pi-Erweiterung für datensparsame Run-Metriken.
+/* llmtop 2.5.41 – globale Pi-Erweiterung für datensparsame Run-Metriken.
  * Installation: nach ~/.pi/agent/extensions/ kopieren und Pi neu starten oder /reload.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -14,6 +14,8 @@ type Run = {
   started_at: string;
   session_id?: string;
   context_limit?: number;
+  // Ausgabe aller Modellturns; output_tokens zeigt nur die letzte Antwort.
+  agent_output_tokens?: number;
   metrics: Record<string, number>;
   context_reader?: () => number | undefined;
   last_progress_at?: number;
@@ -331,6 +333,8 @@ export default function (pi: ExtensionAPI) {
     // die sichtbare Abschlussantwort, nicht ein interner Tool-Folgeturn.
     const metrics = usageMetrics(event?.message);
     if (Object.keys(metrics).length) active.metrics = { ...active.metrics, ...metrics };
+    // Die Energie wird über den ganzen Lauf gemessen und braucht die Tokens aller Turns.
+    if (metrics.output_tokens) active.agent_output_tokens = (active.agent_output_tokens || 0) + metrics.output_tokens;
     progress(active, true);
   });
 

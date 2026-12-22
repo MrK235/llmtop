@@ -619,6 +619,8 @@ def collect_strata():
                 port = 0
             pids = _with_descendants(_listener_pids(port, table) if port else set(), table)
             pids |= _with_descendants(engines, table)
+            if entry["ready"] and not pids and port and not _listening_inodes(port):
+                continue  # gerade beendet; der Zwischenspeicher des CLI-Status weiß es noch nicht
             preset = presets.get(entry["name"]) or {}
             ram, vram = (_process_ram(pids), _process_vram(pids)) if pids else (None, None)
             context = (_context_tokens(_cmdline_option(pids, "--max-context")) or _context_tokens(preset.get("context")))
@@ -673,6 +675,18 @@ class Gateway:
         self.cond = threading.Condition()
         self.active = 0
         self.switching = False
+        self._confirmed = None  # (Modell, Name am Server, Zeitpunkt) der letzten erfolgreichen Anfrage
+
+    CONFIRMED_SECONDS = 60.0
+
+    def confirm(self, model, served):
+        """Eine Antwort kam an: `model` läuft. Bis zum Ablauf entfallen die CLI-Abfragen."""
+        with self.cond:
+            self._confirmed = (model, served, time.monotonic())
+
+    def forget(self):
+        with self.cond:
+            self._confirmed = None
 
     def acquire(self, model, on_wait=None):
         """Reserviert einen Platz für eine Anfrage an `model`; wechselt bei Bedarf das Strata-Modell.
@@ -680,11 +694,19 @@ class Gateway:
         Rückgabe: Modellname am Server. Wirft StrataError, wenn das Modell nicht startbar ist.
         Der Wechsel läuft außerhalb der Sperre, damit wartende Anfragen weiter Lebenszeichen senden.
         """
+        known = self._confirmed
+        if known and (known[0] != model or time.monotonic() - known[2] >= self.CONFIRMED_SECONDS
+                      or known[1] not in [m["id"] for m in self.control.served()]):
+            known = None  # der Server selbst bestätigt sein Modell in Millisekunden, das CLI braucht länger
         with self.cond:
             while self.switching:
                 self.cond.wait(1.0)
                 if on_wait:
                     on_wait()
+            if known and known == self._confirmed:
+                self.active += 1
+                return known[1]
+            self._confirmed = None
             entry = next((m for m in self.control.models() if m["id"] == model), None)
             swap = entry is not None and not entry["running"]
             if swap:
@@ -817,30 +839,36 @@ def make_gateway_handler(gateway, key):
                 except OSError:
                     pass
 
-            try:
-                served = gateway.acquire(body["model"], on_wait=keep_alive)
-            except StrataError as exc:
-                self._fail(opened["value"], 404 if "Unbekannt" in str(exc) else 503, str(exc))
-                return
-            try:
-                payload = json.dumps(dict(body, model=served)).encode("utf-8")
-                upstream = urllib.request.Request(
-                    control.host + _v1(path), data=payload, method="POST",
-                    headers={"Content-Type": "application/json",
-                             **({"Authorization": "Bearer " + control.api_key} if control.api_key else {})})
+            response = None
+            for attempt in (1, 2):
                 try:
-                    response = urllib.request.urlopen(upstream, timeout=600)
+                    served = gateway.acquire(body["model"], on_wait=keep_alive)
+                except StrataError as exc:
+                    self._fail(opened["value"], 404 if "Unbekannt" in str(exc) else 503, str(exc))
+                    return
+                try:
+                    response = self._upstream(path, dict(body, model=served))
+                    break
                 except urllib.error.HTTPError as exc:
-                    if exc.code == 401 and control.refresh_key():
-                        upstream.headers["Authorization"] = "Bearer " + control.api_key
-                        response = urllib.request.urlopen(upstream, timeout=600)
-                    else:
-                        data = exc.read()
-                        self._fail(opened["value"], exc.code, data.decode("utf-8", "replace")[:300])
-                        return
+                    gateway.release()
+                    gateway.forget()
+                    # Neuer Key oder inzwischen anderes Modell: einmal mit frischen Angaben wiederholen.
+                    if attempt == 1 and exc.code in (401, 404):
+                        if exc.code == 401:
+                            control.refresh_key()
+                        continue
+                    data = exc.read()
+                    self._fail(opened["value"], exc.code, data.decode("utf-8", "replace")[:300])
+                    return
                 except (urllib.error.URLError, OSError) as exc:
+                    gateway.release()
+                    gateway.forget()
+                    if attempt == 1:
+                        continue
                     self._fail(opened["value"], 502, f"Strata nicht erreichbar: {exc}")
                     return
+            try:
+                gateway.confirm(body["model"], served)
                 with response:
                     if not opened["value"]:
                         self.send_response(response.status)
@@ -859,6 +887,13 @@ def make_gateway_handler(gateway, key):
                         pass  # Client hat getrennt; die Verbindung zu Strata endet mit `with`
             finally:
                 gateway.release()
+
+        def _upstream(self, path, body):
+            request = urllib.request.Request(
+                control.host + _v1(path), data=json.dumps(body).encode("utf-8"), method="POST",
+                headers={"Content-Type": "application/json",
+                         **({"Authorization": "Bearer " + control.api_key} if control.api_key else {})})
+            return urllib.request.urlopen(request, timeout=600)
 
         def _fail(self, opened, status, message):
             if opened:  # Kopf schon gesendet: Fehler als SSE-Ereignis, dann Ende

@@ -5,9 +5,11 @@ sessions, credentials, prompts, responses, tool names, URLs or provider error te
 """
 from __future__ import annotations
 
-import copy
+import atexit
+import collections
 import json
 import logging
+import math
 import os
 import queue
 import threading
@@ -20,18 +22,30 @@ import uuid
 log = logging.getLogger(__name__)
 
 _QUEUE_LIMIT = 256
+_MEMORY_LIMIT = 2048
+_HEARTBEAT_SECONDS = 30.0  # Lebenszeichen langer Anfragen; der Collector vergisst Runs nach 90 s
+_EXIT_WAIT_SECONDS = 1.0   # so lange wartet das Prozessende höchstens auf offene Ereignisse
 _MAX_TEXT = 120
 _FINAL = {"completed", "error", "cancelled"}
 _PLATFORMS = {"cli", "tui", "gateway", "telegram", "cron", "acp", "webhook"}
 
 _lock = threading.RLock()
 _runs = {}
-_finished = set()
-_closed_keys = set()
-_lineages = {}
+_finished = collections.OrderedDict()     # Run-IDs, begrenzt auf _MEMORY_LIMIT
+_closed_keys = collections.OrderedDict()
+_lineages = collections.OrderedDict()
 _queue = queue.Queue(maxsize=_QUEUE_LIMIT)
 _pending_finals = {}
 _worker = None
+_sending = threading.Event()  # gesetzt, solange der Worker ein Ereignis überträgt
+
+
+def _remember(store, key, value=True):
+    """Nimmt einen Eintrag auf und verwirft die ältesten über der Grenze."""
+    store[key] = value
+    store.move_to_end(key)
+    while len(store) > _MEMORY_LIMIT:
+        store.popitem(last=False)
 
 
 def _text(value, default=""):
@@ -41,7 +55,12 @@ def _text(value, default=""):
 
 
 def _number(value):
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return value if math.isfinite(value) and value >= 0 else None
+    except OverflowError:
+        return None
 
 
 def _int(value):
@@ -183,8 +202,27 @@ def _ensure_worker():
     global _worker
     with _lock:
         if _worker is None or not _worker.is_alive():
+            atexit.unregister(_flush)
+            atexit.register(_flush)  # kurze CLI-Aufrufe enden sonst vor dem Abschlussereignis
             _worker = threading.Thread(target=_worker_loop, name="llmtop-hermes", daemon=True)
             _worker.start()
+
+
+def _flush(timeout=_EXIT_WAIT_SECONDS):
+    """Wartet beim Prozessende kurz, bis alle Ereignisse übertragen sind."""
+    deadline = _now() + timeout
+    while _now() < deadline:
+        with _lock:
+            waiting = bool(_pending_finals)
+        if not waiting and not _queue.unfinished_tasks and not _sending.is_set():
+            return
+        time.sleep(0.01)
+
+
+def _heartbeats():
+    """Aktive Runs als `updated`, damit lange Anfragen beim Collector sichtbar bleiben."""
+    with _lock:
+        return [_safe_event(run, "updated") for run in _runs.values()]
 
 
 def _worker_loop():
@@ -194,9 +232,15 @@ def _worker_loop():
             with _lock:
                 event = next(iter(_pending_finals.values()), None)
                 if event is not None:
+                    _sending.set()
                     _pending_finals.pop(event.get("run_id"), None)
             if event is None:
-                event, _final = _queue.get()
+                try:
+                    event, _final = _queue.get(timeout=_HEARTBEAT_SECONDS)
+                except queue.Empty:
+                    for beat in _heartbeats():
+                        _enqueue(beat)
+                    continue
                 from_queue = True
             config = _state()
             if config:
@@ -214,6 +258,7 @@ def _worker_loop():
         except Exception:
             log.debug("llmtop Hermes worker failed", exc_info=True)
         finally:
+            _sending.clear()
             if from_queue:
                 try:
                     _queue.task_done()
@@ -225,7 +270,7 @@ def _new_run(kind, kwargs, *, parent_session_id="", activity=""):
     session, task, turn = _identity(kwargs)
     session = session or _text(kwargs.get("child_session_id")) or "unknown"
     lineage = _text(kwargs.get("lineage_id")) or _lineages.get(session) or session
-    _lineages[session] = lineage
+    _remember(_lineages, session, lineage)
     run = {
         "run_id": str(uuid.uuid4()),
         "session_id": session,
@@ -363,10 +408,8 @@ def _finish(key, run, status="completed"):
         status = status if status in _FINAL else "error"
         run["status"] = status
         run["finished_at"] = _iso()
-        _finished.add(run.get("run_id"))
-        _closed_keys.add(key)
-        if len(_closed_keys) > 2048:
-            _closed_keys.pop()
+        _remember(_finished, run.get("run_id"))
+        _remember(_closed_keys, key)
         _runs.pop(key, None)
         event = _safe_event(run, status)
     _enqueue(event, final=True)
@@ -468,7 +511,7 @@ def _compaction(**kwargs):
     prior_session = _text(kwargs.get("previous_session_id") or kwargs.get("old_session_id"))
     lineage = (_lineages.get(prior_session) if prior_session else None) or _lineages.get(session) or session
     if session:
-        _lineages[session] = lineage
+        _remember(_lineages, session, lineage)
     run["session_id"] = session or run["session_id"]
     run["lineage_id"] = lineage or run["lineage_id"]
     key = ("maintenance", run["run_id"])

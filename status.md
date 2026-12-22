@@ -1,6 +1,6 @@
 # status.md — llmtop
 
-**Version 2.5.40** · Stand 22.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
+**Version 2.5.41** · Stand 22.12.2026 · Diese Datei beschreibt nur den aktuellen Stand und die bekannten Grenzen; der Änderungsverlauf steht ausschließlich in `version.md`.
 
 ## Aktueller Stand
 
@@ -103,9 +103,9 @@ Aktive Run-Metriken können über einen token-geschützten lokalen HTTP-Collecto
 dedupliziert finale Einträge nach Quelle und Run-ID und zeigt die Quelle in TUI
 und Historie. Schema-1-JSONL bleibt als `legacy` lesbar. Zusätzlich instrumentieren `--chat` und `--generate` eigene direkte
 Ollama-Aufrufe ohne Reverse Proxy und schreiben einen finalen Run pro Aufruf in
-eine getrennte, begrenzte JSONL-Historie. Während des Streamings sind keine
-Ollama-Tokenmetriken verfügbar; sie werden erst aus dem finalen `done`-Objekt
-gespeichert. Gleichzeitige Schreibzugriffe mehrerer llmtop-Prozesse auf
+eine getrennte, begrenzte JSONL-Historie. Während des Streamings steht
+jede Sekunde ein aus dem Stream geschätzter Zwischenstand (`~`) in der Live-Datei; die
+gespeicherten Tokenmetriken stammen aus dem finalen `done`-Objekt. Gleichzeitige Schreibzugriffe mehrerer llmtop-Prozesse auf
 `run.jsonl`, `runs.jsonl` und `bench.jsonl` werden per `fcntl.flock` serialisiert.
 Für die TUI gilt eine Mindestgröße von 40×18. Unter 26 Zeilen verwendet sie eine
 kompakte, überlappungsfreie Darstellung mit System- und GPU-Kernwerten,
@@ -159,8 +159,8 @@ Detail-Overlay stehen auch dort zur Verfügung.
   `codex login status`, ältere CLIs ohne diesen Befehl gelten als „Anmeldung unbekannt“.
   Weitere Agent-CLIs (Pi, Claude Code) sind nicht angebunden; das Claude-Code-Login der
   Desktop-App ist für eine eigenständige Binary nicht nutzbar.
-  Die Code-Sandbox (`-I -S`, Ressourcenlimits) isoliert weder Netzwerk noch
-  Dateisystem; gezielt manipulierender Modellcode kann sein Testergebnis im selben
+  Die Code-Sandbox (`-I -S`, Ressourcenlimits) trennt das Netzwerk nur ab Python 3.12 und
+  bei erlaubten Benutzer-Namensräumen und isoliert das Dateisystem nicht; gezielt manipulierender Modellcode kann sein Testergebnis im selben
   Prozess weiterhin beeinflussen (höchstens bis zur vollen Punktzahl der Aufgabe); `--bench-no-exec` schaltet die Ausführung ab. Die Energiemessung
   startet je Anfrage einen eigenen Sampler und ist bei sehr kurzen Antworten
   ungenau; Wiederholungen mit `--bench-repeat` mitteln das. Jede Aufgabe belegt
@@ -181,6 +181,8 @@ Detail-Overlay stehen auch dort zur Verfügung.
   Wiederholungen nötig.
 - Ist die Speichermeldung von Ollama unplausibel, ist die Gesamtgröße aus der Modelldatei geschätzt
   (ohne Kontext); der VRAM-Anteil ist dann ein Näherungswert.
+- Live-Token von `--chat`, `--generate` und Benchmark sind geschätzt (Zahl der Stream-Stücke, mindestens
+  ein Token je vier Zeichen) und können vor allem bei Strata deutlich abweichen.
 - Untätige NVIDIA-Karte: Beginnt genau in der Abfragepause (höchstens 20 s, bevor die Karte
   einschläft) eine Last, erscheint sie erst mit der nächsten Messung. Schlafende Karten zeigen
   keine Temperatur, Leistung und VRAM-Belegung.

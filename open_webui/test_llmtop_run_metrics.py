@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import pathlib
+import time
 
 
 PATH = pathlib.Path(__file__).with_name("llmtop_run_metrics.py")
@@ -178,7 +179,60 @@ async def exercise():
     assert len([event for event in compaction_sent if event["event"] == "completed"]) == 2
 
 
+async def exercise_compaction_during_stream():
+    adapter, sent = MODULE.Filter(), []
+
+    async def capture(event):
+        sent.append(event)
+
+    adapter._send = capture
+    model, metadata = {"owned_by": "ollama"}, {"chat_id": "c"}
+    await adapter.request({"model": "m"}, metadata, model)
+    await adapter.stream({"model": "m", "type": "context_compaction", "data": {
+        "action": "context_compaction", "done": True, "id": "k1"}}, metadata, model)
+    await adapter.stream({"model": "m", "done": True, "eval_count": 3}, metadata, model)
+    assert [event.get("compactions") for event in sent] == [0, 1, 1]
+
+
+async def exercise_unreachable_collector():
+    """Ein hängender Collector hält die Antwort nicht auf; Abschlüsse kommen später an."""
+    adapter, attempts, alive = MODULE.Filter(), [], {"value": False}
+    adapter.valves.collector_token = "t"
+
+    def slow(event):
+        attempts.append(event["event"])
+        if not alive["value"]:
+            time.sleep(0.2)
+        return alive["value"]
+
+    adapter._send_sync = slow
+    MODULE.RETRY_SECONDS = 0.1
+    model, metadata = {"owned_by": "ollama"}, {"chat_id": "c"}
+    started = time.monotonic()
+    await adapter.request({"model": "m"}, metadata, model)
+    for _ in range(20):
+        await adapter.stream({"model": "m", "choices": [{"delta": {"content": "x"}}]}, metadata, model)
+    assert time.monotonic() - started < 0.15
+    await asyncio.sleep(0.3)
+    before = len(attempts)
+    adapter._runs[next(iter(adapter._runs))][0]["last_heartbeat"] = 0.0
+    await adapter.stream({"model": "m", "content": "y"}, metadata, model)
+    await asyncio.sleep(0.05)
+    assert len(attempts) == before  # Pause: keine Zwischenstände
+    await adapter.stream({"model": "m", "done": True, "eval_count": 3}, metadata, model)
+    await asyncio.sleep(0.25)
+    alive["value"] = True
+    await asyncio.sleep(0.4)
+    assert attempts[-2:] == ["completed", "completed"] and not adapter._outbox
+    for number in range(MODULE.CONTEXT_LIMIT + 5):
+        adapter._remember_context(str(number), 1.0)
+    assert len(adapter._session_context) == MODULE.CONTEXT_LIMIT
+    assert MODULE.number(float("inf")) is None and MODULE.number(10 ** 400) is None
+
+
 if __name__ == "__main__":
     test_find_metrics()
     asyncio.run(exercise())
+    asyncio.run(exercise_compaction_during_stream())
+    asyncio.run(exercise_unreachable_collector())
     print("OK")

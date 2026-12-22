@@ -11,7 +11,7 @@ import sys
 import urllib.error
 from datetime import datetime
 
-VERSION = "2.5.40"  # Single Source of Truth; History in version.md
+VERSION = "2.5.41"  # Single Source of Truth; History in version.md
 PIXEL_ICON = ("╔══════╗", "║ >▞_  ║", "║  LLM ║", "╚══════╝")  # Terminal-Prompt und LLM als quadratisches Logo.
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -422,6 +422,9 @@ def main(argv=None):
             run_ollama_request(host, "/api/chat" if args.chat else "/api/generate", payload,
                                use_nvidia=not args.no_nvidia, rapl_reader=rapl_reader)
             return 0
+        except KeyboardInterrupt:
+            sys.stderr.write("\nOllama-Run abgebrochen\n")
+            return 130
         except (OSError, PermissionError, ValueError, urllib.error.URLError) as exc:
             sys.stderr.write(f"Ollama-Run fehlgeschlagen: {type(exc).__name__}: {exc}\n")
             return 2

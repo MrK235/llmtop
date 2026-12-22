@@ -19,6 +19,7 @@ import socket
 import threading
 import time
 import urllib.parse
+import urllib.request
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
@@ -778,7 +779,8 @@ class OllamaAdmin:
     def models(self):
         tags = llmtop_sources.http_json(self.host, "/api/tags", timeout=5.0).get("models") or []
         try:
-            loaded = llmtop_sources.http_json(self.host, "/api/ps", timeout=3.0).get("models") or []
+            loaded = llmtop_sources.correct_ollama_memory(
+                self.host, llmtop_sources.http_json(self.host, "/api/ps", timeout=3.0).get("models") or [])
         except Exception:
             loaded = []
         ps = {m.get("name"): m for m in loaded if isinstance(m, dict)}
@@ -828,7 +830,9 @@ class OllamaAdmin:
 
     # Downloads -----------------------------------------------------------
     def pull(self, name):
-        job = self._new_job(self._name(name))
+        name = self._name(name)
+        self._guard_bench("Herunterladen")
+        job = self._new_job(name)
         threading.Thread(target=self._pull_worker, args=(job,), name="llmtop-pull", daemon=True).start()
         return self._job_view(job)
 
@@ -845,8 +849,14 @@ class OllamaAdmin:
             self.pulls[name] = job
         return job
 
+    def busy_pulling(self):
+        """True, solange ein Download läuft (belastet Netz, Platte und CPU)."""
+        with self.lock:
+            return self.updating or any(j["state"] in ("running", "cancelling") for j in self.pulls.values())
+
     def update_all(self):
         """Lädt alle installierten Modelle nacheinander neu; Ollama überträgt nur geänderte Schichten."""
+        self._guard_bench("Aktualisieren")
         with self.lock:
             if self.updating:
                 raise RuntimeError("Aktualisierung läuft bereits")
@@ -980,6 +990,7 @@ class OllamaAdmin:
         name, base = self._name(name), self._name(base, "from")
         if name == base:
             raise ValueError("Die Variante braucht einen eigenen Namen")
+        self._guard_bench("Anlegen einer Variante")
         payload = {"model": name, "from": base, "stream": False}
         params = self.parameters(parameters)
         if params:
@@ -994,19 +1005,21 @@ class OllamaAdmin:
         llmtop_sources.ollama_request(self.host, "POST", "/api/create", payload, timeout=300.0)
         return {"created": name, "parameters": params}
 
-    def load(self, name, keep_alive="-1"):
+    def load(self, name, keep_alive=None):
+        """Lädt ein Modell; ohne `keep_alive` gilt die Verweildauer des Ollama-Servers."""
         name = self._name(name)
         self._guard_bench("Laden")
-        keep = llmtop_sources.keep_alive_value(keep_alive if keep_alive not in (None, "") else "-1")
+        keep = llmtop_sources.keep_alive_value(keep_alive) if keep_alive not in (None, "") else None
+        extra = {} if keep is None else {"keep_alive": keep}
         try:
             llmtop_sources.ollama_request(self.host, "POST", "/api/generate",
-                                          {"model": name, "keep_alive": keep, "stream": False}, timeout=300.0)
+                                          dict({"model": name, "stream": False}, **extra), timeout=300.0)
         except ValueError as exc:
             if "does not support generate" not in str(exc):
                 raise
             # Embedding-Modelle laden über /api/embed
             llmtop_sources.ollama_request(self.host, "POST", "/api/embed",
-                                          {"model": name, "input": "", "keep_alive": keep}, timeout=300.0)
+                                          dict({"model": name, "input": ""}, **extra), timeout=300.0)
         return {"loaded": name, "keep_alive": keep}
 
     def unload(self, name):
@@ -1301,6 +1314,8 @@ def make_handler(app):
         def _post(self, path, body):
             if path == "/api/bench/start":
                 try:
+                    if app.admin.busy_pulling():
+                        raise RuntimeError("Es läuft noch ein Download; er würde die Messung verfälschen")
                     config = app.bench.start(body)
                 except ValueError as exc:
                     self._json(400, {"error": str(exc)})
@@ -1359,6 +1374,16 @@ def _open_browser(url):
     threading.Thread(target=work, name="llmtop-browser", daemon=True).start()
 
 
+def _llmtop_answers(bind, port):
+    """True, wenn auf dem belegten Port wirklich eine llmtop-Weboberfläche antwortet."""
+    host = {"0.0.0.0": "127.0.0.1", "": "127.0.0.1", "::": "[::1]", "::1": "[::1]"}.get(bind, bind)
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/", timeout=3) as response:
+            return b'name="llmtop-token"' in response.read(4096)
+    except (OSError, ValueError):
+        return False
+
+
 def serve(host, version, bind=None, port=None, use_nvidia=True, rapl_reader=None,
           collector_status=None, out=None, ready=None, allow_hosts=(), open_browser=False):
     """Startet den Webserver blockierend; Strg-C beendet ihn sauber.
@@ -1379,7 +1404,7 @@ def serve(host, version, bind=None, port=None, use_nvidia=True, rapl_reader=None
     try:
         server = llmtop_metrics.QuietHTTPServer((bind, port), make_handler(app))
     except OSError as exc:
-        if open_browser and exc.errno == errno.EADDRINUSE:
+        if open_browser and exc.errno == errno.EADDRINUSE and _llmtop_answers(bind, port):
             url = f"http://{'localhost' if bind in ('127.0.0.1', '::1', '') else bind}:{port}/"
             print(f"llmtop Web läuft bereits auf {url}", file=out, flush=True)
             _open_browser(url)
@@ -2229,8 +2254,8 @@ function renderCurrentRun(st) {
   const rate = isNum(r.rate) ? r.rate : [...P].reverse().map(p => p.rate).find(isNum);
   const energyWh = isNum(r.energy_j) ? r.energy_j / 3600 : tr.energy_wh;
   const ctx = isNum(r.context_pct) ? `${tok(r.context_used)}<small>/ ${tok(r.context_limit)}</small>` : isNum(r.context_used) ? tok(r.context_used) : "–";
-  const kp = [["Laufzeit", dur(t)], ["TTFT", secs(r.first_token_duration_s)], ["Prompt", tok(r.prompt_tokens)], ["Ausgabe", tok(r.output_tokens)],
-    ["Tok/s", `<span class="c-${rateCls(rate)}">${fx(rate, 1)}</span>`], ["Kontext", ctx + (isNum(r.context_pct) ? `<span class="bar1" title="${r.context_pct.toFixed(0)} %"><span class="bg-${utilCls(r.context_pct)}" style="width:${Math.min(100, r.context_pct)}%"></span></span>` : "")],
+  const kp = [["Laufzeit", dur(t)], ["TTFT", secs(r.first_token_duration_s)], ["Prompt", tok(r.prompt_tokens)], ["Ausgabe", (r.tokens_estimated ? "~" : "") + tok(r.output_tokens)],
+    ["Tok/s", `<span class="c-${rateCls(rate)}">${r.tokens_estimated && isNum(rate) ? "~" : ""}${fx(rate, 1)}</span>`], ["Kontext", ctx + (isNum(r.context_pct) ? `<span class="bar1" title="${r.context_pct.toFixed(0)} %"><span class="bg-${utilCls(r.context_pct)}" style="width:${Math.min(100, r.context_pct)}%"></span></span>` : "")],
     ["Energie", isNum(energyWh) && energyWh > 0 ? energyWh.toFixed(energyWh < 1 ? 3 : 2) + "<small>Wh" + (isNum(r.energy_j) ? "" : " ~") + "</small>" : "–"]];
   const xl = ["0 s", dur(xmax / 2), dur(xmax)];
   const series = k => P.map(p => [p.t, p[k]]);
